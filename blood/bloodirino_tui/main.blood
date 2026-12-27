@@ -613,12 +613,16 @@ priv fn apply_demo_ui_msg(mut state: TuiState, msg: UiMsg) {
             if state.active_tab < state.tabs.len() && midx < state.tabs[state.active_tab].messages.len() {
                 let m = state.tabs[state.active_tab].messages[midx]
                 if !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice) {
-                    state.tabs[state.active_tab].reply_target = .Some(bloodirino_core.ReplyInfo {
-                        parent_msg_id: m.id.clone(),
-                        parent_user_login: m.author.clone(),
-                        parent_display_name: m.display_name.clone(),
-                        parent_body: m.raw_text.clone(),
-                    })
+                    if state.tabs[state.active_tab].reply_target is .Some(cur) && cur.parent_msg_id == m.id {
+                        state.tabs[state.active_tab].reply_target = .None
+                    } else {
+                        state.tabs[state.active_tab].reply_target = .Some(bloodirino_core.ReplyInfo {
+                            parent_msg_id: m.id.clone(),
+                            parent_user_login: m.author.clone(),
+                            parent_display_name: m.display_name.clone(),
+                            parent_body: m.raw_text.clone(),
+                        })
+                    }
                 }
             }
         }
@@ -639,7 +643,7 @@ priv fn apply_live_ui_msg(mut app: bloodirino_core.AppState, mut state: TuiState
             state.input_cursor = state.input_buf.len()
         }
         .ToggleScroll => { app.scroll_bottom() }
-        .ReplyToMessage(midx) => { let _ = app.set_reply_by_msg_index(midx) }
+        .ReplyToMessage(midx) => { let _ = app.toggle_reply_by_msg_index(midx) }
         .CancelReply => { app.clear_reply_target() }
         .Noop => {}
     }

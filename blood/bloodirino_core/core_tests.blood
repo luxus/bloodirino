@@ -646,3 +646,50 @@ test "StreamStatusUpdated detects offline-to-live transition, queues avatar, and
     })
     assert state.tabs[0].pinned_message is .Some(pm) && pm.text == "big announcement"
 }
+
+test "toggle_reply_by_msg_index selects, deselects, and switches reply targets" {
+    let state = AppState.new(sample_config(["#xqc"], 20))
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "m1",
+        channel: "xqc",
+        timestamp_ms: 100,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "first",
+        segments: [.Text("first")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "m2",
+        channel: "xqc",
+        timestamp_ms: 200,
+        author: "bob",
+        display_name: "Bob",
+        color: .None,
+        badges: [],
+        raw_text: "second",
+        segments: [.Text("second")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+
+    // First click selects A
+    assert state.toggle_reply_by_msg_index(0)
+    assert state.tabs[0].reply_target is .Some(rt1) && rt1.parent_msg_id == "m1"
+
+    // Second click on A deselects it
+    assert state.toggle_reply_by_msg_index(0)
+    assert state.tabs[0].reply_target.is_none()
+
+    // Select A, then click B switches to B, click B again deselects
+    assert state.toggle_reply_by_msg_index(0)
+    assert state.toggle_reply_by_msg_index(1)
+    assert state.tabs[0].reply_target is .Some(rt2) && rt2.parent_msg_id == "m2"
+    assert state.toggle_reply_by_msg_index(1)
+    assert state.tabs[0].reply_target.is_none()
+}

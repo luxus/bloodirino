@@ -978,8 +978,8 @@ pub fn render_tui(
     let placements: Vec<PlannedEmotePlacement> = []
     let tab_bar_bg = tui.Color.rgb(24, 24, 31)
     let active_tab_bg = tui.Color.rgb(48, 40, 68)
-    let chat_bg = tui.Color.rgb(18, 18, 22)
-    let input_bg = tui.Color.rgb(28, 28, 36)
+    let chat_bg = tui.Color.default()
+    let input_bg = tui.Color.default()
     let banner_bg = tui.Color.rgb(74, 52, 18)
 
     let has_active = state.active_tab < state.tabs.len()

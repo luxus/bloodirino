@@ -687,6 +687,24 @@ pub fn AppState.set_reply_by_msg_index(mut s: AppState, msg_idx: u64) -> bool {
     false
 }
 
+/// Toggles message `msg_idx` in the active tab as the reply target: clicking the already-selected
+/// message clears `reply_target`; clicking a different message selects it.
+pub fn AppState.toggle_reply_by_msg_index(mut s: AppState, msg_idx: u64) -> bool {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return false
+    }
+    let idx = s.active_idx
+    if msg_idx >= s.tabs[idx].messages.len() {
+        return false
+    }
+    let mid = s.tabs[idx].messages[msg_idx].id
+    if !mid.is_empty() && s.tabs[idx].reply_target is .Some(cur) && cur.parent_msg_id == mid {
+        s.tabs[idx].reply_target = .None
+        return true
+    }
+    s.set_reply_by_msg_index(msg_idx)
+}
+
 /// Selects the newest reply-eligible message in the active tab, optionally filtered by username.
 pub fn AppState.set_reply_for_user(mut s: AppState, user_opt: Option<str>) -> bool {
     if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
