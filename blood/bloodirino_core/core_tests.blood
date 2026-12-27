@@ -886,3 +886,144 @@ test "per-channel settings overrides, effective sound guards, clock, hide_input,
     assert state.tabs[2].channel == "mid"
     assert state.active_idx == 2
 }
+
+test "historical IRC tags and RecentMessagesLoaded dedup, no-alert, and emote re-tokenization" {
+    let raw = "@historical=1;rm-received-ts=1700000099000;rm-deleted=1;id=rm-1;display-name=Alice :alice!alice@alice.tmi.twitch.tv PRIVMSG #xqc :hello oldEmote"
+    let cmd_opt = parse_irc_command(raw)
+    assert cmd_opt is .Some(_)
+    let .Some(cmd) = cmd_opt else { return }
+    let msg_opt = irc_command_to_chat_message(move cmd)
+    assert msg_opt is .Some(_)
+    let .Some(m) = msg_opt else { return }
+    assert m.is_historical
+    assert m.deleted
+    assert m.timestamp_ms == 1700000099000
+    assert m.id == "rm-1"
+
+    let cfg = AppConfig {
+        channels: ["xqc"],
+        kitty_mode: .Off,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 50,
+        ignored_users: ["spambot"],
+    }
+    let state = AppState.new(cfg)
+    state.nick = "tester"
+    // A live message arrives BEFORE recent-messages finishes loading (including an overlapping ID).
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "overlap-1",
+        channel: "xqc",
+        timestamp_ms: 200,
+        author: "bob",
+        display_name: "Bob",
+        color: .None,
+        badges: [],
+        raw_text: "live overlap",
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    let hist_cmds = state.apply_event(.RecentMessagesLoaded {
+        channel: "xqc",
+        messages: [
+            ChatMessage {
+                id: "h-1",
+                channel: "xqc",
+                timestamp_ms: 100,
+                author: "alice",
+                display_name: "Alice",
+                color: .None,
+                badges: [],
+                raw_text: "@tester check oldEmote",
+                segments: [],
+                kind: .Chat,
+                deleted: false,
+                is_mention: false,
+                is_historical: true,
+            },
+            ChatMessage {
+                id: "h-spam",
+                channel: "xqc",
+                timestamp_ms: 110,
+                author: "spambot",
+                display_name: "SpamBot",
+                color: .None,
+                badges: [],
+                raw_text: "ignored",
+                segments: [],
+                kind: .Chat,
+                deleted: false,
+                is_mention: false,
+                is_historical: true,
+            },
+            ChatMessage {
+                id: "overlap-1",
+                channel: "xqc",
+                timestamp_ms: 200,
+                author: "bob",
+                display_name: "Bob",
+                color: .None,
+                badges: [],
+                raw_text: "live overlap",
+                segments: [],
+                kind: .Chat,
+                deleted: false,
+                is_mention: false,
+                is_historical: true,
+            },
+        ],
+    })
+    // Zero mention sound commands even though h-1 mentions @tester.
+    let has_sound = false
+    for i in 0..hist_cmds.len() {
+        if hist_cmds[i] is .PlayMentionSound { has_sound = true }
+    }
+    assert !has_sound
+    let tab = state.tabs[0]
+    assert tab.unread_count == 0
+    assert tab.mention_count == 0
+    // Chronological order: h-1 prepended before live overlap-1; spambot skipped; overlap deduplicated.
+    assert tab.messages.len() == 2
+    assert tab.messages[0].id == "h-1" && tab.messages[0].is_historical && tab.messages[0].is_mention
+    assert tab.messages[1].id == "overlap-1" && !tab.messages[1].is_historical
+    assert tab.recent_users.len() == 2
+
+    // Subsequent duplicate live MessageReceived with ID h-1 is ignored.
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "h-1",
+        channel: "xqc",
+        timestamp_ms: 100,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "dup",
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    assert state.tabs[0].messages.len() == 2
+
+    // ChannelEmotesLoaded re-tokenizes historical messages and queues missing emotes.
+    let em_cmds = state.apply_event(.ChannelEmotesLoaded {
+        channel: "xqc",
+        emotes: [EmoteEntry {
+            id: "e-old",
+            code: "oldEmote",
+            provider: .SevenTvChannel,
+            zero_width: false,
+            asset: EmoteAsset { url: "https://cdn.7tv.app/emote/e-old/2x.webp", width: 56, height: 56, animated: false, format: "webp" },
+        }],
+    })
+    assert !em_cmds.is_empty()
+    let found_emote = false
+    for si in 0..state.tabs[0].messages[0].segments.len() {
+        if state.tabs[0].messages[0].segments[si] is .Emote { code, .. } {
+            if code == "oldEmote" { found_emote = true }
+        }
+    }
+    assert found_emote
+}

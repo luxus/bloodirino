@@ -197,3 +197,16 @@ test "config show_clock, hide_input, and channel_settings round-trip JSON and en
     })
     assert(!merged.show_clock && merged.hide_input && merged.channel_settings.len() == 1)
 }
+
+test "config recent_messages_limit round-trips and defaults to 50" {
+    let omitted = decode_config_json("{}")?
+    assert(omitted.recent_messages_limit == 50)
+
+    let cfg = default_config()
+    cfg.recent_messages_limit = 25
+    assert(decode_config_json(encode_config_json(cfg))?.recent_messages_limit == 25)
+
+    cfg.recent_messages_limit = 0
+    let zero_cfg = decode_config_json(encode_config_json(cfg))?
+    assert(zero_cfg.recent_messages_limit == 0)
+}

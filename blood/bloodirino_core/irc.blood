@@ -28,6 +28,8 @@ pub enum IrcCommand {
         is_action: bool
         reply: Option<ReplyInfo>
         first_msg: bool
+        historical: bool
+        deleted: bool
     }
     Notice {
         id: str
@@ -48,6 +50,8 @@ pub enum IrcCommand {
         system_msg: str
         text: str
         msg_id: str
+        historical: bool
+        deleted: bool
     }
     ClearChat {
         channel: str
@@ -469,7 +473,7 @@ pub fn parse_irc_command(line: str) -> Option<IrcCommand> {
 /// Converts a `PrivMsg` or `UserNotice` command into a normalized `ChatMessage`.
 pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> {
     match move cmd {
-        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, reply, first_msg } => {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, reply, first_msg, historical, deleted } => {
             let kind = if is_action { MessageKind.Action } else { MessageKind.Chat }
             .Some(ChatMessage {
                 id,
@@ -482,14 +486,15 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 raw_text: text,
                 segments: [],
                 kind,
-                deleted: false,
+                deleted,
                 is_mention: false,
                 twitch_emotes: emotes,
                 reply,
                 is_first_msg: first_msg,
+                is_historical: historical,
             })
         }
-        .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text, msg_id } => {
+        .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text, msg_id, historical, deleted } => {
             let body = if text.is_empty() {
                 system_msg
             } else if system_msg.is_empty() {
@@ -508,10 +513,11 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 raw_text: body,
                 segments: [],
                 kind: .UserNotice,
-                deleted: false,
+                deleted,
                 is_mention: false,
                 twitch_emotes: emotes,
                 event_kind: msg_id,
+                is_historical: historical,
             })
         }
         _ => .None
@@ -570,7 +576,10 @@ priv fn decode_irc_command(
         }
         let badges = parse_badges(tag_or_empty(tags, "badges"))
         let emotes = parse_twitch_emotes(tag_or_empty(tags, "emotes"))
-        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        let raw_ts = parse_tag_u64(tags, "tmi-sent-ts")
+        let timestamp_ms = if raw_ts > 0 { raw_ts } else { parse_tag_u64(tags, "rm-received-ts") }
+        let historical = tag_or_empty(tags, "historical") == "1"
+        let deleted = tag_or_empty(tags, "rm-deleted") == "1"
         let id = tag_or_empty(tags, "id")
         let (text, is_action) = parse_action_text(trail)
         let reply: Option<ReplyInfo> = match tag_non_empty(tags, "reply-parent-msg-id") {
@@ -608,6 +617,8 @@ priv fn decode_irc_command(
             is_action,
             reply,
             first_msg,
+            historical,
+            deleted,
         }
     }
     if cmd == "NOTICE" {
@@ -637,7 +648,10 @@ priv fn decode_irc_command(
         }
         let badges = parse_badges(tag_or_empty(tags, "badges"))
         let emotes = parse_twitch_emotes(tag_or_empty(tags, "emotes"))
-        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        let raw_ts = parse_tag_u64(tags, "tmi-sent-ts")
+        let timestamp_ms = if raw_ts > 0 { raw_ts } else { parse_tag_u64(tags, "rm-received-ts") }
+        let historical = tag_or_empty(tags, "historical") == "1"
+        let deleted = tag_or_empty(tags, "rm-deleted") == "1"
         let id = tag_or_empty(tags, "id")
         let system_msg = tag_or_empty(tags, "system-msg")
         let msg_id = tag_or_empty(tags, "msg-id")
@@ -653,6 +667,8 @@ priv fn decode_irc_command(
             system_msg,
             text: trail,
             msg_id,
+            historical,
+            deleted,
         }
     }
     if cmd == "CLEARCHAT" {

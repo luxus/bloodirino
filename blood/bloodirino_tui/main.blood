@@ -1026,6 +1026,7 @@ priv fn run_live_tui_inner(
                             app.config.show_clock = reloaded.show_clock
                             app.config.hide_input = reloaded.hide_input
                             app.config.channel_settings = reloaded.channel_settings
+                            app.config.recent_messages_limit = reloaded.recent_messages_limit
                             app.config.startup_windows = reloaded.startup_windows
                             app.config.highlight_words = reloaded.highlight_words
                             app.config.ignored_users = reloaded.ignored_users

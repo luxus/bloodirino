@@ -439,23 +439,10 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 return cmds
             }
             let idx = ensure_tab_no_steal(mut s, norm)
-            let paint_opt: Option<Rgb> = match s.user_paints.get_view(ascii_lower_str(msg.author)) {
-                .Some(pc) => .Some(Rgb { r: pc.r, g: pc.g, b: pc.b })
-                .None => .None
+            if tab_has_msg_id(s.tabs[idx].messages.view_of(), msg.id) {
+                return cmds
             }
-            let color: Option<Rgb> = match paint_opt {
-                .Some(pc) => .Some(pc)
-                .None => match msg.color {
-                    .Some(c) => .Some(c)
-                    .None => {
-                        if msg.author.is_empty() {
-                            .None
-                        } else {
-                            .Some(default_user_color(msg.author))
-                        }
-                    }
-                }
-            }
+            let color: Option<Rgb> = resolve_painted_color(s.user_paints, msg.author, msg.color)
             let segments = msg.segments
             let is_mention = msg.is_mention
             let is_highlight = msg.is_highlight
@@ -494,14 +481,98 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 is_highlight,
                 is_first_msg: msg.is_first_msg,
                 event_kind: msg.event_kind,
+                is_historical: msg.is_historical,
             }
             push_message_to_tab(mut s, idx, move final_msg)
         }
+        .RecentMessagesLoaded { channel, messages } => {
+            let norm = normalize_channel(channel)
+            if norm.is_empty() || messages.is_empty() {
+                return cmds
+            }
+            let idx = ensure_tab_no_steal(mut s, norm)
+            let seen_ids: Set<str> = Set.new()
+            for ei in 0..s.tabs[idx].messages.len() {
+                let eid = s.tabs[idx].messages[ei].id
+                if !eid.is_empty() {
+                    let _ = seen_ids.insert(eid.clone())
+                }
+            }
+            let hist_batch: Vec<ChatMessage> = []
+            for mi in 0..messages.len() {
+                let msg = messages[mi].clone()
+                if (msg.kind == .Chat || msg.kind == .Action) && is_user_ignored(s.config.ignored_users.view_of(), msg.author) {
+                    continue
+                }
+                if !msg.id.is_empty() && !seen_ids.insert(msg.id.clone()) {
+                    continue
+                }
+                let color: Option<Rgb> = resolve_painted_color(s.user_paints, msg.author, msg.color)
+                let segments = msg.segments
+                let is_mention = msg.is_mention
+                let is_highlight = msg.is_highlight
+                let twitch_emotes = msg.twitch_emotes
+                if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+                    let (tok_segs, tok_mention) = tokenize_message(msg.raw_text, norm, s.emotes, twitch_emotes.view_of(), s.nick)
+                    segments = tok_segs
+                    if tok_mention { is_mention = true }
+                }
+                if !is_highlight && (msg.kind == .Chat || msg.kind == .Action) && text_matches_highlights(s.config.highlight_words.view_of(), msg.raw_text) {
+                    is_highlight = true
+                    is_mention = true
+                }
+                queue_missing_emotes(mut s, segments, mut cmds)
+                queue_missing_badges(mut s, norm, msg.badges.view_of(), mut cmds)
+                if !msg.author.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+                    record_recent_user(mut s.tabs[idx].recent_users, msg.author)
+                }
+                hist_batch.push(ChatMessage {
+                    id: msg.id,
+                    channel: norm.clone(),
+                    timestamp_ms: msg.timestamp_ms,
+                    author: msg.author,
+                    display_name: msg.display_name,
+                    color,
+                    badges: msg.badges,
+                    raw_text: msg.raw_text,
+                    segments,
+                    kind: msg.kind,
+                    deleted: msg.deleted,
+                    is_mention,
+                    twitch_emotes,
+                    reply: msg.reply,
+                    is_highlight,
+                    is_first_msg: msg.is_first_msg,
+                    event_kind: msg.event_kind,
+                    is_historical: true,
+                })
+            }
+            if !hist_batch.is_empty() {
+                for ei in 0..s.tabs[idx].messages.len() {
+                    hist_batch.push(s.tabs[idx].messages[ei].clone())
+                }
+                let cap = s.config.max_scrollback
+                if cap > 0 && hist_batch.len() > cap {
+                    let len = hist_batch.len()
+                    hist_batch = hist_batch.slice(len - cap, len)
+                }
+                s.tabs[idx].messages = move hist_batch
+                if s.tabs[idx].auto_scroll {
+                    s.tabs[idx].scroll_offset = 0
+                }
+            }
+        }
         .GlobalEmotesLoaded { emotes } => {
             s.emotes.set_global(emotes)
+            for ti in 0..s.tabs.len() {
+                re_tokenize_tab_messages(mut s, ti, mut cmds)
+            }
         }
         .ChannelEmotesLoaded { channel, emotes } => {
             s.emotes.set_channel(channel, emotes)
+            if find_tab_idx(s.tabs, normalize_channel(channel)) is .Some(ti) {
+                re_tokenize_tab_messages(mut s, ti, mut cmds)
+            }
         }
         .GlobalBadgesLoaded { badges } => {
             s.badges.set_global(badges.view_of())
@@ -1278,6 +1349,29 @@ priv fn record_recent_user(mut users: Vec<str>, user: str) {
         users = users.slice(1, users.len())
     }
     users.push(user.clone())
+}
+
+priv fn resolve_painted_color(user_paints: Map<str, Rgb>, author: str, msg_color: Option<Rgb>) -> Option<Rgb> {
+    if user_paints.get_view(ascii_lower_str(author)) is .Some(pc) {
+        return .Some(Rgb { r: pc.r, g: pc.g, b: pc.b })
+    }
+    match msg_color {
+        .Some(c) => .Some(c)
+        .None => if author.is_empty() { .None } else { .Some(default_user_color(author)) }
+    }
+}
+
+priv fn re_tokenize_tab_messages(mut s: AppState, idx: u64, mut cmds: Vec<BackendCmd>) {
+    let norm = s.tabs[idx].channel.clone()
+    let len = s.tabs[idx].messages.len()
+    for i in 0..len {
+        let m = s.tabs[idx].messages[i]
+        if !m.raw_text.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice) {
+            let (tok_segs, _) = tokenize_message(m.raw_text, norm, s.emotes, m.twitch_emotes.view_of(), s.nick)
+            queue_missing_emotes(mut s, tok_segs, mut cmds)
+            s.tabs[idx].messages[i].segments = tok_segs
+        }
+    }
 }
 
 priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cmds: Vec<BackendCmd>) {

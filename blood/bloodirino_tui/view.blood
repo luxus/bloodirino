@@ -713,6 +713,7 @@ pub fn wrap_message_lines_opts(
 ) -> Vec<WrappedLine> {
     let eff_max = if max_cols < 16 { 16 } else { max_cols }
     let lines: Vec<WrappedLine> = []
+    let hist_dim = msg.is_historical
 
     if msg.reply is .Some(rep) && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
         let rep_line = new_wrapped_line()
@@ -768,7 +769,7 @@ pub fn wrap_message_lines_opts(
             ("", tui.Color.rgb(44, 28, 66), tui.Color.rgb(190, 165, 235))
         }
         if !ev_tag.is_empty() {
-            push_span(mut cur, ev_tag, ev_fg, ev_bg, true, false, false)
+            push_span(mut cur, ev_tag, ev_fg, ev_bg, !hist_dim, hist_dim, false)
         }
         let body = sanitize_control_chars(msg.raw_text)
         let words = body.split(" ")
@@ -776,7 +777,7 @@ pub fn wrap_message_lines_opts(
             let w = words[i].clone()
             let piece = if i + 1 < words.len() { "$w " } else { w }
             let pw = display_col_len(piece)
-            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, ev_fg, ev_bg, false, false, true, 2)
+            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, ev_fg, ev_bg, false, hist_dim, true, 2)
         }
         lines.push(move cur)
         return lines
@@ -859,7 +860,7 @@ pub fn wrap_message_lines_opts(
     let name = sanitize_control_chars(name_raw)
     let ucol = author_color(msg.color)
     let suffix = if msg.kind == .Action { " " } else { ": " }
-    push_span(mut cur, "$name$suffix", ucol, mention_bg, true, false, false)
+    push_span(mut cur, "$name$suffix", ucol, mention_bg, !hist_dim, hist_dim, false)
 
     if msg.deleted {
         push_span(mut cur, "<message deleted>", ts_fg, mention_bg, false, true, true)
@@ -885,7 +886,7 @@ pub fn wrap_message_lines_opts(
                         let sp = clean[start..sp_end].clone()
                         let sp_w = display_col_len(sp)
                         if cur.col_width + sp_w <= eff_max {
-                            push_span(mut cur, sp, body_fg, mention_bg, false, false, body_italic)
+                            push_span(mut cur, sp, body_fg, mention_bg, false, hist_dim, body_italic)
                         }
                         start = sp_end
                     } else {
@@ -895,7 +896,7 @@ pub fn wrap_message_lines_opts(
                         }
                         let word = clean[start..w_end].clone()
                         let ww = display_col_len(word)
-                        cur = push_token_wrapped(mut lines, move cur, word, ww, eff_max, body_fg, mention_bg, false, false, body_italic, 2)
+                        cur = push_token_wrapped(mut lines, move cur, word, ww, eff_max, body_fg, mention_bg, false, hist_dim, body_italic, 2)
                         start = w_end
                     }
                 }
@@ -912,8 +913,8 @@ pub fn wrap_message_lines_opts(
                     eff_max,
                     tui.Color.rgb(255, 210, 90),
                     mention_bg,
-                    true,
-                    false,
+                    !hist_dim,
+                    hist_dim,
                     false,
                     2,
                 )
@@ -926,7 +927,7 @@ pub fn wrap_message_lines_opts(
                     cur = new_wrapped_line()
                     push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false)
                 }
-                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, false, false, true)
+                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, hist_dim, false, true)
             }
             .Emote { id, code, .. } => {
                 let use_kitty = kitty_mode == .Direct || kitty_mode == .Unicode

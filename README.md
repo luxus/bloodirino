@@ -216,6 +216,7 @@ Slash commands:
 
 Additional highlights:
 - **Animated emotes:** multi-frame 7TV/BTTV WebP and GIF87a/89a LZW decoders, `BRGBA2` multi-frame disk cache, and Kitty Graphics Protocol animation playback (`a=f`/`a=a`).
+- **Pre-join chat history:** automatically fetches recent messages from `recent-messages.robotty.de` when joining a channel (same API as Chatterino2), renders them dimmed with ID deduplication, re-tokenizes channel emotes once loaded, and suppresses mention chimes/unread alerts. Configure with `"recent_messages_limit"` in `config.json` (default `50`; set `0` to disable).
 - **Styled Twitch events & cosmetics:** `[SUB]`, `[RESUB]`, `[GIFT]`, `[RAID]`, `[ANNOUNCE]` banners, `[1st]` first-time chatter badges, 7TV username paint color support, and EventSub poll/prediction/hype-train banners (`[POLL]`, `[PREDICTION]`, `[HYPE]`).
 
 ## Verification

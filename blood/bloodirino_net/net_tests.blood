@@ -664,3 +664,29 @@ test "decode_gif_animated, BRGBA2 cache round-trip, usercard profile, and EventS
     let hype = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.hype_train.begin\"},\"payload\":{\"event\":{\"id\":\"h1\",\"broadcaster_user_login\":\"xqc\",\"level\":3,\"progress\":120,\"goal\":500}}}"
     assert(parse_eventsub_message(hype) is .Notification { event, .. } && event is .Some(hv) && hv.kind == .HypeTrain && hv.title == "Hype Train Lv 3")
 }
+
+test "parse_recent_messages_json and fetch_recent_messages handle robotty payloads" {
+    let payload = "{\"messages\":[\"@historical=1;rm-received-ts=1700000001000;id=m1;display-name=Alice :alice!alice@alice.tmi.twitch.tv PRIVMSG #xqc :hi chat\",\"@historical=1;rm-deleted=1;tmi-sent-ts=1700000002000;id=m2;display-name=Bob :bob!bob@bob.tmi.twitch.tv PRIVMSG #xqc :bad msg\",\"@historical=1;tmi-sent-ts=1700000003000;id=m3;msg-id=sub;system-msg=Carol\\\\ssubscribed;login=carol :tmi.twitch.tv USERNOTICE #xqc :pog\",\":tmi.twitch.tv CLEARCHAT #xqc :spammer\"],\"error\":null,\"error_code\":null}"
+    let parsed = parse_recent_messages_json(payload)?
+    assert(parsed.len() == 3)
+    assert(parsed[0].id == "m1" && parsed[0].is_historical && !parsed[0].deleted && parsed[0].timestamp_ms == 1700000001000)
+    assert(parsed[1].id == "m2" && parsed[1].is_historical && parsed[1].deleted && parsed[1].timestamp_ms == 1700000002000)
+    assert(parsed[2].id == "m3" && parsed[2].is_historical && parsed[2].kind == .UserNotice)
+
+    let empty_obj = parse_recent_messages_json("{\"messages\":null,\"error\":\"channel_not_joined\"}")?
+    assert(empty_obj.is_empty())
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v2/recent-messages/xqc", 200, payload)
+        let fetched = fetch_recent_messages("xQc", 50)?
+        assert(fetched.len() == 3)
+        assert(fetched[0].is_historical)
+
+        http.ClientStubCtrl.on_get("/api/v2/recent-messages/missing", 404, "{}")
+        let missing = fetch_recent_messages("missing", 25)?
+        assert(missing.is_empty())
+
+        let disabled = fetch_recent_messages("xqc", 0)?
+        assert(disabled.is_empty())
+    }
+}

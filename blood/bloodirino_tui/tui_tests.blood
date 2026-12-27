@@ -763,3 +763,37 @@ test "clock toggle, streamer overlay hide_input, CLI flags, and per-channel sett
     assert stxt.contains("clock:[ON]")
     assert stxt.contains("input:[SHOW]")
 }
+
+test "historical messages render dimmed in wrap_message_lines_opts" {
+    let hist = bloodirino_core.ChatMessage {
+        id: "hist-1",
+        channel: "xqc",
+        timestamp_ms: 45_000_000,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "before join",
+        segments: [.Text("before join")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        is_historical: true,
+    }
+    let lines = wrap_message_lines_opts(hist, 80, Map.new(), .Off, true)
+    assert lines.len() == 1
+    let saw_author = false
+    let saw_body = false
+    for i in 0..lines[0].spans.len() {
+        let sp = lines[0].spans[i]
+        if sp.text.contains("Alice") {
+            assert sp.dim && !sp.bold
+            saw_author = true
+        }
+        if sp.text.contains("before") {
+            assert sp.dim
+            saw_body = true
+        }
+    }
+    assert saw_author && saw_body
+}

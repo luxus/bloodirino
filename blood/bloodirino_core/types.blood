@@ -144,6 +144,7 @@ pub struct ChatMessage {
     pub is_highlight: bool = false
     pub is_first_msg: bool = false
     pub event_kind: str = ""
+    pub is_historical: bool = false
 }
 
 /// Connection authentication mode.
@@ -252,6 +253,7 @@ pub struct AppConfig {
     pub show_clock: bool = true
     pub hide_input: bool = false
     pub channel_settings: Vec<ChannelSettings> = []
+    pub recent_messages_limit: u64 = 50
 }
 
 /// Commands emitted from UI-agnostic state to the background network worker.
@@ -285,6 +287,7 @@ pub enum BackendEvent {
     ChannelRoomId { channel: str, room_id: str }
     UserStateUpdated { channel: str, display_name: Option<str>, color: Option<Rgb>, badges: Vec<Badge> }
     MessageReceived(ChatMessage)
+    RecentMessagesLoaded { channel: str, messages: Vec<ChatMessage> }
     GlobalEmotesLoaded { emotes: Vec<EmoteEntry> }
     ChannelEmotesLoaded { channel: str, emotes: Vec<EmoteEntry> }
     GlobalBadgesLoaded { badges: Vec<BadgeEntry> }

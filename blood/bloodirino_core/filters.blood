@@ -18,6 +18,19 @@ priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     h.contains(n)
 }
 
+/// Returns true if `msgs` already contains a message with non-empty `id`.
+pub fn tab_has_msg_id(msgs: [ChatMessage], id: str) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    for i in 0..msgs.len() {
+        if msgs[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
 /// Returns true if `author` matches any entry in `ignored_users` (case-insensitive, ignoring `@`).
 pub fn is_user_ignored(ignored_users: [str], author: str) -> bool {
     let norm_author = ascii_lower_str(strip_leading_at(author))

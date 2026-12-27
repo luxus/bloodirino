@@ -387,7 +387,18 @@ pub fn run_backend_worker(
         let last_sound_ms: u64 = 0
         let last_live_sound_ms: u64 = 0
         let last_stream_poll_ms: u64 = std.sys.Clock.now() / 1000000
+        let fetched_history: Set<str> = Set.new()
+        let recent_limit: u64 = match (try bloodirino_platform.load_config()) {
+            .Ok(c) => c.recent_messages_limit
+            .Err(_) => 50
+        }
         for ci in 0..channels.len() {
+            if recent_limit > 0 && !fetched_history.contains(channels[ci]) {
+                let _ = fetched_history.insert(channels[ci].clone())
+                if (try fetch_recent_messages(channels[ci], recent_limit)) is .Ok(hist) && !hist.is_empty() {
+                    emit_event(evt_tx, .RecentMessagesLoaded { channel: channels[ci].clone(), messages: move hist })
+                }
+            }
             if (try fetch_stream_status(channels[ci])) is .Ok(st) {
                 emit_event(evt_tx, .StreamStatusUpdated { channel: channels[ci].clone(), status: st })
             }
@@ -412,6 +423,12 @@ pub fn run_backend_worker(
                             if channels[j] == norm { found = true }
                         }
                         if !found { channels.push(norm.clone()) }
+                        if recent_limit > 0 && !fetched_history.contains(norm) {
+                            let _ = fetched_history.insert(norm.clone())
+                            if (try fetch_recent_messages(norm, recent_limit)) is .Ok(hist) && !hist.is_empty() {
+                                emit_event(evt_tx, .RecentMessagesLoaded { channel: norm.clone(), messages: move hist })
+                            }
+                        }
                         if (try fetch_stream_status(norm)) is .Ok(st) {
                             emit_event(evt_tx, .StreamStatusUpdated { channel: norm.clone(), status: st })
                         }
