@@ -653,21 +653,59 @@ test "live event banner and popup views render cleanly" {
     assert t.contains("[POLL]")
     assert t.contains("Next game?")
 
-    let uc_snap = UserCardSnapshot { channel: "xqc", login: "alice", recent_messages: ["12:00 hi chat"] }
-    assert decode_usercard_json(encode_usercard_json(uc_snap)) == uc_snap
-    let _ = app.draw { mut v =>
-        render_usercard_view(uc_snap, .Some(bloodirino_net.UserCardProfile {
-            login: "alice",
-            display_name: "Alice",
-            bio: "gamer",
-            created_at: "2020-01-01",
-            followers: 99,
-            is_partner: true,
-        }), mut v)
+    let uc_snap = UserCardSnapshot {
+        channel: "jungroan",
+        room_id: "42764895",
+        login: "alice",
+        messages: [
+            UserCardMessage { timestamp_ms: 1798272000000, text: "yesterday message" }, // Dec 26, 2026
+            UserCardMessage { timestamp_ms: 1798362000000, text: "today message" },     // Dec 27, 2026
+        ],
     }
-    assert app.text().contains("Usercard — @alice")
-    assert app.text().contains("[PARTNER]")
-    assert app.text().contains("12:00 hi chat")
+    assert decode_usercard_json(encode_usercard_json(uc_snap)) == uc_snap
+    assert format_count_commas(2) == "2"
+    assert format_count_commas(142800) == "142,800"
+    assert format_epoch_ms_date(1798362000000) == "Dec 27, 2026"
+    assert format_iso_date_nice("2018-11-15T11:36:16.128124Z", 1798362000) == "Nov 15, 2018 (8y 1m ago)"
+    let _ = app.draw { mut v =>
+        let _ = render_usercard_view(
+            uc_snap,
+            .Some(bloodirino_net.UserCardProfile {
+                id: "275129193",
+                login: "alice",
+                display_name: "Alice",
+                bio: "gamer",
+                created_at: "2018-11-15T11:36:16.128124Z",
+                followers: 142800,
+                is_partner: true,
+                chat_color: "#B22222",
+            }),
+            bloodirino_net.UserCardRelation {
+                followed_at: "2020-05-10T00:00:00Z",
+                sub_active: true,
+                sub_months: 14,
+                sub_tier: "1",
+                sub_type: "paid",
+            },
+            1798362000,
+            false,
+            0,
+            100,
+            24,
+            mut v,
+        )
+    }
+    let uct = app.text()
+    assert uct.contains("Profile — @alice (#jungroan)")
+    assert uct.contains("[PARTNER]")
+    assert uct.contains("142,800")
+    assert uct.contains("Nov 15, 2018 (8y 1m ago)")
+    assert uct.contains("Following #jungroan since May 10, 2020")
+    assert uct.contains("Subbed 14 mo · T1")
+    assert uct.contains("Dec 26, 2026")
+    assert uct.contains("Dec 27, 2026")
+    assert uct.contains("yesterday message")
+    assert uct.contains("today message")
 
     let em_snap = EmotePickerSnapshot {
         channel: "xqc",

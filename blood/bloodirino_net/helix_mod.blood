@@ -17,6 +17,7 @@ pub struct HelixModScope {
 /// Public Twitch user profile fetched for the `/user` floating usercard popup.
 @derive(Eq, Show)
 pub struct UserCardProfile {
+    pub id: str = ""
     pub login: str = ""
     pub display_name: str = ""
     pub bio: str = ""
@@ -25,7 +26,47 @@ pub struct UserCardProfile {
     pub is_partner: bool = false
     pub is_affiliate: bool = false
     pub is_staff: bool = false
+    pub is_banned: bool = false
     pub chat_color: str = ""
+    pub logo_url: str = ""
+}
+
+/// Channel-specific follow and subscription relationship for the usercard popup.
+@derive(Eq, Show)
+pub struct UserCardRelation {
+    pub followed_at: str = ""
+    pub sub_months: u64 = 0
+    pub sub_streak: u64 = 0
+    pub sub_active: bool = false
+    pub sub_tier: str = ""
+    pub sub_type: str = ""
+    pub status_hidden: bool = false
+}
+
+/// Target identifiers for fetching a user's follow/sub relationship in a channel.
+@derive(Eq, Show)
+pub struct UserCardLookup {
+    pub login: str
+    pub channel: str
+    pub broadcaster_id: str = ""
+    pub user_id: str = ""
+    pub self_user_id: str = ""
+}
+
+priv fn card_logo_url(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let out = if try { std.text.split_once(raw, "-600x600.")? } is .Ok(p) {
+        "${p.before}-300x300.${p.after}"
+    } else {
+        raw.clone()
+    }
+    if (try validate_https_host(out, TWITCH_CDN_HOST)) is .Ok(_) {
+        out
+    } else {
+        ""
+    }
 }
 
 priv fn json_str_or_empty(v: view std.json.Value, key: str) -> str {
@@ -56,6 +97,7 @@ pub fn parse_ivr_user_profile(json_str: str) -> Option<UserCardProfile> {
     if !u.is_object() {
         return .None
     }
+    let id = json_str_or_empty(u, "id")
     let login = json_str_or_empty(u, "login")
     if login.is_empty() {
         return .None
@@ -67,7 +109,9 @@ pub fn parse_ivr_user_profile(json_str: str) -> Option<UserCardProfile> {
         .Some(fv) => fv.as_u64() ?? 0
         .None => 0
     }
+    let is_banned = json_bool_or_false(u, "banned")
     let chat_color = json_str_or_empty(u, "chatColor")
+    let logo_url = card_logo_url(json_str_or_empty(u, "logo"))
     let is_partner = false
     let is_affiliate = false
     let is_staff = false
@@ -77,6 +121,7 @@ pub fn parse_ivr_user_profile(json_str: str) -> Option<UserCardProfile> {
         is_staff = json_bool_or_false(roles, "isStaff")
     }
     .Some(UserCardProfile {
+        id,
         login,
         display_name: if display_name.is_empty() { login.clone() } else { display_name },
         bio,
@@ -85,8 +130,122 @@ pub fn parse_ivr_user_profile(json_str: str) -> Option<UserCardProfile> {
         is_partner,
         is_affiliate,
         is_staff,
+        is_banned,
         chat_color,
+        logo_url,
     })
+}
+
+/// Parses the JSON returned by `https://api.ivr.fi/v2/twitch/subage/<user>/<channel>`.
+pub fn parse_ivr_subage(json_str: str) -> UserCardRelation {
+    let out = UserCardRelation {}
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return out }
+    if !root.is_object() {
+        return out
+    }
+    out.status_hidden = json_bool_or_false(root, "statusHidden")
+    out.followed_at = json_str_or_empty(root, "followedAt")
+    if root.get_view("cumulative") is .Some(cum) && cum.is_object() {
+        if cum.get_view("months") is .Some(mv) {
+            out.sub_months = mv.as_u64() ?? 0
+        }
+    }
+    if root.get_view("streak") is .Some(st) && st.is_object() {
+        if st.get_view("months") is .Some(mv) {
+            out.sub_streak = mv.as_u64() ?? 0
+        }
+    }
+    if root.get_view("meta") is .Some(meta) && meta.is_object() {
+        out.sub_active = true
+        out.sub_tier = json_str_or_empty(meta, "tier")
+        out.sub_type = json_str_or_empty(meta, "type")
+    }
+    out
+}
+
+/// Fetches channel-specific sub age and public follow date from IVR.
+pub fn fetch_usercard_relation(login: str, channel: str) -> UserCardRelation needs { http.Client } {
+    let safe_u = bloodirino_core.normalize_channel(login)
+    let safe_c = bloodirino_core.normalize_channel(channel)
+    if safe_u.is_empty() || safe_c.is_empty() {
+        return UserCardRelation {}
+    }
+    let opts = http.RequestOptions {
+        max_response_bytes: .Some(65536),
+    }
+    let .Ok(resp) = try http.Client.get("https://api.ivr.fi/v2/twitch/subage/$safe_u/$safe_c", opts) else {
+        return UserCardRelation {}
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return UserCardRelation {}
+    }
+    let .Ok(body) = try response_body_str(resp) else { return UserCardRelation {} }
+    parse_ivr_subage(body)
+}
+
+priv fn parse_helix_followed_at(body: str) -> Option<str> {
+    let .Ok(root) = try std.json.Value.parse(body) else { return .None }
+    if root.get_view("data") is .Some(arr) && arr.is_array() && arr.len() > 0 {
+        if arr.at_view(0) is .Some(item) && item.is_object() {
+            let fa = json_str_or_empty(item, "followed_at")
+            if !fa.is_empty() {
+                return .Some(fa)
+            }
+        }
+    }
+    .None
+}
+
+priv fn helix_fetch_follow_date(auth: HelixAuth, broadcaster_id: str, user_id: str) -> Option<str> needs { http.Client } {
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, false),
+        max_response_bytes: .Some(65536),
+    }
+    let url = "https://api.twitch.tv/helix/channels/followers?broadcaster_id=$broadcaster_id&user_id=$user_id"
+    let .Ok(resp) = try http.Client.get(url, opts) else { return .None }
+    if resp.status < 200 || resp.status >= 300 {
+        return .None
+    }
+    let .Ok(body) = try response_body_str(resp) else { return .None }
+    parse_helix_followed_at(body)
+}
+
+priv fn helix_fetch_self_follow_date(auth: HelixAuth, user_id: str, broadcaster_id: str) -> Option<str> needs { http.Client } {
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, false),
+        max_response_bytes: .Some(65536),
+    }
+    let url = "https://api.twitch.tv/helix/channels/followed?user_id=$user_id&broadcaster_id=$broadcaster_id"
+    let .Ok(resp) = try http.Client.get(url, opts) else { return .None }
+    if resp.status < 200 || resp.status >= 300 {
+        return .None
+    }
+    let .Ok(body) = try response_body_str(resp) else { return .None }
+    parse_helix_followed_at(body)
+}
+
+/// Standalone live-network wrapper for fetching a user's channel sub age and follow date.
+/// Follow date falls back to Twitch Helix when authenticated as broadcaster/moderator (or self).
+pub fn fetch_usercard_relation_live(
+    lookup: UserCardLookup,
+    auth_opt: Option<HelixAuth>,
+) -> UserCardRelation
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let rel = fetch_usercard_relation(lookup.login, lookup.channel)
+        if rel.followed_at.is_empty() && !lookup.broadcaster_id.is_empty() && !lookup.user_id.is_empty() {
+            if auth_opt is .Some(auth) {
+                if helix_fetch_follow_date(auth, lookup.broadcaster_id, lookup.user_id) is .Some(fa) {
+                    rel.followed_at = fa
+                } else if !lookup.self_user_id.is_empty() && lookup.self_user_id == lookup.user_id {
+                    if helix_fetch_self_follow_date(auth, lookup.user_id, lookup.broadcaster_id) is .Some(sfa) {
+                        rel.followed_at = sfa
+                    }
+                }
+            }
+        }
+        rel
+    }
 }
 
 /// Fetches a Twitch user profile from IVR for the `/user` card popup.

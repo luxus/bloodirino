@@ -642,10 +642,24 @@ test "decode_gif_animated, BRGBA2 cache round-trip, usercard profile, and EventS
     let restored = decode_rgba_cache(cached.view_of(), "g1", "testGif")
     assert(restored is .Some(r) && r.frames.len() == 2 && r.frames[1].delay_ms == 150 && r.frames[1].rgba[2] == 255)
 
-    // Usercard IVR profile parser
-    let ujson = "[{\"login\":\"alice\",\"displayName\":\"Alice\",\"bio\":\"hello\",\"createdAt\":\"2020-01-01\",\"followers\":1234,\"chatColor\":\"#FF00AA\",\"roles\":{\"isPartner\":true,\"isAffiliate\":false,\"isStaff\":false}}]"
+    // Usercard IVR profile & subage parsers
+    let ujson = "[{\"id\":\"275129193\",\"banned\":true,\"login\":\"alice\",\"displayName\":\"Alice\",\"bio\":\"hello\",\"createdAt\":\"2020-01-01\",\"followers\":1234,\"chatColor\":\"#FF00AA\",\"logo\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-600x600.png\",\"roles\":{\"isPartner\":true,\"isAffiliate\":false,\"isStaff\":false}}]"
     let prof = parse_ivr_user_profile(ujson)
-    assert(prof is .Some(p) && p.display_name == "Alice" && p.followers == 1234 && p.is_partner)
+    assert(prof is .Some(p)
+        && p.id == "275129193"
+        && p.is_banned
+        && p.display_name == "Alice"
+        && p.followers == 1234
+        && p.is_partner
+        && p.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-300x300.png")
+
+    let sa_active = "{\"statusHidden\":false,\"followedAt\":\"2020-05-10T00:00:00Z\",\"streak\":{\"months\":6},\"cumulative\":{\"months\":14},\"meta\":{\"type\":\"paid\",\"tier\":\"1\"}}"
+    let rel1 = parse_ivr_subage(sa_active)
+    assert(rel1.sub_active && rel1.sub_months == 14 && rel1.sub_streak == 6 && rel1.sub_tier == "1" && rel1.sub_type == "paid" && rel1.followed_at == "2020-05-10T00:00:00Z")
+
+    let sa_prev = "{\"statusHidden\":true,\"followedAt\":null,\"streak\":null,\"cumulative\":{\"months\":8},\"meta\":null}"
+    let rel2 = parse_ivr_subage(sa_prev)
+    assert(!rel2.sub_active && rel2.sub_months == 8 && rel2.status_hidden && rel2.followed_at.is_empty())
 
     // EventSub parser
     let welcome = "{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"sess-1\"}}}"
