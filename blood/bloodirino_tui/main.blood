@@ -295,35 +295,6 @@ priv fn sync_tui_snapshot(
     sync_decoded_badge_entries(app, kitty_cache, mut state)
 }
 
-priv fn handle_tab_completion(app: bloodirino_core.AppState, mut state: TuiState) -> bool {
-    let buf = state.input_buf
-    if buf.is_empty() {
-        return false
-    }
-    let word_start = buf.len()
-    while word_start > 0 && buf.byte(word_start - 1) != 32 {
-        word_start -= 1
-    }
-    let prefix = buf[word_start..buf.len()].clone()
-    if prefix.is_empty() {
-        return false
-    }
-    let chan = app.active_channel() ?? ""
-    let empty_users: [str; 0] = []
-    let matches = match app.active_tab() {
-        .Some(t) => bloodirino_core.complete_token(prefix, chan, app.emotes, t.recent_users.view_of())
-        .None => bloodirino_core.complete_token(prefix, chan, app.emotes, empty_users)
-    }
-    if matches.is_empty() {
-        return false
-    }
-    let pick = matches[0].clone()
-    let head = buf[0..word_start].clone()
-    state.input_buf = "$head$pick "
-    state.input_cursor = state.input_buf.len()
-    true
-}
-
 priv fn forward_cmds(worker: WorkerHandle, move cmds: Vec<bloodirino_core.BackendCmd>) {
     for i in 0..cmds.len() {
         let _ = send_cmd(worker, cmds[i].clone())
@@ -360,12 +331,61 @@ priv fn handle_live_key_event(
             if ctrl && (code == 113 || code == 81 || code == 99 || code == 67) {
                 return true
             }
+            if ctrl && (code == 102 || code == 70) {
+                state.search_mode = !state.search_mode
+                return false
+            }
+            if state.search_mode {
+                if code == terminal.KEY_ESCAPE {
+                    state.search_mode = false
+                    state.search_query = ""
+                } else if code == terminal.KEY_ENTER {
+                    state.search_mode = false
+                } else if code == terminal.KEY_BACKSPACE {
+                    search_backspace(mut state)
+                } else if !ctrl && !alt && code >= 32 && code < 127 {
+                    search_insert(mut state, std.text.from_scalar(code))
+                }
+                return false
+            }
             if code == terminal.KEY_ESCAPE {
-                app.clear_reply_target()
+                if !state.search_query.is_empty() {
+                    state.search_query = ""
+                } else {
+                    app.clear_reply_target()
+                }
+                return false
+            }
+            if ctrl && (code == 111 || code == 79) {
+                let _ = open_latest_chat_url(app, !rex_block.is_empty())
                 return false
             }
             if ctrl && (code == 114 || code == 82) {
                 let _ = app.cycle_reply_target(true)
+                return false
+            }
+            if ctrl && (code == 97 || code == 65) {
+                input_move_home(mut state)
+                return false
+            }
+            if ctrl && (code == 101 || code == 69) {
+                input_move_end(mut state)
+                return false
+            }
+            if ctrl && (code == 119 || code == 87) {
+                input_delete_word_back(mut state)
+                return false
+            }
+            if ctrl && (code == 117 || code == 85) {
+                input_clear_to_start(mut state)
+                return false
+            }
+            if ctrl && (code == 112 || code == 80) {
+                input_history_prev(mut state)
+                return false
+            }
+            if ctrl && (code == 110 || code == 78) {
+                input_history_next(mut state)
                 return false
             }
             if alt && code == terminal.KEY_UP {
@@ -374,6 +394,22 @@ priv fn handle_live_key_event(
             }
             if alt && code == terminal.KEY_DOWN {
                 let _ = app.cycle_reply_target(false)
+                return false
+            }
+            if code == terminal.KEY_LEFT {
+                input_move_left(mut state)
+                return false
+            }
+            if code == terminal.KEY_RIGHT {
+                input_move_right(mut state)
+                return false
+            }
+            if code == terminal.KEY_HOME {
+                input_move_home(mut state)
+                return false
+            }
+            if code == terminal.KEY_DELETE {
+                input_delete_at(mut state)
                 return false
             }
             if !alt && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && ((mods & terminal.MOD_SHIFT) != 0 || state.input_buf.is_empty()) {
@@ -389,10 +425,9 @@ priv fn handle_live_key_event(
                 return false
             }
             if code == terminal.KEY_TAB {
-                if (mods & terminal.MOD_SHIFT) != 0 {
-                    app.prev_tab()
-                } else if !handle_tab_completion(app, mut state) {
-                    app.next_tab()
+                let back = (mods & terminal.MOD_SHIFT) != 0
+                if !input_cycle_completion(app, mut state, back) {
+                    if back { app.prev_tab() } else { app.next_tab() }
                 }
                 return false
             }
@@ -405,11 +440,15 @@ priv fn handle_live_key_event(
                 return false
             }
             if code == terminal.KEY_END {
-                app.scroll_bottom()
+                if !state.input_buf.is_empty() && state.input_cursor < state.input_buf.len() {
+                    input_move_end(mut state)
+                } else {
+                    app.scroll_bottom()
+                }
                 return false
             }
             if code == terminal.KEY_BACKSPACE {
-                state.input_backspace()
+                input_backspace_at(mut state)
                 return false
             }
             if code == terminal.KEY_ENTER {
@@ -417,6 +456,8 @@ priv fn handle_live_key_event(
                 if text.is_empty() {
                     return false
                 }
+                input_history_push(mut state, text)
+                let save_cfg = false
                 if text.starts_with("/") {
                     match bloodirino_core.parse_slash_command(text) {
                         .Quit => return true
@@ -424,22 +465,33 @@ priv fn handle_live_key_event(
                             pending_kitty_mode = .Some(mode)
                             return false
                         }
+                        .Search(q) => {
+                            state.search_query = q
+                            state.search_mode = false
+                            return false
+                        }
+                        .Watch(ch_opt) => {
+                            let target = ch_opt ?? (app.active_channel() ?? "")
+                            if !target.is_empty() {
+                                let _ = launch_watch_stream(target, app.config.stream_player, !rex_block.is_empty())
+                            }
+                            return false
+                        }
+                        .OpenLink => {
+                            let _ = open_latest_chat_url(app, !rex_block.is_empty())
+                            return false
+                        }
+                        .HighlightAdd(_) | .HighlightRemove(_) | .IgnoreAdd(_) | .IgnoreRemove(_) => {
+                            save_cfg = true
+                        }
                         .Join(ch) if single_pane && !rex_block.is_empty() => {
                             let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
-                            if rex_open_tab(opts, ch, true) {
-                                state.status_notice = "Opened #$ch in new Rex tab"
-                            } else {
-                                state.status_notice = "Failed to open Rex tab for #$ch"
-                            }
+                            let _ = rex_open_tab(opts, ch, true)
                             return false
                         }
                         .Split { channel, direction } if !rex_block.is_empty() => {
                             let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
-                            if rex_open_split(opts, rex_block, channel, direction) {
-                                state.status_notice = "Opened #$channel in Rex split ($direction)"
-                            } else {
-                                state.status_notice = "Failed to open Rex split for #$channel"
-                            }
+                            let _ = rex_open_split(opts, rex_block, channel, direction)
                             return false
                         }
                         .Details => {
@@ -463,8 +515,6 @@ priv fn handle_live_key_event(
                                 let cmd: Vec<str> = [exe_path.clone(), "--settings-pane"]
                                 let bounds: [str; 4] = ["0.14", "0.10", "0.72", "0.80"]
                                 let _ = rex_open_floating_layer(rex_block, "Bloodirino Settings", cmd.view_of(), bounds)
-                            } else {
-                                state.status_notice = "Settings config: ${bloodirino_platform.config_path()}"
                             }
                             return false
                         }
@@ -472,11 +522,16 @@ priv fn handle_live_key_event(
                     }
                 }
                 let cmds = app.submit_input_at(text, now_ms)
+                if save_cfg {
+                    if (try bloodirino_platform.save_config(app.config)) is .Err(e) {
+                        state.status_notice = "config save failed: $e"
+                    }
+                }
                 forward_cmds(worker, move cmds)
                 return false
             }
             if !ctrl && !alt && code >= 32 && code < 127 {
-                state.input_insert(std.text.from_scalar(code))
+                input_insert_at(mut state, std.text.from_scalar(code))
             }
             false
         }
@@ -817,6 +872,15 @@ priv fn run_demo_tui(
                         state.tabs[state.active_tab].scroll_offset = max_s
                     }
                     rt.mark_dirty()
+                } else if ev is .Paste { span } {
+                    let rx_v = rt.rx.view_of()
+                    let s_off = span.off.to_u64()
+                    let s_end = s_off + span.len.to_u64()
+                    if s_end <= rx_v.len() {
+                        let pasted = paste_bytes_to_line(rx_v[s_off..s_end])
+                        if state.search_mode { search_insert(mut state, pasted) } else { input_insert_at(mut state, pasted) }
+                        rt.mark_dirty()
+                    }
                 } else if rt.route_event(ev) is .Some(ix) {
                     if rt.msg_at(ix) is .Some(ui_msg) {
                         apply_demo_ui_msg(mut state, ui_msg)
@@ -1119,6 +1183,9 @@ priv fn run_live_tui_inner(
                         if (try bloodirino_platform.load_config()) is .Ok(reloaded) {
                             app.config.mention_sound = reloaded.mention_sound
                             app.config.live_sound = reloaded.live_sound
+                            app.config.highlight_words = reloaded.highlight_words
+                            app.config.ignored_users = reloaded.ignored_users
+                            app.config.stream_player = reloaded.stream_player
                             state.mention_sound = reloaded.mention_sound
                         }
                         if pane_unread_mentions > 0 {
@@ -1152,6 +1219,16 @@ priv fn run_live_tui_inner(
                         } else {
                             apply_live_ui_msg(mut app, mut state, ui_msg)
                         }
+                        need_sync = true
+                        rt.mark_dirty()
+                    }
+                } else if ev is .Paste { span } {
+                    let rx_v = rt.rx.view_of()
+                    let s_off = span.off.to_u64()
+                    let s_end = s_off + span.len.to_u64()
+                    if s_end <= rx_v.len() {
+                        let pasted = paste_bytes_to_line(rx_v[s_off..s_end])
+                        if state.search_mode { search_insert(mut state, pasted) } else { input_insert_at(mut state, pasted) }
                         need_sync = true
                         rt.mark_dirty()
                     }

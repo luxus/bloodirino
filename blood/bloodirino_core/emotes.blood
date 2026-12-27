@@ -213,6 +213,18 @@ pub fn tokenize_message(
             continue
         }
 
+        if extract_url_token(tok) is .Some((pre, url, post)) {
+            if !pre.is_empty() {
+                pending_text.push(pre)
+            }
+            flush_text(mut pending_text, mut segments)
+            segments.push(.Link(url))
+            if !post.is_empty() {
+                pending_text.push(post)
+            }
+            continue
+        }
+
         let (core, trail) = split_trailing_mention_punct(tok)
         let is_at_mention = core.len() > 1 && core.byte(0) == '@'
         let bare = if is_at_mention { core[1..core.len()].clone() } else { core.clone() }

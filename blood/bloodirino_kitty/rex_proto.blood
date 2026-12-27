@@ -269,3 +269,19 @@ pub fn encode_osc2_title(title: str, mut out: std.bytes.Bytes) {
     out.push_str(clean)
     push_osc_st(mut out)
 }
+
+/// Appends a sanitized OSC 8 clickable hyperlink sequence (`\x1b]8;;<url>\x1b\\<label>\x1b]8;;\x1b\\`).
+/// Only `http://` and `https://` URLs are emitted; invalid URLs are ignored safely.
+pub fn encode_osc8_link(url: str, label: str, mut out: std.bytes.Bytes) {
+    let clean_url = sanitize_single_line_utf8(url, 512)
+    if !clean_url.starts_with("https://") && !clean_url.starts_with("http://") {
+        return
+    }
+    let clean_label = sanitize_single_line_utf8(label, 512)
+    push_osc_start("8;", mut out)
+    out.push_str(clean_url)
+    push_osc_st(mut out)
+    out.push_str(clean_label)
+    push_osc_start("8;", mut out)
+    push_osc_st(mut out)
+}

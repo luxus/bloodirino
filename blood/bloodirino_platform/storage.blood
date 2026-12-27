@@ -176,6 +176,19 @@ pub fn encode_config_json(cfg: bloodirino_core.AppConfig) -> str {
         w.end_object()
     }
     w.end_array()
+    w.key("highlight_words")
+    w.begin_array()
+    for hw in cfg.highlight_words {
+        w.str(hw)
+    }
+    w.end_array()
+    w.key("ignored_users")
+    w.begin_array()
+    for iu in cfg.ignored_users {
+        w.str(iu)
+    }
+    w.end_array()
+    w.field_str("stream_player", cfg.stream_player)
     w.end_object()
     w.finish()
 }
@@ -262,6 +275,18 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
             }
         }
     }
+    let highlight_words: Vec<str> = match v.get_view("highlight_words") {
+        .Some(hv) if hv.is_array() => parse_str_array(hv),
+        _ => [],
+    }
+    let ignored_users: Vec<str> = match v.get_view("ignored_users") {
+        .Some(iv) if iv.is_array() => parse_str_array(iv),
+        _ => [],
+    }
+    let stream_player: str = match v.get_view("stream_player") {
+        .Some(spv) => spv.as_str() ?? "",
+        .None => "",
+    }
     bloodirino_core.AppConfig {
         channels,
         kitty_mode,
@@ -272,6 +297,9 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         live_sound,
         startup_layout,
         startup_windows,
+        highlight_words,
+        ignored_users,
+        stream_player,
     }
 }
 

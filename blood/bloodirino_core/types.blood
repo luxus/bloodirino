@@ -102,6 +102,7 @@ pub enum MessageSegment {
     Text(str)
     Emote { id: str, code: str, provider: EmoteProvider, zero_width: bool }
     Mention(str)
+    Link(str)
 }
 
 /// Twitch IRCv3 native reply metadata (`reply-parent-*` / `reply-thread-parent-*`).
@@ -132,6 +133,9 @@ pub struct ChatMessage {
     pub is_mention: bool
     pub twitch_emotes: Vec<TwitchEmoteRange> = []
     pub reply: Option<ReplyInfo> = .None
+    pub is_highlight: bool = false
+    pub is_first_msg: bool = false
+    pub event_kind: str = ""
 }
 
 /// Connection authentication mode.
@@ -206,6 +210,9 @@ pub struct AppConfig {
     pub live_sound: bool = true
     pub startup_layout: str = "tabs"
     pub startup_windows: Vec<StartupWindow> = []
+    pub highlight_words: Vec<str> = []
+    pub ignored_users: Vec<str> = []
+    pub stream_player: str = ""
 }
 
 /// Commands emitted from UI-agnostic state to the background network worker.

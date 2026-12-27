@@ -539,6 +539,48 @@ pub fn open_browser_url(url: str, in_rex: bool) -> bool needs { std.sys.Process 
     xdg_res.is_some()
 }
 
+/// Launches a Twitch channel in the configured external `stream_player` (e.g. `mpv` / `streamlink`)
+/// or falls back to opening `https://twitch.tv/<channel>` in the browser.
+pub fn launch_watch_stream(
+    channel: str,
+    stream_player: str,
+    in_rex: bool,
+) -> bool needs { std.sys.Process } {
+    let norm = bloodirino_core.normalize_channel(channel)
+    if norm.is_empty() {
+        return false
+    }
+    let url = "https://twitch.tv/$norm"
+    let player = stream_player.trim()
+    if !player.is_empty() {
+        let cmd = std.sys.command("sh")
+        if player == "streamlink" {
+            cmd.args = ["-c", "nohup streamlink \"$1\" best >/dev/null 2>&1 &", "sh", url.clone()]
+        } else {
+            cmd.args = ["-c", "nohup \"$1\" \"$2\" >/dev/null 2>&1 &", "sh", player, url.clone()]
+        }
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res.is_some() {
+            return true
+        }
+    }
+    open_browser_url(url, in_rex)
+}
+
+/// Opens the most recent `http://` or `https://` link in the active tab, returning the URL if opened.
+pub fn open_latest_chat_url(
+    app: bloodirino_core.AppState,
+    in_rex: bool,
+) -> Option<str> needs { std.sys.Process } {
+    let .Some(tab) = app.active_tab() else { return .None }
+    let .Some(url) = bloodirino_core.latest_url_in_messages(tab.messages.view_of()) else { return .None }
+    if open_browser_url(url, in_rex) {
+        .Some(url)
+    } else {
+        .None
+    }
+}
+
 /// Returns `"bloodirino"` when that binary exists on `$PATH` (so OSC 7577 matches the
 /// `resume.trust.bloodirino` rule), otherwise falls back to `exe_path`.
 pub fn resume_command_name(exe_path: str) -> str needs { std.sys.Env, std.sys.Fs } {

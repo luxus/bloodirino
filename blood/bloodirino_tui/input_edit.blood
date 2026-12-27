@@ -1,0 +1,298 @@
+namespace bloodirino_tui
+
+/// Clamps `cur` to a valid UTF-8 codepoint boundary within `s`.
+pub fn clamp_cursor(s: str, cur: u64) -> u64 {
+    let n = s.len()
+    if cur >= n {
+        return n
+    }
+    let pos: u64 = 0
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        if pos == cur {
+            return pos
+        }
+        if pos + dec.len > cur {
+            return pos
+        }
+        pos += dec.len
+    }
+    n
+}
+
+priv fn reset_completion_state(mut state: TuiState) {
+    state.comp_matches = []
+    state.comp_idx = 0
+    state.comp_word_start = 0
+    state.comp_word_end = 0
+}
+
+/// Inserts sanitized UTF-8 text at `state.input_cursor`, advancing the cursor accordingly.
+pub fn input_insert_at(mut state: TuiState, text: str) {
+    let clean = sanitize_control_chars(text)
+    if clean.is_empty() {
+        return
+    }
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    let head = state.input_buf[0..cur].clone()
+    let tail = state.input_buf[cur..state.input_buf.len()].clone()
+    state.input_buf = "$head$clean$tail"
+    state.input_cursor = cur + clean.len()
+    reset_completion_state(mut state)
+}
+
+/// Deletes the UTF-8 scalar immediately before `state.input_cursor`.
+pub fn input_backspace_at(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    if cur == 0 {
+        return
+    }
+    let prev = std.text.char_start_before(state.input_buf, cur)
+    let head = state.input_buf[0..prev].clone()
+    let tail = state.input_buf[cur..state.input_buf.len()].clone()
+    state.input_buf = "$head$tail"
+    state.input_cursor = prev
+    reset_completion_state(mut state)
+}
+
+/// Deletes the UTF-8 scalar at `state.input_cursor`.
+pub fn input_delete_at(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    let n = state.input_buf.len()
+    if cur >= n {
+        return
+    }
+    let dec = std.text.decode_char(state.input_buf, cur)
+    let next = cur + dec.len
+    let head = state.input_buf[0..cur].clone()
+    let tail = state.input_buf[next..n].clone()
+    state.input_buf = "$head$tail"
+    state.input_cursor = cur
+    reset_completion_state(mut state)
+}
+
+/// Moves `state.input_cursor` one UTF-8 scalar left.
+pub fn input_move_left(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    if cur == 0 {
+        state.input_cursor = 0
+        return
+    }
+    state.input_cursor = std.text.char_start_before(state.input_buf, cur)
+}
+
+/// Moves `state.input_cursor` one UTF-8 scalar right.
+pub fn input_move_right(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    let n = state.input_buf.len()
+    if cur >= n {
+        state.input_cursor = n
+        return
+    }
+    let dec = std.text.decode_char(state.input_buf, cur)
+    state.input_cursor = cur + dec.len
+}
+
+/// Moves `state.input_cursor` to the start of the input line.
+pub fn input_move_home(mut state: TuiState) {
+    state.input_cursor = 0
+}
+
+/// Moves `state.input_cursor` to the end of the input line.
+pub fn input_move_end(mut state: TuiState) {
+    state.input_cursor = state.input_buf.len()
+}
+
+/// Deletes the preceding word (and trailing spaces) before `state.input_cursor` (`Ctrl+W`).
+pub fn input_delete_word_back(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    if cur == 0 {
+        return
+    }
+    let start = cur
+    while start > 0 && state.input_buf.byte(start - 1) == 32 {
+        start -= 1
+    }
+    while start > 0 && state.input_buf.byte(start - 1) != 32 {
+        start = std.text.char_start_before(state.input_buf, start)
+    }
+    let head = state.input_buf[0..start].clone()
+    let tail = state.input_buf[cur..state.input_buf.len()].clone()
+    state.input_buf = "$head$tail"
+    state.input_cursor = start
+    reset_completion_state(mut state)
+}
+
+/// Deletes everything before `state.input_cursor` (`Ctrl+U`).
+pub fn input_clear_to_start(mut state: TuiState) {
+    let cur = clamp_cursor(state.input_buf, state.input_cursor)
+    if cur == 0 {
+        return
+    }
+    state.input_buf = state.input_buf[cur..state.input_buf.len()].clone()
+    state.input_cursor = 0
+    reset_completion_state(mut state)
+}
+
+/// Appends `text` to the sent-message history (deduplicating consecutive duplicates, capped at 100).
+pub fn input_history_push(mut state: TuiState, text: str) {
+    let trimmed = text.trim()
+    state.history_idx = .None
+    state.history_draft = ""
+    if trimmed.is_empty() {
+        return
+    }
+    let n = state.input_history.len()
+    if n > 0 && state.input_history[n - 1] == trimmed {
+        return
+    }
+    state.input_history.push(trimmed)
+    if state.input_history.len() > 100 {
+        let kept: Vec<str> = []
+        let start = state.input_history.len() - 100
+        for i in start..state.input_history.len() {
+            kept.push(state.input_history[i].clone())
+        }
+        state.input_history = kept
+    }
+}
+
+/// Steps backward (older) through sent-message history, saving the current draft on entry.
+pub fn input_history_prev(mut state: TuiState) {
+    let n = state.input_history.len()
+    if n == 0 {
+        return
+    }
+    match state.history_idx {
+        .None => {
+            state.history_draft = state.input_buf.clone()
+            let idx = n - 1
+            state.history_idx = .Some(idx)
+            state.input_buf = state.input_history[idx].clone()
+            state.input_cursor = state.input_buf.len()
+        }
+        .Some(idx) => {
+            if idx > 0 {
+                let next_idx = idx - 1
+                state.history_idx = .Some(next_idx)
+                state.input_buf = state.input_history[next_idx].clone()
+                state.input_cursor = state.input_buf.len()
+            }
+        }
+    }
+    reset_completion_state(mut state)
+}
+
+/// Steps forward (newer) through sent-message history, restoring the saved draft at the end.
+pub fn input_history_next(mut state: TuiState) {
+    let .Some(idx) = state.history_idx else { return }
+    if idx + 1 < state.input_history.len() {
+        let next_idx = idx + 1
+        state.history_idx = .Some(next_idx)
+        state.input_buf = state.input_history[next_idx].clone()
+        state.input_cursor = state.input_buf.len()
+    } else {
+        state.history_idx = .None
+        state.input_buf = state.history_draft.clone()
+        state.history_draft = ""
+        state.input_cursor = state.input_buf.len()
+    }
+    reset_completion_state(mut state)
+}
+
+/// Cycles forward or backward through cached Tab autocomplete candidates at `state.input_cursor`.
+pub fn input_cycle_completion(
+    app: bloodirino_core.AppState,
+    mut state: TuiState,
+    backwards: bool,
+) -> bool {
+    let buf = state.input_buf
+    let cur = clamp_cursor(buf, state.input_cursor)
+    if !state.comp_matches.is_empty() && cur == state.comp_word_end {
+        let count = state.comp_matches.len()
+        let next_idx = if backwards {
+            if state.comp_idx == 0 { count - 1 } else { state.comp_idx - 1 }
+        } else {
+            (state.comp_idx + 1) % count
+        }
+        let pick = state.comp_matches[next_idx].clone()
+        let head = buf[0..state.comp_word_start].clone()
+        let tail = buf[state.comp_word_end..buf.len()].clone()
+        let new_end = state.comp_word_start + pick.len() + 1
+        state.input_buf = "$head$pick $tail"
+        state.input_cursor = new_end
+        state.comp_idx = next_idx
+        state.comp_word_end = new_end
+        return true
+    }
+
+    let word_start = cur
+    while word_start > 0 && buf.byte(word_start - 1) != 32 {
+        word_start -= 1
+    }
+    if word_start == cur {
+        reset_completion_state(mut state)
+        return false
+    }
+    let prefix = buf[word_start..cur].clone()
+    let chan = app.active_channel() ?? ""
+    let empty_users: [str; 0] = []
+    let matches = match app.active_tab() {
+        .Some(t) => bloodirino_core.complete_token(prefix, chan, app.emotes, t.recent_users.view_of())
+        .None => bloodirino_core.complete_token(prefix, chan, app.emotes, empty_users)
+    }
+    if matches.is_empty() {
+        reset_completion_state(mut state)
+        return false
+    }
+    let pick_idx: u64 = if backwards { matches.len() - 1 } else { 0 }
+    let pick = matches[pick_idx].clone()
+    let head = buf[0..word_start].clone()
+    let tail = buf[cur..buf.len()].clone()
+    let new_end = word_start + pick.len() + 1
+    state.input_buf = "$head$pick $tail"
+    state.input_cursor = new_end
+    state.comp_matches = matches
+    state.comp_idx = pick_idx
+    state.comp_word_start = word_start
+    state.comp_word_end = new_end
+    true
+}
+
+/// Converts raw bracketed-paste bytes into a single sanitized UTF-8 chat line.
+pub fn paste_bytes_to_line(bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    let raw = std.text.from_utf8_lossy(bytes)
+    let out = ""
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let dec = std.text.decode_char(raw, pos)
+        if dec.c == 13 || dec.c == 10 || dec.c == 9 {
+            std.text.push_byte(mut out, 32)
+        } else if dec.c >= 32 && dec.c != 127 && dec.c != 847 && dec.c != 917504 {
+            std.text.push_char(mut out, dec.c)
+        }
+        pos += dec.len
+    }
+    out
+}
+
+/// Appends sanitized text to `state.search_query`.
+pub fn search_insert(mut state: TuiState, text: str) {
+    let clean = sanitize_control_chars(text)
+    if !clean.is_empty() {
+        state.search_query.push(clean)
+    }
+}
+
+/// Deletes the last UTF-8 scalar from `state.search_query`.
+pub fn search_backspace(mut state: TuiState) {
+    let len = state.search_query.len()
+    if len == 0 {
+        return
+    }
+    let prev = std.text.char_start_before(state.search_query, len)
+    state.search_query = state.search_query[0..prev].clone()
+}

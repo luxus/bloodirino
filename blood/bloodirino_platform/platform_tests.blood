@@ -141,3 +141,14 @@ test "generate_live_wav produces valid RIFF WAVE PCM and caches" {
         assert(std.sys.Fs.exists(path)?)
     }
 }
+
+test "config highlight_words, ignored_users, and stream_player round-trip JSON" {
+    let cfg = default_config()
+    cfg.highlight_words = ["bloodirino", "giveaway"]
+    cfg.ignored_users = ["nightbot"]
+    cfg.stream_player = "mpv"
+    let decoded = decode_config_json(encode_config_json(cfg))?
+    assert(decoded.highlight_words == ["bloodirino", "giveaway"])
+    assert(decoded.ignored_users == ["nightbot"])
+    assert(decoded.stream_player == "mpv")
+}

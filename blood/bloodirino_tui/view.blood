@@ -48,6 +48,15 @@ pub struct TuiState {
     pub status_notice: str
     pub single_pane: bool = false
     pub mention_sound: bool = true
+    pub input_history: Vec<str> = []
+    pub history_idx: Option<u64> = .None
+    pub history_draft: str = ""
+    pub comp_matches: Vec<str> = []
+    pub comp_idx: u64 = 0
+    pub comp_word_start: u64 = 0
+    pub comp_word_end: u64 = 0
+    pub search_mode: bool = false
+    pub search_query: str = ""
 }
 
 /// Direct Kitty Graphics Protocol placement emitted by `render_tui` for post-flush overlay writes.
@@ -70,6 +79,7 @@ priv struct StyledSpan {
     bold: bool
     dim: bool
     italic: bool
+    underline: bool = false
 }
 
 /// Emote coordinate relative to the start of a wrapped line.
@@ -642,12 +652,16 @@ priv fn new_wrapped_line() -> WrappedLine {
     }
 }
 
-priv fn push_span(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool) {
+priv fn push_span_u(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool, underline: bool) {
     if text.is_empty() {
         return
     }
     line.col_width += display_col_len(text)
-    line.spans.push(StyledSpan { text: text.clone(), fg, bg, bold, dim, italic })
+    line.spans.push(StyledSpan { text: text.clone(), fg, bg, bold, dim, italic, underline })
+}
+
+priv fn push_span(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool) {
+    push_span_u(mut line, text, fg, bg, bold, dim, italic, false)
 }
 
 priv fn push_token_wrapped(
@@ -715,9 +729,44 @@ pub fn wrap_message_lines(
     let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
     push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false)
 
-    let mention_bg = if msg.is_mention { tui.Color.rgb(62, 34, 34) } else { tui.Color.default() }
+    let mention_bg = if msg.is_highlight {
+        tui.Color.rgb(56, 46, 20)
+    } else if msg.is_mention {
+        tui.Color.rgb(62, 34, 34)
+    } else {
+        tui.Color.default()
+    }
 
-    if msg.kind == .System || msg.kind == .Notice || msg.kind == .UserNotice {
+    if msg.kind == .UserNotice {
+        let (ev_tag, ev_bg, ev_fg) = if msg.event_kind == "announcement" {
+            ("[ANNOUNCE] ", tui.Color.rgb(30, 44, 64), tui.Color.rgb(125, 205, 255))
+        } else if msg.event_kind == "raid" {
+            ("[RAID] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "subgift" || msg.event_kind == "submysterygift" {
+            ("[GIFT] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "resub" {
+            ("[RESUB] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "sub" {
+            ("[SUB] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else {
+            ("", tui.Color.rgb(44, 28, 66), tui.Color.rgb(190, 165, 235))
+        }
+        if !ev_tag.is_empty() {
+            push_span(mut cur, ev_tag, ev_fg, ev_bg, true, false, false)
+        }
+        let body = sanitize_control_chars(msg.raw_text)
+        let words = body.split(" ")
+        for i in 0..words.len() {
+            let w = words[i].clone()
+            let piece = if i + 1 < words.len() { "$w " } else { w }
+            let pw = display_col_len(piece)
+            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, ev_fg, ev_bg, false, false, true, 2)
+        }
+        lines.push(move cur)
+        return lines
+    }
+
+    if msg.kind == .System || msg.kind == .Notice {
         let notice_fg = tui.Color.rgb(160, 165, 190)
         let body = sanitize_control_chars(msg.raw_text)
         let words = body.split(" ")
@@ -729,6 +778,10 @@ pub fn wrap_message_lines(
         }
         lines.push(move cur)
         return lines
+    }
+
+    if msg.is_first_msg {
+        push_span(mut cur, "[1st] ", tui.Color.rgb(190, 140, 255), mention_bg, true, false, false)
     }
 
     for i in 0..msg.badges.len() {
@@ -849,6 +902,16 @@ pub fn wrap_message_lines(
                     2,
                 )
             }
+            .Link(raw_url) => {
+                let clean_url = sanitize_control_chars(raw_url)
+                let lw = display_col_len(clean_url)
+                if cur.col_width > 0 && cur.col_width + lw > eff_max {
+                    lines.push(move cur)
+                    cur = new_wrapped_line()
+                    push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false)
+                }
+                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, false, false, true)
+            }
             .Emote { id, code, .. } => {
                 let use_kitty = kitty_mode == .Direct || kitty_mode == .Unicode
                 let info_opt = emotes.lookup(id)
@@ -953,13 +1016,18 @@ pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
     let scroll_off = state.tabs[state.active_tab].scroll_offset
     let show_banner = scroll_off > 0
     let show_reply = state.tabs[state.active_tab].reply_target.is_some()
+    let show_search = state.search_mode || !state.search_query.is_empty()
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
-    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
+    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let total_lines: u64 = 0
     let msgs = state.tabs[state.active_tab].messages
+    let has_filter = !state.search_query.is_empty()
     for i in 0..msgs.len() {
+        if has_filter && !bloodirino_core.message_matches_search(msgs[i], state.search_query) {
+            continue
+        }
         total_lines += wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
     }
     if total_lines > chat_height { total_lines - chat_height } else { 0 }
@@ -997,7 +1065,8 @@ pub fn render_tui(
     }
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
     let chat_top_row: u64 = 1 + tab_rows
-    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
+    let show_search = state.search_mode || !state.search_query.is_empty()
+    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let reply_sel_bg = tui.Color.rgb(40, 34, 60)
@@ -1006,8 +1075,12 @@ pub fn render_tui(
     let all_lines: Vec<WrappedLine> = []
     if has_active {
         let msgs = state.tabs[state.active_tab].messages
+        let has_filter = !state.search_query.is_empty()
         for i in 0..msgs.len() {
             let m = msgs[i]
+            if has_filter && !bloodirino_core.message_matches_search(m, state.search_query) {
+                continue
+            }
             let is_sel = !active_reply_id.is_empty() && m.id == active_reply_id
             let clickable = !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice)
             let wrapped = wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
@@ -1170,6 +1243,7 @@ pub fn render_tui(
                     bold: sp.bold,
                     dim: sp.dim,
                     italic: sp.italic,
+                    underline: sp.underline,
                 })
             }
         }
@@ -1243,6 +1317,30 @@ pub fn render_tui(
         v.on_click(UiMsg.CancelReply)
     }
 
+    // 3c. Optional Search Filter Bar
+    if show_search {
+        let search_bg = tui.Color.rgb(32, 36, 52)
+        let sg = v.open_row_keyed("search_bar", tui.Box {
+            background: search_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            justify: .SpaceBetween,
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        v.rich(tui.TextOptions { background: search_bg }) { mut v =>
+            v.span("Search: ", tui.Style { foreground: tui.Color.rgb(125, 205, 255), background: search_bg, bold: true })
+            v.span(state.search_query, tui.Style { foreground: tui.Color.rgb(240, 240, 248), background: search_bg })
+            if state.search_mode {
+                v.span("▏", tui.Style { foreground: tui.Color.rgb(125, 205, 255), background: search_bg, bold: true })
+            }
+        }
+        v.text(if state.search_mode { "Enter:done  Esc:clear" } else { "Ctrl+F:edit  Esc:clear" }, tui.TextOptions {
+            foreground: tui.Color.rgb(145, 155, 180),
+            background: search_bg,
+        })
+        v.end(move sg)
+    }
+
     // 4. Input Bar (with live online dot in front of #channel and viewer count on the right)
     let chan_label = if has_active { "#${state.tabs[state.active_tab].name}" } else { "#-" }
     let (ind_dot, ind_col, right_text, right_col) = if has_active {
@@ -1280,15 +1378,26 @@ pub fn render_tui(
             background: input_bg,
             bold: true,
         })
-        v.span(state.input_buf, tui.Style {
+        let cur = clamp_cursor(state.input_buf, state.input_cursor)
+        let buf_before = state.input_buf[0..cur]
+        let buf_after = state.input_buf[cur..state.input_buf.len()]
+        v.span(buf_before, tui.Style {
             foreground: tui.Color.rgb(240, 240, 248),
             background: input_bg,
         })
-        v.span("▏", tui.Style {
-            foreground: tui.Color.rgb(190, 140, 255),
-            background: input_bg,
-            bold: true,
-        })
+        if !state.search_mode {
+            v.span("▏", tui.Style {
+                foreground: tui.Color.rgb(190, 140, 255),
+                background: input_bg,
+                bold: true,
+            })
+        }
+        if !buf_after.is_empty() {
+            v.span(buf_after, tui.Style {
+                foreground: tui.Color.rgb(240, 240, 248),
+                background: input_bg,
+            })
+        }
     }
     v.text(right_text, tui.TextOptions {
         foreground: right_col,

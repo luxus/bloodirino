@@ -693,3 +693,78 @@ test "toggle_reply_by_msg_index selects, deselects, and switches reply targets" 
     assert state.toggle_reply_by_msg_index(1)
     assert state.tabs[0].reply_target.is_none()
 }
+
+test "URL links, search filters, highlights, ignore list, paints, first-msg, and usernotice events" {
+    let reg = EmoteRegistry.new()
+    let (segs, _) = tokenize_message("check (https://twitch.tv/xqc)! wow", "xqc", reg, [], "luxusai")
+    assert segs.len() == 3
+    assert segs[0] == .Text("check (")
+    assert segs[1] == .Link("https://twitch.tv/xqc")
+    assert segs[2] == .Text(")! wow")
+
+    let parsed_first = parse_irc_command("@id=f1;first-msg=1;display-name=Newbie :newbie!newbie@newbie.tmi.twitch.tv PRIVMSG #xqc :hi!")
+    assert parsed_first is .Some(c1) && irc_command_to_chat_message(move c1) is .Some(m1) && m1.is_first_msg
+
+    let parsed_raid = parse_irc_command("@id=r1;msg-id=raid;login=forsen;system-msg=forsen\\sraided :tmi.twitch.tv USERNOTICE #xqc")
+    assert parsed_raid is .Some(c2) && irc_command_to_chat_message(move c2) is .Some(m2) && m2.event_kind == "raid"
+
+    assert parse_slash_command("/search is:link") == .Search("is:link")
+    assert parse_slash_command("/highlight blood") == .HighlightAdd("blood")
+    assert parse_slash_command("/unhighlight blood") == .HighlightRemove("blood")
+    assert parse_slash_command("/ignore @Troll") == .IgnoreAdd("troll")
+    assert parse_slash_command("/unignore @Troll") == .IgnoreRemove("troll")
+    assert parse_slash_command("/watch") == .Watch(.None)
+    assert parse_slash_command("/watch #forsen") == .Watch(.Some("forsen"))
+    assert parse_slash_command("/open") == .OpenLink
+
+    let state = AppState.new(sample_config(["#xqc"], 20))
+    state.set_user_paint("alice", Rgb { r: 255, g: 0, b: 128 })
+    let _ = state.submit_input_at("/highlight banana", 10)
+    let _ = state.submit_input_at("/ignore spammer", 20)
+    assert state.config.highlight_words == ["banana"]
+    assert state.config.ignored_users == ["spammer"]
+
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "ig1",
+        channel: "xqc",
+        timestamp_ms: 100,
+        author: "Spammer",
+        display_name: "Spammer",
+        color: .None,
+        badges: [],
+        raw_text: "buy coins banana",
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "hl1",
+        channel: "xqc",
+        timestamp_ms: 200,
+        author: "Alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "free banana at https://example.com",
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        is_first_msg: true,
+    }))
+    let msgs = state.tabs[0].messages
+    let found_hl = false
+    for i in 0..msgs.len() {
+        assert msgs[i].author != "Spammer"
+        if msgs[i].id == "hl1" {
+            found_hl = true
+            assert msgs[i].is_highlight && msgs[i].is_mention
+            assert msgs[i].color == .Some(Rgb { r: 255, g: 0, b: 128 })
+            assert message_matches_search(msgs[i], "@alice is:link is:first is:mention banana")
+            assert !message_matches_search(msgs[i], "is:event")
+        }
+    }
+    assert found_hl
+    assert latest_url_in_messages(msgs.view_of()) == .Some("https://example.com")
+}

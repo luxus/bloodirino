@@ -42,6 +42,7 @@ pub struct AppState {
     pub decoded_emotes: Map<str, DecodedEmoteSize>
     pub requested_emotes: Set<str>
     pub failed_emotes: Set<str>
+    pub user_paints: Map<str, Rgb> = Map.new()
     pub system_log: Vec<str>
     pub last_error: Option<str>
 }
@@ -161,6 +162,14 @@ pub fn AppState.active_channel(s: AppState) -> Option<str> {
     match s.active_tab() {
         .Some(tab) => .Some(tab.channel.clone())
         .None => .None
+    }
+}
+
+/// Associates a 7TV username paint color with `login` (case-insensitive).
+pub fn AppState.set_user_paint(mut s: AppState, login: str, color: Rgb) {
+    let key = ascii_lower_str(login.trim())
+    if !key.is_empty() {
+        s.user_paints.insert(key, color)
     }
 }
 
@@ -359,19 +368,30 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
             if norm.is_empty() {
                 return cmds
             }
+            if (msg.kind == .Chat || msg.kind == .Action) && is_user_ignored(s.config.ignored_users.view_of(), msg.author) {
+                return cmds
+            }
             let idx = ensure_tab_no_steal(mut s, norm)
-            let color: Option<Rgb> = match msg.color {
-                .Some(c) => .Some(c)
-                .None => {
-                    if msg.author.is_empty() {
-                        .None
-                    } else {
-                        .Some(default_user_color(msg.author))
+            let paint_opt: Option<Rgb> = match s.user_paints.get_view(ascii_lower_str(msg.author)) {
+                .Some(pc) => .Some(Rgb { r: pc.r, g: pc.g, b: pc.b })
+                .None => .None
+            }
+            let color: Option<Rgb> = match paint_opt {
+                .Some(pc) => .Some(pc)
+                .None => match msg.color {
+                    .Some(c) => .Some(c)
+                    .None => {
+                        if msg.author.is_empty() {
+                            .None
+                        } else {
+                            .Some(default_user_color(msg.author))
+                        }
                     }
                 }
             }
             let segments = msg.segments
             let is_mention = msg.is_mention
+            let is_highlight = msg.is_highlight
             let twitch_emotes = msg.twitch_emotes
             if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
                 let (tok_segs, tok_mention) = tokenize_message(msg.raw_text, norm, s.emotes, twitch_emotes.view_of(), s.nick)
@@ -379,6 +399,10 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 if tok_mention {
                     is_mention = true
                 }
+            }
+            if !is_highlight && (msg.kind == .Chat || msg.kind == .Action) && text_matches_highlights(s.config.highlight_words.view_of(), msg.raw_text) {
+                is_highlight = true
+                is_mention = true
             }
             queue_missing_emotes(mut s, segments, mut cmds)
             queue_missing_badges(mut s, norm, msg.badges.view_of(), mut cmds)
@@ -399,6 +423,10 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 deleted: msg.deleted,
                 is_mention,
                 twitch_emotes,
+                reply: msg.reply,
+                is_highlight,
+                is_first_msg: msg.is_first_msg,
+                event_kind: msg.event_kind,
             }
             push_message_to_tab(mut s, idx, move final_msg)
         }
@@ -595,10 +623,105 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                 cmds.push(.JoinChannel(channel))
                 push_active_notice(mut s, "split ($direction) opened as tab outside Rex")
             }
+            .HighlightAdd(word) => {
+                let low = ascii_lower_str(word.trim())
+                if low.is_empty() {
+                    push_active_notice(mut s, "usage: /highlight <word>")
+                } else {
+                    let exists = false
+                    for i in 0..s.config.highlight_words.len() {
+                        if ascii_lower_str(s.config.highlight_words[i]) == low {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        s.config.highlight_words.push(word.trim())
+                    }
+                    push_active_notice(mut s, "highlight added: ${word.trim()}")
+                }
+            }
+            .HighlightRemove(word) => {
+                let low = ascii_lower_str(word.trim())
+                let kept: Vec<str> = []
+                let removed = false
+                for i in 0..s.config.highlight_words.len() {
+                    if ascii_lower_str(s.config.highlight_words[i]) == low {
+                        removed = true
+                    } else {
+                        kept.push(s.config.highlight_words[i].clone())
+                    }
+                }
+                s.config.highlight_words = kept
+                if removed {
+                    push_active_notice(mut s, "highlight removed: ${word.trim()}")
+                } else {
+                    push_active_notice(mut s, "highlight not found: ${word.trim()}")
+                }
+            }
+            .HighlightList => {
+                if s.config.highlight_words.is_empty() {
+                    push_active_notice(mut s, "highlights: (none)")
+                } else {
+                    let joined = ""
+                    for i in 0..s.config.highlight_words.len() {
+                        if i > 0 { joined = "$joined, " }
+                        joined = "$joined${s.config.highlight_words[i]}"
+                    }
+                    push_active_notice(mut s, "highlights: $joined")
+                }
+            }
+            .IgnoreAdd(user) => {
+                let norm = ascii_lower_str(user.trim())
+                if norm.is_empty() {
+                    push_active_notice(mut s, "usage: /ignore <user>")
+                } else {
+                    let exists = false
+                    for i in 0..s.config.ignored_users.len() {
+                        if ascii_lower_str(s.config.ignored_users[i]) == norm {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        s.config.ignored_users.push(norm.clone())
+                    }
+                    push_active_notice(mut s, "ignored user: @$norm")
+                }
+            }
+            .IgnoreRemove(user) => {
+                let norm = ascii_lower_str(user.trim())
+                let kept: Vec<str> = []
+                let removed = false
+                for i in 0..s.config.ignored_users.len() {
+                    if ascii_lower_str(s.config.ignored_users[i]) == norm {
+                        removed = true
+                    } else {
+                        kept.push(s.config.ignored_users[i].clone())
+                    }
+                }
+                s.config.ignored_users = kept
+                if removed {
+                    push_active_notice(mut s, "unignored user: @$norm")
+                } else {
+                    push_active_notice(mut s, "user not ignored: @$norm")
+                }
+            }
+            .IgnoreList => {
+                if s.config.ignored_users.is_empty() {
+                    push_active_notice(mut s, "ignored users: (none)")
+                } else {
+                    let joined = ""
+                    for i in 0..s.config.ignored_users.len() {
+                        if i > 0 { joined = "$joined, " }
+                        joined = "$joined@${s.config.ignored_users[i]}"
+                    }
+                    push_active_notice(mut s, "ignored users: $joined")
+                }
+            }
+            .Search(_) | .Watch(_) | .OpenLink => {}
             .Help => {
                 push_active_notice(
                     mut s,
-                    "commands: /details, /settings, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
+                    "commands: /details, /settings, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /search [query], /highlight <word>, /unhighlight <word>, /ignore <user>, /unignore <user>, /watch [chan], /open, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
                 )
             }
             .Quit => {

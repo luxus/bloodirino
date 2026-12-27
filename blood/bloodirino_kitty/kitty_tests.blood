@@ -241,3 +241,16 @@ test "encode_osc7577 matches official spec test vectors" {
     assert !encode_osc7577_resume(74877, 1795543200, ["./run.sh"], .None, tok, mut out4)
     assert out4.len() == 0
 }
+
+test "encode_osc8_link wraps valid HTTP(S) URLs and rejects unsafe schemes" {
+    let out = std.bytes.Bytes.new()
+    encode_osc8_link("https://twitch.tv/xqc", "xQc\x1b[31m", mut out)
+    let text = must_utf8(out)
+    assert text.starts_with("\x1b]8;;https://twitch.tv/xqc\x1b\\")
+    assert text.ends_with("\x1b]8;;\x1b\\")
+    assert !text.contains("\x1b[31m")
+
+    out.clear()
+    encode_osc8_link("javascript:alert(1)", "bad", mut out)
+    assert out.len() == 0
+}

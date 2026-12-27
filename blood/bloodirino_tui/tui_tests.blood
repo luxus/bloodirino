@@ -526,3 +526,112 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
     }
     assert saw_avatar
 }
+
+test "input editing, history, paste, completion cycling, search bar, and styled events" {
+    let state = TuiState.new(.Off)
+    input_insert_at(mut state, "héllo world")
+    assert state.input_buf == "héllo world"
+    input_move_left(mut state)
+    input_move_left(mut state)
+    input_delete_word_back(mut state)
+    assert state.input_buf == "héllo ld"
+    input_move_home(mut state)
+    input_insert_at(mut state, ">> ")
+    assert state.input_buf == ">> héllo ld"
+    input_move_end(mut state)
+    input_backspace_at(mut state)
+    assert state.input_buf == ">> héllo l"
+    input_clear_to_start(mut state)
+    assert state.input_buf == ""
+
+    input_history_push(mut state, "first")
+    input_history_push(mut state, "second")
+    input_history_push(mut state, "second")
+    state.input_buf = "draft"
+    input_history_prev(mut state)
+    assert state.input_buf == "second"
+    input_history_prev(mut state)
+    assert state.input_buf == "first"
+    input_history_next(mut state)
+    assert state.input_buf == "second"
+    input_history_next(mut state)
+    assert state.input_buf == "draft"
+
+    assert paste_bytes_to_line(b"line1\nline2\t\x1b[31mok") == "line1 line2 [31mok"
+
+    let cfg = bloodirino_core.AppConfig {
+        channels: ["xqc"],
+        kitty_mode: .Off,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 100,
+    }
+    let core_app = bloodirino_core.AppState.new(cfg)
+    core_app.emotes.set_channel("xqc", [
+        bloodirino_core.EmoteEntry {
+            id: "e1",
+            code: "PogChamp",
+            provider: .SevenTvChannel,
+            zero_width: false,
+            asset: bloodirino_core.EmoteAsset { url: "https://cdn.7tv.app/e1", width: 32, height: 32, animated: false, format: "webp" },
+        },
+        bloodirino_core.EmoteEntry {
+            id: "e2",
+            code: "PogU",
+            provider: .SevenTvChannel,
+            zero_width: false,
+            asset: bloodirino_core.EmoteAsset { url: "https://cdn.7tv.app/e2", width: 32, height: 32, animated: false, format: "webp" },
+        },
+    ])
+    state.input_buf = "Pog"
+    state.input_cursor = 3
+    assert input_cycle_completion(core_app, mut state, false)
+    let first_pick = state.input_buf.clone()
+    assert input_cycle_completion(core_app, mut state, false)
+    assert state.input_buf != first_pick
+    assert input_cycle_completion(core_app, mut state, true)
+    assert state.input_buf == first_pick
+
+    let idx = state.ensure_tab("xqc", .Joined)
+    state.push_message(idx, bloodirino_core.ChatMessage {
+        id: "ev1",
+        channel: "xqc",
+        timestamp_ms: 1000,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "Alice raided with 500 viewers",
+        segments: [.Text("Alice raided with 500 viewers")],
+        kind: .UserNotice,
+        deleted: false,
+        is_mention: false,
+        event_kind: "raid",
+    })
+    state.push_message(idx, bloodirino_core.ChatMessage {
+        id: "ch1",
+        channel: "xqc",
+        timestamp_ms: 2000,
+        author: "bob",
+        display_name: "Bob",
+        color: .None,
+        badges: [],
+        raw_text: "hi https://twitch.tv/xqc",
+        segments: [.Text("hi "), .Link("https://twitch.tv/xqc")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        is_first_msg: true,
+    })
+    state.search_mode = true
+    state.search_query = "is:link"
+    let app = tui.TestApp.new<UiMsg>(100, 24)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 24, mut v)
+    }
+    let rendered = app.text()
+    assert rendered.contains("Search: is:link")
+    assert rendered.contains("[1st]")
+    assert rendered.contains("https://twitch.tv/xqc")
+    assert !rendered.contains("raided with 500")
+}

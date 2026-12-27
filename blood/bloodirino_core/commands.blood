@@ -19,6 +19,15 @@ pub enum SlashCommand {
     CancelReply
     Details
     Settings
+    Search(str)
+    HighlightAdd(str)
+    HighlightRemove(str)
+    HighlightList
+    IgnoreAdd(str)
+    IgnoreRemove(str)
+    IgnoreList
+    Watch(Option<str>)
+    OpenLink
     Help
     Quit
     Unknown(str)
@@ -157,6 +166,59 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
     }
     if cmd == "settings" || cmd == "config" {
         return .Settings
+    }
+    if cmd == "search" {
+        return .Search(rest)
+    }
+    if cmd == "highlight" {
+        if rest.is_empty() {
+            return .HighlightList
+        }
+        return .HighlightAdd(rest)
+    }
+    if cmd == "unhighlight" {
+        if rest.is_empty() {
+            return .Unknown("usage: /unhighlight <word>")
+        }
+        return .HighlightRemove(rest)
+    }
+    if cmd == "highlights" {
+        return .HighlightList
+    }
+    if cmd == "ignore" {
+        if rest.is_empty() {
+            return .IgnoreList
+        }
+        let u = if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest }
+        let norm = ascii_lower_str(u.trim())
+        if norm.is_empty() {
+            return .Unknown("usage: /ignore <user>")
+        }
+        return .IgnoreAdd(norm)
+    }
+    if cmd == "unignore" {
+        let u = if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest }
+        let norm = ascii_lower_str(u.trim())
+        if norm.is_empty() {
+            return .Unknown("usage: /unignore <user>")
+        }
+        return .IgnoreRemove(norm)
+    }
+    if cmd == "ignores" {
+        return .IgnoreList
+    }
+    if cmd == "watch" {
+        if rest.is_empty() {
+            return .Watch(.None)
+        }
+        let chan = normalize_channel(rest)
+        if chan.is_empty() {
+            return .Watch(.None)
+        }
+        return .Watch(.Some(chan))
+    }
+    if cmd == "open" {
+        return .OpenLink
     }
     if cmd == "help" {
         return .Help

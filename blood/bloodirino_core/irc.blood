@@ -27,6 +27,7 @@ pub enum IrcCommand {
         text: str
         is_action: bool
         reply: Option<ReplyInfo>
+        first_msg: bool
     }
     Notice {
         id: str
@@ -46,6 +47,7 @@ pub enum IrcCommand {
         timestamp_ms: u64
         system_msg: str
         text: str
+        msg_id: str
     }
     ClearChat {
         channel: str
@@ -467,7 +469,7 @@ pub fn parse_irc_command(line: str) -> Option<IrcCommand> {
 /// Converts a `PrivMsg` or `UserNotice` command into a normalized `ChatMessage`.
 pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> {
     match move cmd {
-        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, reply } => {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, reply, first_msg } => {
             let kind = if is_action { MessageKind.Action } else { MessageKind.Chat }
             .Some(ChatMessage {
                 id,
@@ -484,9 +486,10 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 is_mention: false,
                 twitch_emotes: emotes,
                 reply,
+                is_first_msg: first_msg,
             })
         }
-        .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text } => {
+        .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text, msg_id } => {
             let body = if text.is_empty() {
                 system_msg
             } else if system_msg.is_empty() {
@@ -508,6 +511,7 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 deleted: false,
                 is_mention: false,
                 twitch_emotes: emotes,
+                event_kind: msg_id,
             })
         }
         _ => .None
@@ -590,6 +594,7 @@ priv fn decode_irc_command(
             }
             .None => .None
         }
+        let first_msg = tag_or_empty(tags, "first-msg") == "1"
         return .PrivMsg {
             id,
             channel: normalize_channel(first_param),
@@ -602,6 +607,7 @@ priv fn decode_irc_command(
             text,
             is_action,
             reply,
+            first_msg,
         }
     }
     if cmd == "NOTICE" {
@@ -634,6 +640,7 @@ priv fn decode_irc_command(
         let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
         let id = tag_or_empty(tags, "id")
         let system_msg = tag_or_empty(tags, "system-msg")
+        let msg_id = tag_or_empty(tags, "msg-id")
         return .UserNotice {
             id,
             channel: normalize_channel(first_param),
@@ -645,6 +652,7 @@ priv fn decode_irc_command(
             timestamp_ms,
             system_msg,
             text: trail,
+            msg_id,
         }
     }
     if cmd == "CLEARCHAT" {
