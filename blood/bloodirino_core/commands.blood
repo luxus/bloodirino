@@ -28,6 +28,13 @@ pub enum SlashCommand {
     IgnoreList
     Watch(Option<str>)
     OpenLink
+    Timeout { user: str, duration_s: u64, reason: str }
+    Ban { user: str, reason: str }
+    Unban(str)
+    DeleteMsg(Option<str>)
+    UserCard(str)
+    EmotePicker(str)
+    Mentions
     Help
     Quit
     Unknown(str)
@@ -219,6 +226,90 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
     }
     if cmd == "open" {
         return .OpenLink
+    }
+    if cmd == "timeout" {
+        if rest.is_empty() {
+            return .Unknown("usage: /timeout <user> [seconds] [reason]")
+        }
+        let user = ""
+        let duration_s: u64 = 600
+        let reason = ""
+        if try { std.text.split_once(rest, " ")? } is .Ok(p1) {
+            let raw_u = p1.before.trim()
+            user = ascii_lower_str(if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u })
+            let tail = p1.after.trim()
+            if !tail.is_empty() {
+                if try { std.text.split_once(tail, " ")? } is .Ok(p2) {
+                    let dur_opt: Option<u64> = try { std.num.parse_u64(p2.before.trim())? }
+                    if dur_opt is .Some(d) {
+                        duration_s = if d == 0 { 1 } else { d }
+                        reason = p2.after.trim()
+                    } else {
+                        reason = tail
+                    }
+                } else {
+                    let dur_opt: Option<u64> = try { std.num.parse_u64(tail)? }
+                    if dur_opt is .Some(d) {
+                        duration_s = if d == 0 { 1 } else { d }
+                    } else {
+                        reason = tail
+                    }
+                }
+            }
+        } else {
+            user = ascii_lower_str(if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest })
+        }
+        if user.is_empty() {
+            return .Unknown("usage: /timeout <user> [seconds] [reason]")
+        }
+        return .Timeout { user, duration_s, reason }
+    }
+    if cmd == "ban" {
+        if rest.is_empty() {
+            return .Unknown("usage: /ban <user> [reason]")
+        }
+        if try { std.text.split_once(rest, " ")? } is .Ok(pair) {
+            let raw_u = pair.before.trim()
+            let user = ascii_lower_str(if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u })
+            if user.is_empty() {
+                return .Unknown("usage: /ban <user> [reason]")
+            }
+            return .Ban { user, reason: pair.after.trim() }
+        }
+        let user = ascii_lower_str(if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest })
+        if user.is_empty() {
+            return .Unknown("usage: /ban <user> [reason]")
+        }
+        return .Ban { user, reason: "" }
+    }
+    if cmd == "unban" {
+        let raw_u = rest.trim()
+        let user = ascii_lower_str(if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u })
+        if user.is_empty() {
+            return .Unknown("usage: /unban <user>")
+        }
+        return .Unban(user)
+    }
+    if cmd == "delete" {
+        let id = rest.trim()
+        if id.is_empty() {
+            return .DeleteMsg(.None)
+        }
+        return .DeleteMsg(.Some(id))
+    }
+    if cmd == "user" || cmd == "u" {
+        let raw_u = rest.trim()
+        let user = ascii_lower_str(if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u })
+        if user.is_empty() {
+            return .Unknown("usage: /user <username>")
+        }
+        return .UserCard(user)
+    }
+    if cmd == "emotes" {
+        return .EmotePicker(rest.trim())
+    }
+    if cmd == "mentions" {
+        return .Mentions
     }
     if cmd == "help" {
         return .Help

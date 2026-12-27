@@ -152,3 +152,16 @@ test "config highlight_words, ignored_users, and stream_player round-trip JSON" 
     assert(decoded.ignored_users == ["nightbot"])
     assert(decoded.stream_player == "mpv")
 }
+
+test "mention log append, read, and round-trip in temp dir" {
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("bloodirino-mentions")?
+        defer tmp.close_quiet()
+        append_mention_log_in(tmp.path(), MentionLogEntry { timestamp_ms: 1000, channel: "xqc", author: "Alice", text: "@you hi" })
+        append_mention_log_in(tmp.path(), MentionLogEntry { timestamp_ms: 2000, channel: "forsen", author: "Bob", text: "@you yo" })
+        let items = read_mention_log_from(std.path.join(tmp.path(), "mentions_log.jsonl"))
+        assert(items.len() == 2)
+        assert(items[0].channel == "xqc" && items[0].author == "Alice")
+        assert(items[1].channel == "forsen" && items[1].text == "@you yo")
+    }
+}

@@ -595,6 +595,93 @@ pub fn run_backend_worker(
                             }
                         }
                     }
+                    .ModBan { channel, room_id, target_login, duration_s, reason } => {
+                        match auth {
+                            .None => emit_notice(evt_tx, .Some(channel), "Login required for moderation commands.")
+                            .Some(creds) => {
+                                let cid = std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_CLIENT_ID") ?? (
+                                    match (try bloodirino_platform.load_config()) {
+                                        .Ok(c) => c.twitch_client_id
+                                        .Err(_) => ""
+                                    }
+                                )
+                                if cid.is_empty() {
+                                    emit_notice(evt_tx, .Some(channel), "Missing twitch_client_id (set in config.json or BLOODIRINO_TWITCH_CLIENT_ID).")
+                                } else if creds.user_id.is_empty() {
+                                    emit_notice(evt_tx, .Some(channel), "Missing moderator user_id; re-login with /login.")
+                                } else {
+                                    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+                                    let hscope = HelixModScope { broadcaster_id: room_id, moderator_id: creds.user_id.clone() }
+                                    match (try helix_lookup_user_id(hauth, target_login)) {
+                                        .Ok(target_id) => {
+                                            match (try helix_ban_or_timeout(hauth, hscope, target_id, duration_s, reason)) {
+                                                .Ok(_) => {
+                                                    let label = match duration_s {
+                                                        .Some(d) => "Timed out @$target_login (${d}s)"
+                                                        .None => "Banned @$target_login"
+                                                    }
+                                                    emit_notice(evt_tx, .Some(channel), label)
+                                                }
+                                                .Err(err) => emit_notice(evt_tx, .Some(channel), "Moderation failed: $err")
+                                            }
+                                        }
+                                        .Err(err) => emit_notice(evt_tx, .Some(channel), "User lookup failed: $err")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ModUnban { channel, room_id, target_login } => {
+                        match auth {
+                            .None => emit_notice(evt_tx, .Some(channel), "Login required for /unban.")
+                            .Some(creds) => {
+                                let cid = std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_CLIENT_ID") ?? (
+                                    match (try bloodirino_platform.load_config()) {
+                                        .Ok(c) => c.twitch_client_id
+                                        .Err(_) => ""
+                                    }
+                                )
+                                if cid.is_empty() {
+                                    emit_notice(evt_tx, .Some(channel), "Missing twitch_client_id (set in config.json or BLOODIRINO_TWITCH_CLIENT_ID).")
+                                } else {
+                                    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+                                    let hscope = HelixModScope { broadcaster_id: room_id, moderator_id: creds.user_id.clone() }
+                                    match (try helix_lookup_user_id(hauth, target_login)) {
+                                        .Ok(target_id) => {
+                                            match (try helix_unban(hauth, hscope, target_id)) {
+                                                .Ok(_) => emit_notice(evt_tx, .Some(channel), "Unbanned @$target_login")
+                                                .Err(err) => emit_notice(evt_tx, .Some(channel), "Unban failed: $err")
+                                            }
+                                        }
+                                        .Err(err) => emit_notice(evt_tx, .Some(channel), "User lookup failed: $err")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ModDeleteMsg { channel, room_id, msg_id } => {
+                        match auth {
+                            .None => emit_notice(evt_tx, .Some(channel), "Login required for /delete.")
+                            .Some(creds) => {
+                                let cid = std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_CLIENT_ID") ?? (
+                                    match (try bloodirino_platform.load_config()) {
+                                        .Ok(c) => c.twitch_client_id
+                                        .Err(_) => ""
+                                    }
+                                )
+                                if cid.is_empty() {
+                                    emit_notice(evt_tx, .Some(channel), "Missing twitch_client_id (set in config.json or BLOODIRINO_TWITCH_CLIENT_ID).")
+                                } else {
+                                    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+                                    let hscope = HelixModScope { broadcaster_id: room_id, moderator_id: creds.user_id.clone() }
+                                    match (try helix_delete_message(hauth, hscope, msg_id)) {
+                                        .Ok(_) => emit_notice(evt_tx, .Some(channel), "Deleted message $msg_id")
+                                        .Err(err) => emit_notice(evt_tx, .Some(channel), "Delete failed: $err")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .Shutdown => {
                         running = false
                     }

@@ -635,3 +635,66 @@ test "input editing, history, paste, completion cycling, search bar, and styled 
     assert rendered.contains("https://twitch.tv/xqc")
     assert !rendered.contains("raided with 500")
 }
+
+test "live event banner and popup views render cleanly" {
+    let state = TuiState.new(.Off)
+    let idx = state.ensure_tab("xqc", .Joined)
+    state.tabs[idx].live_event = .Some(bloodirino_core.ChannelLiveEvent {
+        kind: .Poll,
+        id: "p1",
+        title: "Next game?",
+        summary: "CS2 (50) | Variety (80)",
+    })
+    let app = tui.TestApp.new<UiMsg>(100, 24)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 24, mut v)
+    }
+    let t = app.text()
+    assert t.contains("[POLL]")
+    assert t.contains("Next game?")
+
+    let uc_snap = UserCardSnapshot { channel: "xqc", login: "alice", recent_messages: ["12:00 hi chat"] }
+    assert decode_usercard_json(encode_usercard_json(uc_snap)) == uc_snap
+    let _ = app.draw { mut v =>
+        render_usercard_view(uc_snap, .Some(bloodirino_net.UserCardProfile {
+            login: "alice",
+            display_name: "Alice",
+            bio: "gamer",
+            created_at: "2020-01-01",
+            followers: 99,
+            is_partner: true,
+        }), mut v)
+    }
+    assert app.text().contains("Usercard — @alice")
+    assert app.text().contains("[PARTNER]")
+    assert app.text().contains("12:00 hi chat")
+
+    let em_snap = EmotePickerSnapshot {
+        channel: "xqc",
+        emotes: [EmotePickerItem { code: "PogU", provider: "channel" }],
+    }
+    assert decode_emotes_json(encode_emotes_json(em_snap)) == em_snap
+    let _ = app.draw { mut v =>
+        render_emotes_view("xqc", "pog", em_snap.emotes.view_of(), 0, 20, mut v)
+    }
+    assert app.text().contains("PogU")
+
+    let _ = app.draw { mut v =>
+        render_mentions_view([bloodirino_platform.MentionLogEntry { timestamp_ms: 0, channel: "xqc", author: "Bob", text: "@you hey" }], 0, 20, mut v)
+    }
+    assert app.text().contains("[xqc] Bob: @you hey")
+
+    let _ = app.draw { mut v =>
+        render_hud_view([HudBlockItem {
+            block_id: "b1",
+            session_label: "bloodirino",
+            label: "xqc",
+            state: "blocked",
+            message: "@you hi",
+            has_mention: true,
+            size_text: "120x40",
+        }], 0, mut v)
+    }
+    assert app.text().contains("[MENTION]")
+    assert app.text().contains("120x40")
+}

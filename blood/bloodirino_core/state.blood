@@ -26,6 +26,7 @@ pub struct TabState {
     pub stream_status: StreamStatus = StreamStatus {}
     pub stream_status_known: bool = false
     pub pinned_message: Option<PinnedMessage> = .None
+    pub live_event: Option<ChannelLiveEvent> = .None
 }
 
 /// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
@@ -362,6 +363,12 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
         .PinnedMessageUpdated { channel, pinned } => {
             let idx = ensure_tab_no_steal(mut s, channel)
             s.tabs[idx].pinned_message = pinned
+        }
+        .ChannelEventUpdated { channel, event } => {
+            let norm = normalize_channel(channel)
+            if norm.is_empty() { return cmds }
+            let idx = ensure_tab_no_steal(mut s, norm)
+            s.tabs[idx].live_event = event
         }
         .MessageReceived(msg) => {
             let norm = normalize_channel(msg.channel)
@@ -717,11 +724,74 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                     push_active_notice(mut s, "ignored users: $joined")
                 }
             }
-            .Search(_) | .Watch(_) | .OpenLink => {}
+            .Timeout { user, duration_s, reason } => {
+                if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    match tab.room_id.clone() {
+                        .Some(rid) if !rid.is_empty() => {
+                            cmds.push(.ModBan { channel: ch, room_id: rid, target_login: user, duration_s: .Some(duration_s), reason })
+                        }
+                        _ => {
+                            push_active_notice(mut s, "room-id not ready yet for #$ch")
+                        }
+                    }
+                }
+            }
+            .Ban { user, reason } => {
+                if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    match tab.room_id.clone() {
+                        .Some(rid) if !rid.is_empty() => {
+                            cmds.push(.ModBan { channel: ch, room_id: rid, target_login: user, duration_s: .None, reason })
+                        }
+                        _ => {
+                            push_active_notice(mut s, "room-id not ready yet for #$ch")
+                        }
+                    }
+                }
+            }
+            .Unban(user) => {
+                if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    match tab.room_id.clone() {
+                        .Some(rid) if !rid.is_empty() => {
+                            cmds.push(.ModUnban { channel: ch, room_id: rid, target_login: user })
+                        }
+                        _ => {
+                            push_active_notice(mut s, "room-id not ready yet for #$ch")
+                        }
+                    }
+                }
+            }
+            .DeleteMsg(id_opt) => {
+                if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    let msg_id = match id_opt {
+                        .Some(id) => id
+                        .None => match tab.reply_target {
+                            .Some(rt) => rt.parent_msg_id.clone()
+                            .None => ""
+                        }
+                    }
+                    if msg_id.is_empty() {
+                        push_active_notice(mut s, "usage: /delete <msg-id> (or select a message to reply first)")
+                    } else {
+                        match tab.room_id.clone() {
+                            .Some(rid) if !rid.is_empty() => {
+                                cmds.push(.ModDeleteMsg { channel: ch, room_id: rid, msg_id })
+                            }
+                            _ => {
+                                push_active_notice(mut s, "room-id not ready yet for #$ch")
+                            }
+                        }
+                    }
+                }
+            }
+            .Search(_) | .Watch(_) | .OpenLink | .UserCard(_) | .EmotePicker(_) | .Mentions => {}
             .Help => {
                 push_active_notice(
                     mut s,
-                    "commands: /details, /settings, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /search [query], /highlight <word>, /unhighlight <word>, /ignore <user>, /unignore <user>, /watch [chan], /open, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
+                    "commands: /details, /settings, /user <name>, /emotes [filter], /mentions, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /search [query], /highlight <word>, /unhighlight <word>, /ignore <user>, /unignore <user>, /timeout <user> [s] [reason], /ban <user> [reason], /unban <user>, /delete [id], /watch [chan], /open, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
                 )
             }
             .Quit => {

@@ -69,6 +69,13 @@ pub struct EmoteEntry {
     pub asset: EmoteAsset
 }
 
+/// One frame of a decoded animated emote (RGBA8 pixels + frame delay in milliseconds).
+@derive(Eq)
+pub struct EmoteFrame {
+    pub rgba: Vec<u8>
+    pub delay_ms: u32
+}
+
 /// Decoded RGBA8 pixel buffer ready for Kitty Graphics transmission or future GPU upload.
 @derive(Eq)
 pub struct DecodedEmote {
@@ -77,6 +84,7 @@ pub struct DecodedEmote {
     pub width: u32
     pub height: u32
     pub rgba: Vec<u8>
+    pub frames: Vec<EmoteFrame> = []
 }
 
 /// Twitch chat badge identifier and version string (for example `moderator`/`1`).
@@ -198,6 +206,23 @@ pub struct StartupWindow {
     pub channels: Vec<str> = []
 }
 
+/// Active Twitch EventSub channel event displayed as a banner above chat.
+@derive(Copy, Eq, Show)
+pub enum ChannelEventKind {
+    Poll
+    Prediction
+    HypeTrain
+}
+
+/// Snapshot of an active poll, prediction, or hype train for a channel.
+@derive(Eq, Show)
+pub struct ChannelLiveEvent {
+    pub kind: ChannelEventKind
+    pub id: str
+    pub title: str
+    pub summary: str
+}
+
 /// User configuration persisted in `config.json`.
 @derive(Eq, Show)
 pub struct AppConfig {
@@ -231,6 +256,9 @@ pub enum BackendCmd {
     RefreshStreamStatus(str)
     PlayMentionSound
     PlayLiveSound
+    ModBan { channel: str, room_id: str, target_login: str, duration_s: Option<u64>, reason: str }
+    ModUnban { channel: str, room_id: str, target_login: str }
+    ModDeleteMsg { channel: str, room_id: str, msg_id: str }
     Shutdown
 }
 
@@ -249,6 +277,7 @@ pub enum BackendEvent {
     ChannelBadgesLoaded { channel: str, badges: Vec<BadgeEntry> }
     StreamStatusUpdated { channel: str, status: StreamStatus }
     PinnedMessageUpdated { channel: str, pinned: Option<PinnedMessage> }
+    ChannelEventUpdated { channel: str, event: Option<ChannelLiveEvent> }
     EmoteImageReady(DecodedEmote)
     EmoteImageFailed { id: str, error: str }
     AuthUpdated(AuthStatus)

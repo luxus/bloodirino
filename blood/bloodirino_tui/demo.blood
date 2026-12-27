@@ -437,3 +437,277 @@ pub fn encode_demo_frame_report(
     }
     out
 }
+
+priv fn handle_demo_key_event(mut state: TuiState, ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return false
+            }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            let alt = (mods & terminal.MOD_ALT) != 0
+            if ctrl && (code == 113 || code == 81 || code == 99 || code == 67) {
+                return true
+            }
+            if code == terminal.KEY_ESCAPE {
+                if state.active_tab < state.tabs.len() {
+                    state.tabs[state.active_tab].reply_target = .None
+                }
+                return false
+            }
+            if (ctrl && (code == 114 || code == 82)) || (alt && code == terminal.KEY_UP) {
+                if state.active_tab < state.tabs.len() && !state.tabs[state.active_tab].messages.is_empty() {
+                    let tab = state.tabs[state.active_tab]
+                    let i = tab.messages.len()
+                    while i > 0 {
+                        i -= 1
+                        let m = tab.messages[i]
+                        if !m.id.is_empty() && m.kind == .Chat {
+                            state.tabs[state.active_tab].reply_target = .Some(bloodirino_core.ReplyInfo {
+                                parent_msg_id: m.id.clone(),
+                                parent_user_login: m.author.clone(),
+                                parent_display_name: m.display_name.clone(),
+                                parent_body: m.raw_text.clone(),
+                            })
+                            break
+                        }
+                    }
+                }
+                return false
+            }
+            if alt && code >= 49 && code <= 57 {
+                state.select_tab((code - 49).to_u64())
+                return false
+            }
+            if code == terminal.KEY_TAB {
+                if (mods & terminal.MOD_SHIFT) != 0 {
+                    state.prev_tab()
+                } else {
+                    state.next_tab()
+                }
+                return false
+            }
+            if code == terminal.KEY_PAGE_UP {
+                state.scroll_up(5)
+                return false
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                state.scroll_down(5)
+                return false
+            }
+            if code == terminal.KEY_END {
+                state.scroll_to_bottom()
+                return false
+            }
+            if code == terminal.KEY_BACKSPACE {
+                input_backspace_at(mut state)
+                return false
+            }
+            if code == terminal.KEY_ENTER {
+                let text = state.input_take().trim()
+                if text.is_empty() {
+                    return false
+                }
+                if text == "/quit" {
+                    return true
+                }
+                if text.starts_with("/join ") {
+                    let ch = bloodirino_core.normalize_channel(text[6..text.len()])
+                    if !ch.is_empty() {
+                        let idx = state.ensure_tab(ch, .Joined)
+                        state.select_tab(idx)
+                    }
+                } else {
+                    let chan = state.active_channel_name()
+                    if !chan.is_empty() {
+                        let rep_opt: Option<bloodirino_core.ReplyInfo> = if state.active_tab < state.tabs.len() {
+                            let r = state.tabs[state.active_tab].reply_target.clone()
+                            state.tabs[state.active_tab].reply_target = .None
+                            r
+                        } else {
+                            .None
+                        }
+                        state.push_message(state.active_tab, bloodirino_core.ChatMessage {
+                            id: "local",
+                            channel: chan,
+                            timestamp_ms: 0,
+                            author: "you",
+                            display_name: "you",
+                            color: .Some(bloodirino_core.Rgb { r: 190, g: 140, b: 255 }),
+                            badges: [],
+                            raw_text: text.clone(),
+                            segments: [.Text(text)],
+                            kind: .Chat,
+                            deleted: false,
+                            is_mention: false,
+                            reply: rep_opt,
+                        })
+                    }
+                }
+                return false
+            }
+            if !ctrl && !alt && code >= 32 && code < 127 {
+                input_insert_at(mut state, std.text.from_scalar(code))
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn apply_demo_ui_msg(mut state: TuiState, msg: UiMsg) {
+    match msg {
+        .SelectTab(idx) => { state.select_tab(idx) }
+        .JoinPrompt => {
+            state.input_buf = "/join "
+            state.input_cursor = state.input_buf.len()
+        }
+        .ToggleScroll => { state.scroll_to_bottom() }
+        .ReplyToMessage(midx) => {
+            if state.active_tab < state.tabs.len() && midx < state.tabs[state.active_tab].messages.len() {
+                let m = state.tabs[state.active_tab].messages[midx]
+                if !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice) {
+                    if state.tabs[state.active_tab].reply_target is .Some(cur) && cur.parent_msg_id == m.id {
+                        state.tabs[state.active_tab].reply_target = .None
+                    } else {
+                        state.tabs[state.active_tab].reply_target = .Some(bloodirino_core.ReplyInfo {
+                            parent_msg_id: m.id.clone(),
+                            parent_user_login: m.author.clone(),
+                            parent_display_name: m.display_name.clone(),
+                            parent_body: m.raw_text.clone(),
+                        })
+                    }
+                }
+            }
+        }
+        .CancelReply => {
+            if state.active_tab < state.tabs.len() {
+                state.tabs[state.active_tab].reply_target = .None
+            }
+        }
+        .Noop => {}
+    }
+}
+
+/// Runs the interactive offline `--demo` showcase TUI.
+pub fn run_demo_tui(
+    eff_kitty: bloodirino_core.KittyMode,
+) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
+    let (state, demo_emotes, _) = build_demo_state(eff_kitty)
+    let decoded_map: Map<str, bloodirino_core.DecodedEmote> = Map.new()
+    for i in 0..demo_emotes.len() {
+        let em = demo_emotes[i]
+        decoded_map.insert(em.id.clone(), em.clone())
+    }
+    let caps = terminal.caps_from_env()
+    let cfg = tui.RunConfig {}
+    let h = tui.open_host(cfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        let _ = write_stdout("bloodirino: stdout is not a TTY (use --dump-demo-frame for headless output)\n")
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let cols = if ws.ws_col > 0 { ws.ws_col } else { 100 }
+    let rows = if ws.ws_row > 0 { ws.ws_row } else { 30 }
+    let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+    rt.set_title("bloodirino (demo)")
+
+    let kitty_buf = std.bytes.Bytes.with_capacity(16384)
+    let uploaded: Map<str, bool> = Map.new()
+    let empty_evicted: [u32; 0] = []
+    let events: Vec<terminal.Event> = Vec.with_capacity(64)
+    let scratch: [u8; 4096] = [0; 4096]
+    let quit = false
+    let next_pid: u32 = 1
+
+    while !quit && h.is_tty() {
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) {
+            break
+        }
+        if rt.is_dirty() {
+            let placements: Vec<PlannedEmotePlacement> = []
+            let now = h.now()
+            let cur_cols = rt.cols
+            let cur_rows = rt.rows
+            let _ = rt.render(now, { mut v =>
+                placements = render_tui(state, cur_cols, cur_rows, mut v)
+            })
+            if !rt.flush(mut h) {
+                break
+            }
+            flush_kitty_overlay(
+                state.kitty_mode,
+                placements.view_of(),
+                decoded_map,
+                state,
+                mut uploaded,
+                empty_evicted,
+                mut next_pid,
+                mut kitty_buf,
+                mut h,
+            )
+        }
+        let dl = h.now() + 50_000_000u64
+        let ready = rt.poll_host(mut h, wch, dl, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            let now_ev = h.now()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), now_ev)
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    if kind == terminal.MOUSE_SCROLL_UP {
+                        state.scroll_up(3)
+                    } else {
+                        state.scroll_down(3)
+                    }
+                    let max_s = compute_active_max_scroll(state, rt.cols, rt.rows)
+                    if state.active_tab < state.tabs.len() && state.tabs[state.active_tab].scroll_offset > max_s {
+                        state.tabs[state.active_tab].scroll_offset = max_s
+                    }
+                    rt.mark_dirty()
+                } else if ev is .Paste { span } {
+                    let rx_v = rt.rx.view_of()
+                    let s_off = span.off.to_u64()
+                    let s_end = s_off + span.len.to_u64()
+                    if s_end <= rx_v.len() {
+                        let pasted = paste_bytes_to_line(rx_v[s_off..s_end])
+                        if state.search_mode { search_insert(mut state, pasted) } else { input_insert_at(mut state, pasted) }
+                        rt.mark_dirty()
+                    }
+                } else if rt.route_event(ev) is .Some(ix) {
+                    if rt.msg_at(ix) is .Some(ui_msg) {
+                        apply_demo_ui_msg(mut state, ui_msg)
+                        rt.mark_dirty()
+                    }
+                } else {
+                    if handle_demo_key_event(mut state, ev) {
+                        quit = true
+                        break
+                    }
+                    rt.mark_dirty()
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+
+    if state.kitty_mode == .Direct || state.kitty_mode == .Unicode {
+        kitty_buf.clear()
+        bloodirino_kitty.encode_delete_placements(mut kitty_buf)
+        let _ = h.write(kitty_buf.view_of())
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}

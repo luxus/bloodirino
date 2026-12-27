@@ -33,6 +33,7 @@ pub struct TuiChannelTab {
     pub scroll_offset: u64
     pub reply_target: Option<bloodirino_core.ReplyInfo> = .None
     pub stream_status: bloodirino_core.StreamStatus = bloodirino_core.StreamStatus {}
+    pub live_event: Option<bloodirino_core.ChannelLiveEvent> = .None
 }
 
 /// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
@@ -1017,8 +1018,9 @@ pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
     let show_banner = scroll_off > 0
     let show_reply = state.tabs[state.active_tab].reply_target.is_some()
     let show_search = state.search_mode || !state.search_query.is_empty()
+    let show_event = state.tabs[state.active_tab].live_event.is_some()
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
-    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let chrome_rows: u64 = tab_rows + 1 + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let total_lines: u64 = 0
@@ -1063,10 +1065,16 @@ pub fn render_tui(
         .Some(rt) => rt.parent_msg_id.clone()
         .None => ""
     }
+    let active_event_opt: Option<bloodirino_core.ChannelLiveEvent> = if has_active {
+        state.tabs[state.active_tab].live_event.clone()
+    } else {
+        .None
+    }
+    let show_event = active_event_opt.is_some()
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
-    let chat_top_row: u64 = 1 + tab_rows
+    let chat_top_row: u64 = 1 + tab_rows + (if show_event { 1 } else { 0 })
     let show_search = state.search_mode || !state.search_query.is_empty()
-    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let chrome_rows: u64 = tab_rows + 1 + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let reply_sel_bg = tui.Color.rgb(40, 34, 60)
@@ -1196,6 +1204,28 @@ pub fn render_tui(
         v.end(move add_g)
         v.on_click(UiMsg.JoinPrompt)
         v.end(move tab_bar)
+    }
+
+    // 1b. Optional Active Channel Event Banner (Poll / Prediction / Hype Train)
+    if active_event_opt is .Some(lev) {
+        let (ev_badge, ev_bg, ev_fg) = match lev.kind {
+            .Poll => ("[POLL] ", tui.Color.rgb(34, 48, 72), tui.Color.rgb(125, 205, 255))
+            .Prediction => ("[PREDICTION] ", tui.Color.rgb(54, 34, 72), tui.Color.rgb(220, 165, 255))
+            .HypeTrain => ("[HYPE] ", tui.Color.rgb(74, 42, 22), tui.Color.rgb(255, 200, 110))
+        }
+        let ev_g = v.open_row_keyed("event_banner", tui.Box {
+            background: ev_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        let ev_line = if lev.summary.is_empty() { lev.title } else { "${lev.title} — ${lev.summary}" }
+        let ev_max = if cols.to_u64() > 16 { cols.to_u64() - 16 } else { 16 }
+        v.rich(tui.TextOptions { background: ev_bg }) { mut v =>
+            v.span(ev_badge, tui.Style { foreground: ev_fg, background: ev_bg, bold: true })
+            v.span(truncate_chars(sanitize_control_chars(ev_line), ev_max), tui.Style { foreground: tui.Color.rgb(238, 238, 245), background: ev_bg })
+        }
+        v.end(move ev_g)
     }
 
     // 2. Chat Message Area (starts at 1-based row 2 with tab bar, or row 1 in single-pane mode)

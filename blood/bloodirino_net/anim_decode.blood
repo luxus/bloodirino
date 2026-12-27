@@ -1,0 +1,456 @@
+namespace bloodirino_net
+
+/// Maximum number of frames decoded for an animated WebP or GIF emote.
+pub const MAX_ANIM_FRAMES: u64 = 24
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32() | (bytes[off + 1].to_u32() << 8)
+}
+
+priv fn read_u24_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+}
+
+priv fn clamp_frame_delay_ms(raw_ms: u32) -> u32 {
+    if raw_ms < 20 { 80 } else if raw_ms > 10000 { 10000 } else { raw_ms }
+}
+
+priv fn alpha_blend_pixel(mut canvas: Vec<u8>, di: u64, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return
+    }
+    if sa == 255 {
+        canvas[di] = sr
+        canvas[di + 1] = sg
+        canvas[di + 2] = sb
+        canvas[di + 3] = 255
+        return
+    }
+    let da = canvas[di + 3].to_u32()
+    let sa32 = sa.to_u32()
+    let inv = 255 - sa32
+    let out_a = sa32 + (da * inv) / 255
+    if out_a == 0 {
+        canvas[di] = 0
+        canvas[di + 1] = 0
+        canvas[di + 2] = 0
+        canvas[di + 3] = 0
+        return
+    }
+    let r = (sr.to_u32() * sa32 + (canvas[di].to_u32() * da * inv) / 255) / out_a
+    let g = (sg.to_u32() * sa32 + (canvas[di + 1].to_u32() * da * inv) / 255) / out_a
+    let b = (sb.to_u32() * sa32 + (canvas[di + 2].to_u32() * da * inv) / 255) / out_a
+    canvas[di] = r.to_u8()
+    canvas[di + 1] = g.to_u8()
+    canvas[di + 2] = b.to_u8()
+    canvas[di + 3] = out_a.to_u8()
+}
+
+priv fn clear_canvas_rect(mut canvas: Vec<u8>, cw: u32, ch: u32, rx: u32, ry: u32, rw: u32, rh: u32) {
+    let x_end = if rx + rw < cw { rx + rw } else { cw }
+    let y_end = if ry + rh < ch { ry + rh } else { ch }
+    for y in ry..y_end {
+        for x in rx..x_end {
+            let di = (y.to_u64() * cw.to_u64() + x.to_u64()) * 4
+            canvas[di] = 0
+            canvas[di + 1] = 0
+            canvas[di + 2] = 0
+            canvas[di + 3] = 0
+        }
+    }
+}
+
+/// Decodes an animated RIFF/WEBP (`VP8X` + multiple `ANMF` chunks) into RGBA8 frames.
+/// Returns `.None` for static WebPs, single-frame containers, or malformed data.
+pub fn decode_webp_animated(bytes: [u8], id: str, code: str) -> Option<bloodirino_core.DecodedEmote> {
+    if bytes.len() < 30 {
+        return .None
+    }
+    if !fourcc_eq(bytes, 0, 82, 73, 70, 70) || !fourcc_eq(bytes, 8, 87, 69, 66, 80) {
+        return .None
+    }
+    let riff_declared = read_u32_le(bytes, 4).to_u64() + 8
+    let limit = if riff_declared < bytes.len() { riff_declared } else { bytes.len() }
+
+    let cw: u32 = 0
+    let ch: u32 = 0
+    let has_vp8x = false
+    let pos: u64 = 12
+    while pos + 8 <= limit {
+        let csize = read_u32_le(bytes, pos + 4).to_u64()
+        let pay = pos + 8
+        if pay > limit || csize > limit - pay {
+            return .None
+        }
+        if fourcc_eq(bytes, pos, 86, 80, 56, 88) && csize >= 10 {
+            let flags = bytes[pay]
+            if (flags & 2) == 0 {
+                return .None
+            }
+            cw = read_u24_le(bytes, pay + 4) + 1
+            ch = read_u24_le(bytes, pay + 7) + 1
+            has_vp8x = true
+            break
+        }
+        let next = pay + csize + (csize & 1)
+        if next <= pos { return .None }
+        pos = next
+    }
+    if !has_vp8x || cw == 0 || ch == 0 || cw.to_u64() * ch.to_u64() > MAX_EMOTE_PIXELS {
+        return .None
+    }
+
+    let canvas = Vec.filled<u8>(cw.to_u64() * ch.to_u64() * 4, 0)
+    let frames: Vec<bloodirino_core.EmoteFrame> = []
+    let caps = image.Caps { max_pixels: MAX_EMOTE_PIXELS, max_chunks: 1024 }
+    pos = 12
+    while pos + 8 <= limit && frames.len() < MAX_ANIM_FRAMES {
+        let csize = read_u32_le(bytes, pos + 4).to_u64()
+        let pay = pos + 8
+        if pay > limit || csize > limit - pay {
+            break
+        }
+        if fourcc_eq(bytes, pos, 65, 78, 77, 70) && csize >= 16 {
+            let fx = read_u24_le(bytes, pay) * 2
+            let fy = read_u24_le(bytes, pay + 3) * 2
+            let fw = read_u24_le(bytes, pay + 6) + 1
+            let fh = read_u24_le(bytes, pay + 9) + 1
+            let dur = clamp_frame_delay_ms(read_u24_le(bytes, pay + 12))
+            let flags = bytes[pay + 15]
+            let no_blend = (flags & 2) != 0
+            let dispose_bg = (flags & 1) != 0
+
+            let anmf_end = pay + csize
+            let sub = pay + 16
+            let frame_opt: Option<image.Image> = .None
+            while sub + 8 <= anmf_end {
+                let ssize = read_u32_le(bytes, sub + 4).to_u64()
+                let spay = sub + 8
+                if spay > anmf_end || ssize > anmf_end - spay { break }
+                if fourcc_eq(bytes, sub, 86, 80, 56, 32) || fourcc_eq(bytes, sub, 86, 80, 56, 76) {
+                    let wrapped = wrap_webp_chunk(sub, bytes, spay, ssize)
+                    if (try image.decode(wrapped.view_of(), caps)) is .Ok(img) {
+                        frame_opt = .Some(img)
+                    }
+                    break
+                }
+                let nsub = spay + ssize + (ssize & 1)
+                if nsub <= sub { break }
+                sub = nsub
+            }
+
+            if frame_opt is .Some(img) {
+                let copy_w = if img.w < fw { img.w } else { fw }
+                let copy_h = if img.h < fh { img.h } else { fh }
+                for y in 0..copy_h {
+                    let dy = fy + y
+                    if dy >= ch { break }
+                    for x in 0..copy_w {
+                        let dx = fx + x
+                        if dx >= cw { break }
+                        let si = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+                        let di = (dy.to_u64() * cw.to_u64() + dx.to_u64()) * 4
+                        let sr = img.pixels[si]
+                        let sg = img.pixels[si + 1]
+                        let sb = img.pixels[si + 2]
+                        let sa = img.pixels[si + 3]
+                        if no_blend {
+                            canvas[di] = sr
+                            canvas[di + 1] = sg
+                            canvas[di + 2] = sb
+                            canvas[di + 3] = sa
+                        } else {
+                            alpha_blend_pixel(mut canvas, di, sr, sg, sb, sa)
+                        }
+                    }
+                }
+                frames.push(bloodirino_core.EmoteFrame { rgba: canvas.clone(), delay_ms: dur })
+                if dispose_bg {
+                    clear_canvas_rect(mut canvas, cw, ch, fx, fy, fw, fh)
+                }
+            }
+        }
+        let next = pay + csize + (csize & 1)
+        if next <= pos { break }
+        pos = next
+    }
+
+    if frames.len() <= 1 {
+        return .None
+    }
+    let first_rgba = frames[0].rgba.clone()
+    .Some(bloodirino_core.DecodedEmote {
+        id: id.clone(),
+        code: code.clone(),
+        width: cw,
+        height: ch,
+        rgba: first_rgba,
+        frames,
+    })
+}
+
+priv fn gif_read_sub_blocks(bytes: [u8], pos_in: u64) -> (Vec<u8>, u64) {
+    let pos = pos_in
+    let out: Vec<u8> = []
+    let n = bytes.len()
+    while pos < n {
+        let blen = bytes[pos].to_u64()
+        pos += 1
+        if blen == 0 {
+            break
+        }
+        if pos + blen > n {
+            pos = n
+            break
+        }
+        for i in 0..blen {
+            out.push(bytes[pos + i])
+        }
+        pos += blen
+    }
+    (out, pos)
+}
+
+priv fn gif_lzw_decode(data: [u8], min_code_size: u8, max_pixels: u64) -> Option<Vec<u8>> {
+    if min_code_size < 2 || min_code_size > 8 || data.is_empty() {
+        return .None
+    }
+    let clear_code: u32 = 1u32 << min_code_size.to_u32()
+    let end_code: u32 = clear_code + 1
+    let code_size: u32 = min_code_size.to_u32() + 1
+    let next_code: u32 = end_code + 1
+    let max_table: u64 = 4096
+
+    let prefix: Vec<i32> = Vec.filled(max_table, -1i32)
+    let suffix: Vec<u8> = Vec.filled(max_table, 0u8)
+    let first_byte: Vec<u8> = Vec.filled(max_table, 0u8)
+    for c in 0..clear_code {
+        suffix[c.to_u64()] = c.to_u8()
+        first_byte[c.to_u64()] = c.to_u8()
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(max_pixels)
+    let stack: Vec<u8> = Vec.with_capacity(max_table)
+    let bit_pos: u64 = 0
+    let total_bits: u64 = data.len() * 8
+    let old_code: i32 = -1i32
+
+    while out.len() < max_pixels && bit_pos + code_size.to_u64() <= total_bits {
+        let code: u32 = 0
+        for b in 0..code_size {
+            let bp = bit_pos + b.to_u64()
+            let byte_v = data[bp / 8].to_u32()
+            if ((byte_v >> (bp % 8).to_u32()) & 1) != 0 {
+                code = code | (1u32 << b)
+            }
+        }
+        bit_pos += code_size.to_u64()
+
+        if code == clear_code {
+            code_size = min_code_size.to_u32() + 1
+            next_code = end_code + 1
+            old_code = -1i32
+            continue
+        }
+        if code == end_code {
+            break
+        }
+
+        let cur_first: u8 = 0
+        stack.clear()
+        if code < next_code {
+            let c = code.to_i32()
+            while c >= 0 && stack.len() < max_table {
+                stack.push(suffix[c.to_u64()])
+                cur_first = first_byte[c.to_u64()]
+                c = prefix[c.to_u64()]
+            }
+        } else if code == next_code && old_code >= 0 {
+            let oc = old_code.to_u64()
+            stack.push(first_byte[oc])
+            let c = old_code
+            while c >= 0 && stack.len() < max_table {
+                stack.push(suffix[c.to_u64()])
+                cur_first = first_byte[c.to_u64()]
+                c = prefix[c.to_u64()]
+            }
+        } else {
+            break
+        }
+
+        let si = stack.len()
+        while si > 0 && out.len() < max_pixels {
+            si -= 1
+            out.push(stack[si])
+        }
+
+        if old_code >= 0 && next_code.to_u64() < max_table {
+            let nc = next_code.to_u64()
+            prefix[nc] = old_code
+            suffix[nc] = cur_first
+            first_byte[nc] = first_byte[old_code.to_u64()]
+            next_code += 1
+            if next_code == (1u32 << code_size) && code_size < 12 {
+                code_size += 1
+            }
+        }
+        old_code = code.to_i32()
+    }
+    .Some(out)
+}
+
+/// Decodes an animated GIF87a/GIF89a byte stream into RGBA8 frames.
+/// Returns `.None` for single-frame GIFs, non-GIF data, or malformed streams.
+pub fn decode_gif_animated(bytes: [u8], id: str, code: str) -> Option<bloodirino_core.DecodedEmote> {
+    if bytes.len() < 14 {
+        return .None
+    }
+    // Check "GIF87a" or "GIF89a"
+    if bytes[0] != 71 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 56 || bytes[5] != 97 {
+        return .None
+    }
+    if bytes[4] != 55 && bytes[4] != 57 {
+        return .None
+    }
+    let cw = read_u16_le(bytes, 6)
+    let ch = read_u16_le(bytes, 8)
+    if cw == 0 || ch == 0 || cw.to_u64() * ch.to_u64() > MAX_EMOTE_PIXELS {
+        return .None
+    }
+    let packed = bytes[10]
+    let pos: u64 = 13
+    let gct: Vec<u8> = []
+    if (packed & 128) != 0 {
+        let gct_count = 1u64 << ((packed & 7).to_u64() + 1)
+        let gct_bytes = gct_count * 3
+        if pos + gct_bytes > bytes.len() {
+            return .None
+        }
+        gct = Vec.with_capacity(gct_bytes)
+        for i in 0..gct_bytes {
+            gct.push(bytes[pos + i])
+        }
+        pos += gct_bytes
+    }
+
+    let canvas = Vec.filled<u8>(cw.to_u64() * ch.to_u64() * 4, 0)
+    let frames: Vec<bloodirino_core.EmoteFrame> = []
+    let gce_delay_ms: u32 = 80
+    let gce_disposal: u8 = 0
+    let gce_trans_idx: i32 = -1
+
+    while pos < bytes.len() && frames.len() < MAX_ANIM_FRAMES {
+        let intro = bytes[pos]
+        pos += 1
+        if intro == 59 {
+            break
+        }
+        if intro == 33 {
+            if pos >= bytes.len() { break }
+            let label = bytes[pos]
+            pos += 1
+            if label == 249 && pos + 5 <= bytes.len() && bytes[pos] == 4 {
+                let gce_flags = bytes[pos + 1]
+                gce_disposal = (gce_flags >> 2) & 7
+                let delay_cs = read_u16_le(bytes, pos + 2)
+                gce_delay_ms = clamp_frame_delay_ms(delay_cs * 10)
+                if (gce_flags & 1) != 0 {
+                    gce_trans_idx = bytes[pos + 4].to_i32()
+                } else {
+                    gce_trans_idx = -1
+                }
+                pos += 5
+                if pos < bytes.len() && bytes[pos] == 0 {
+                    pos += 1
+                }
+            } else {
+                let (_, npos) = gif_read_sub_blocks(bytes, pos)
+                pos = npos
+            }
+            continue
+        }
+        if intro != 44 {
+            break
+        }
+        if pos + 9 > bytes.len() {
+            break
+        }
+        let fx = read_u16_le(bytes, pos)
+        let fy = read_u16_le(bytes, pos + 2)
+        let fw = read_u16_le(bytes, pos + 4)
+        let fh = read_u16_le(bytes, pos + 6)
+        let ipacked = bytes[pos + 8]
+        pos += 9
+
+        let lct: Vec<u8> = []
+        let use_lct = (ipacked & 128) != 0
+        if use_lct {
+            let lct_count = 1u64 << ((ipacked & 7).to_u64() + 1)
+            let lct_bytes = lct_count * 3
+            if pos + lct_bytes > bytes.len() { break }
+            lct = Vec.with_capacity(lct_bytes)
+            for i in 0..lct_bytes {
+                lct.push(bytes[pos + i])
+            }
+            pos += lct_bytes
+        }
+        if pos >= bytes.len() { break }
+        let min_cs = bytes[pos]
+        pos += 1
+        let (lzw_data, npos) = gif_read_sub_blocks(bytes, pos)
+        pos = npos
+
+        let pal = if use_lct { lct.view_of() } else { gct.view_of() }
+        let f_pixels = fw.to_u64() * fh.to_u64()
+        let prev_canvas = if gce_disposal == 3 { canvas.clone() } else { Vec.new() }
+        if !pal.is_empty() && f_pixels > 0 && f_pixels <= MAX_EMOTE_PIXELS {
+            if gif_lzw_decode(lzw_data.view_of(), min_cs, f_pixels) is .Some(indices) {
+                let pal_entries = pal.len() / 3
+                for y in 0..fh {
+                    let dy = fy + y
+                    if dy >= ch { break }
+                    for x in 0..fw {
+                        let dx = fx + x
+                        if dx >= cw { break }
+                        let idx_pos = y.to_u64() * fw.to_u64() + x.to_u64()
+                        if idx_pos >= indices.len() { break }
+                        let ci = indices[idx_pos].to_i32()
+                        if ci == gce_trans_idx || ci < 0 || ci.to_u64() >= pal_entries {
+                            continue
+                        }
+                        let pi = ci.to_u64() * 3
+                        let di = (dy.to_u64() * cw.to_u64() + dx.to_u64()) * 4
+                        canvas[di] = pal[pi]
+                        canvas[di + 1] = pal[pi + 1]
+                        canvas[di + 2] = pal[pi + 2]
+                        canvas[di + 3] = 255
+                    }
+                }
+                frames.push(bloodirino_core.EmoteFrame { rgba: canvas.clone(), delay_ms: gce_delay_ms })
+                if gce_disposal == 2 {
+                    clear_canvas_rect(mut canvas, cw, ch, fx, fy, fw, fh)
+                } else if gce_disposal == 3 && prev_canvas.len() == canvas.len() {
+                    canvas = prev_canvas
+                }
+            }
+        }
+        gce_delay_ms = 80
+        gce_disposal = 0
+        gce_trans_idx = -1
+    }
+
+    if frames.len() <= 1 {
+        return .None
+    }
+    let first_rgba = frames[0].rgba.clone()
+    .Some(bloodirino_core.DecodedEmote {
+        id: id.clone(),
+        code: code.clone(),
+        width: cw,
+        height: ch,
+        rgba: first_rgba,
+        frames,
+    })
+}

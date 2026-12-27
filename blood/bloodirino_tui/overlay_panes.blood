@@ -227,7 +227,7 @@ pub fn render_details_view(snap: DetailsSnapshot, mut v: tui.View<UiMsg>) {
         foreground: tui.Color.rgb(150, 150, 168),
         background: bg,
     })
-    v.text("Commands:  /join #c  /split #c  /r [@u] [msg]  /settings  /sound on|off|test  /kitty <mode>  /quit", tui.TextOptions {
+    v.text("Commands:  [w] watch stream  /join #c  /split #c  /r [@u] [msg]  /settings  /quit", tui.TextOptions {
         foreground: tui.Color.rgb(150, 150, 168),
         background: bg,
     })
@@ -237,8 +237,12 @@ pub fn render_details_view(snap: DetailsSnapshot, mut v: tui.View<UiMsg>) {
 
 /// Runs the standalone floating `--details-pane` TUI.
 pub fn run_details_pane(snapshot_path: str) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let snap = read_details_snapshot(snapshot_path)
+    let cfg = match (try bloodirino_platform.load_config()) {
+        .Ok(c) => c
+        .Err(_) => bloodirino_platform.default_config()
+    }
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
     let h = tui.open_host(rcfg)
@@ -281,6 +285,10 @@ pub fn run_details_pane(snapshot_path: str) -> u8
                     break
                 } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
                     let ctrl = (mods & terminal.MOD_CTRL) != 0
+                    if code == 119 || code == 87 {
+                        let _ = launch_watch_stream(snap.channel, cfg.stream_player, !snap.rex_block.is_empty())
+                        continue
+                    }
                     if code == terminal.KEY_ESCAPE
                         || code == terminal.KEY_ENTER
                         || code == 113

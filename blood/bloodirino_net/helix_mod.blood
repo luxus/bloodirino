@@ -1,0 +1,239 @@
+namespace bloodirino_net
+
+/// Credentials passed to authenticated Twitch Helix API calls.
+@derive(Eq, Show)
+pub struct HelixAuth {
+    pub client_id: str
+    pub token: str
+}
+
+/// Channel/moderator identity pair passed to Twitch Helix moderation calls.
+@derive(Eq, Show)
+pub struct HelixModScope {
+    pub broadcaster_id: str
+    pub moderator_id: str
+}
+
+/// Public Twitch user profile fetched for the `/user` floating usercard popup.
+@derive(Eq, Show)
+pub struct UserCardProfile {
+    pub login: str = ""
+    pub display_name: str = ""
+    pub bio: str = ""
+    pub created_at: str = ""
+    pub followers: u64 = 0
+    pub is_partner: bool = false
+    pub is_affiliate: bool = false
+    pub is_staff: bool = false
+    pub chat_color: str = ""
+}
+
+priv fn json_str_or_empty(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_bool_or_false(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// Parses the JSON array returned by `https://api.ivr.fi/v2/twitch/user?login=<login>`.
+pub fn parse_ivr_user_profile(json_str: str) -> Option<UserCardProfile> {
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return .None }
+    let obj_opt: Option<view std.json.Value> = if root.is_array() && root.len() > 0 {
+        root.at_view(0)
+    } else if root.is_object() {
+        .Some(root)
+    } else {
+        .None
+    }
+    let .Some(u) = obj_opt else { return .None }
+    if !u.is_object() {
+        return .None
+    }
+    let login = json_str_or_empty(u, "login")
+    if login.is_empty() {
+        return .None
+    }
+    let display_name = json_str_or_empty(u, "displayName")
+    let bio = json_str_or_empty(u, "bio")
+    let created_at = json_str_or_empty(u, "createdAt")
+    let followers: u64 = match u.get_view("followers") {
+        .Some(fv) => fv.as_u64() ?? 0
+        .None => 0
+    }
+    let chat_color = json_str_or_empty(u, "chatColor")
+    let is_partner = false
+    let is_affiliate = false
+    let is_staff = false
+    if u.get_view("roles") is .Some(roles) && roles.is_object() {
+        is_partner = json_bool_or_false(roles, "isPartner")
+        is_affiliate = json_bool_or_false(roles, "isAffiliate")
+        is_staff = json_bool_or_false(roles, "isStaff")
+    }
+    .Some(UserCardProfile {
+        login,
+        display_name: if display_name.is_empty() { login.clone() } else { display_name },
+        bio,
+        created_at,
+        followers,
+        is_partner,
+        is_affiliate,
+        is_staff,
+        chat_color,
+    })
+}
+
+/// Fetches a Twitch user profile from IVR for the `/user` card popup.
+pub fn fetch_usercard_profile(login: str) -> Option<UserCardProfile> needs { http.Client } {
+    let safe = bloodirino_core.normalize_channel(login)
+    if safe.is_empty() {
+        return .None
+    }
+    let opts = http.RequestOptions {
+        max_response_bytes: .Some(65536),
+    }
+    let .Ok(resp) = try http.Client.get("https://api.ivr.fi/v2/twitch/user?login=$safe", opts) else {
+        return .None
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .None
+    }
+    let .Ok(body) = try response_body_str(resp) else { return .None }
+    parse_ivr_user_profile(body)
+}
+
+/// Standalone live-network wrapper for fetching a usercard profile inside `--usercard-pane`.
+pub fn fetch_usercard_profile_live(login: str) -> Option<UserCardProfile>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_usercard_profile(login)
+    }
+}
+
+priv fn helix_headers(client_id: str, token: str, has_json: bool) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer $token"),
+        ("Client-Id", client_id.clone()),
+    ]
+    if has_json {
+        hdrs.push(("Content-Type", "application/json"))
+    }
+    hdrs
+}
+
+/// Looks up a Twitch numeric user ID via `GET /helix/users?login=<login>`.
+pub fn helix_lookup_user_id(
+    auth: HelixAuth,
+    login: str,
+) -> str needs { http.Client } fails { NetError } {
+    let safe = bloodirino_core.normalize_channel(login)
+    if safe.is_empty() {
+        fail .InvalidUrl("empty username")
+    }
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, false),
+    }
+    let resp = try {
+        http.Client.get("https://api.twitch.tv/helix/users?login=$safe", opts)?
+    } catch {
+        err => fail .Http("helix users lookup failed: $err"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("helix users lookup HTTP ${resp.status}")
+    }
+    let body = response_body_str(resp)?
+    let root = try { std.json.Value.parse(body)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid helix users JSON"),
+    }
+    if root.get_view("data") is .Some(arr) && arr.is_array() && arr.len() > 0 {
+        if arr.at_view(0) is .Some(u) {
+            let id = json_str_or_empty(u, "id")
+            if !id.is_empty() {
+                return id
+            }
+        }
+    }
+    fail .Parse("user @$safe not found")
+}
+
+/// Bans or times out a user via `POST /helix/moderation/bans`.
+pub fn helix_ban_or_timeout(
+    auth: HelixAuth,
+    scope: HelixModScope,
+    target_user_id: str,
+    duration_s: Option<u64>,
+    reason: str,
+) needs { http.Client } fails { NetError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("data")
+    w.begin_object()
+    w.field_str("user_id", target_user_id)
+    if duration_s is .Some(dur) {
+        w.field_u64("duration", dur)
+    }
+    if !reason.is_empty() {
+        w.field_str("reason", reason)
+    }
+    w.end_object()
+    w.end_object()
+    let body_json = w.finish()
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, true),
+    }
+    let url = "https://api.twitch.tv/helix/moderation/bans?broadcaster_id=${scope.broadcaster_id}&moderator_id=${scope.moderator_id}"
+    let resp = try {
+        http.Client.post(url, .Text { data: body_json }, opts)?
+    } catch {
+        err => fail .Http("helix ban/timeout failed: $err"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("helix ban/timeout HTTP ${resp.status}")
+    }
+}
+
+/// Unbans a user via `DELETE /helix/moderation/bans`.
+pub fn helix_unban(
+    auth: HelixAuth,
+    scope: HelixModScope,
+    target_user_id: str,
+) needs { http.Client } fails { NetError } {
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, false),
+    }
+    let url = "https://api.twitch.tv/helix/moderation/bans?broadcaster_id=${scope.broadcaster_id}&moderator_id=${scope.moderator_id}&user_id=$target_user_id"
+    let resp = try {
+        http.Client.delete(url, opts)?
+    } catch {
+        err => fail .Http("helix unban failed: $err"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("helix unban HTTP ${resp.status}")
+    }
+}
+
+/// Deletes a chat message via `DELETE /helix/moderation/chat`.
+pub fn helix_delete_message(
+    auth: HelixAuth,
+    scope: HelixModScope,
+    msg_id: str,
+) needs { http.Client } fails { NetError } {
+    let opts = http.RequestOptions {
+        headers: helix_headers(auth.client_id, auth.token, false),
+    }
+    let url = "https://api.twitch.tv/helix/moderation/chat?broadcaster_id=${scope.broadcaster_id}&moderator_id=${scope.moderator_id}&message_id=$msg_id"
+    let resp = try {
+        http.Client.delete(url, opts)?
+    } catch {
+        err => fail .Http("helix delete message failed: $err"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("helix delete message HTTP ${resp.status}")
+    }
+}

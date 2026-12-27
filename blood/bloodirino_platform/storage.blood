@@ -471,5 +471,123 @@ pub fn apply_env_overrides(cfg: bloodirino_core.AppConfig, ov: EnvOverrides) -> 
         emote_scale: cfg.emote_scale,
         twitch_client_id,
         max_scrollback: cfg.max_scrollback,
+        mention_sound: cfg.mention_sound,
+        live_sound: cfg.live_sound,
+        startup_layout: cfg.startup_layout.clone(),
+        startup_windows: cfg.startup_windows.clone(),
+        highlight_words: cfg.highlight_words.clone(),
+        ignored_users: cfg.ignored_users.clone(),
+        stream_player: cfg.stream_player.clone(),
+    }
+}
+
+/// One persisted mention/highlight entry for the unified `/mentions` log.
+@derive(Eq, Show)
+pub struct MentionLogEntry {
+    pub timestamp_ms: u64 = 0
+    pub channel: str = ""
+    pub author: str = ""
+    pub text: str = ""
+}
+
+/// Returns the path to `mentions_log.jsonl` inside the Bloodirino cache directory.
+pub fn mentions_log_path() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "mentions_log.jsonl")
+}
+
+priv fn encode_mention_log_line(e: MentionLogEntry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("ts", e.timestamp_ms)
+    w.field_str("channel", e.channel)
+    w.field_str("author", e.author)
+    w.field_str("text", e.text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_mention_log_line(line: str) -> Option<MentionLogEntry> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let .Ok(v) = try std.json.Value.parse(trimmed) else { return .None }
+    if !v.is_object() {
+        return .None
+    }
+    let ts: u64 = match v.get_view("ts") {
+        .Some(x) => x.as_u64() ?? 0
+        .None => 0
+    }
+    let channel: str = match v.get_view("channel") {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+    let author: str = match v.get_view("author") {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+    let text: str = match v.get_view("text") {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+    if channel.is_empty() && text.is_empty() {
+        return .None
+    }
+    .Some(MentionLogEntry { timestamp_ms: ts, channel, author, text })
+}
+
+/// Reads persisted mention entries from `path` (up to the newest 200 entries).
+pub fn read_mention_log_from(path: str) -> Vec<MentionLogEntry> needs { std.sys.Fs } {
+    let out: Vec<MentionLogEntry> = []
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, 524288)) is .Ok(bytes) {
+            if (try bytes.to_str()) is .Ok(content) {
+                let lines = content.split("\n")
+                for i in 0..lines.len() {
+                    if decode_mention_log_line(lines[i]) is .Some(e) {
+                        out.push(e)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Appends one mention entry to `dir/mentions_log.jsonl`, keeping the newest 200 entries.
+pub fn append_mention_log_in(dir: str, entry: MentionLogEntry) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "mentions_log.jsonl")
+    let entries = read_mention_log_from(path)
+    entries.push(entry.clone())
+    let start: u64 = if entries.len() > 200 { entries.len() - 200 } else { 0 }
+    let payload = ""
+    for i in start..entries.len() {
+        payload = "$payload${encode_mention_log_line(entries[i])}\n"
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) {
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Reads the global unified mention log.
+pub fn read_mention_log() -> Vec<MentionLogEntry> needs { std.sys.Env, std.sys.Fs } {
+    read_mention_log_from(mentions_log_path())
+}
+
+/// Appends one entry to the global unified mention log.
+pub fn append_mention_log(entry: MentionLogEntry) needs { std.sys.Env, std.sys.Fs } {
+    append_mention_log_in(cache_dir(), entry)
+}
+
+/// Clears the global unified mention log.
+pub fn clear_mention_log() needs { std.sys.Env, std.sys.Fs } {
+    let path = mentions_log_path()
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.remove(path)) is .Err(_) {
+            return
+        }
     }
 }

@@ -254,3 +254,15 @@ test "encode_osc8_link wraps valid HTTP(S) URLs and rejects unsafe schemes" {
     encode_osc8_link("javascript:alert(1)", "bad", mut out)
     assert out.len() == 0
 }
+
+test "encode_transmit_animated_rgba emits frame transmit, delay, and loop commands" {
+    let f0 = bloodirino_core.EmoteFrame { rgba: [255, 0, 0, 255, 0, 255, 0, 255], delay_ms: 80 }
+    let f1 = bloodirino_core.EmoteFrame { rgba: [0, 0, 255, 255, 255, 255, 0, 255], delay_ms: 120 }
+    let out = std.bytes.Bytes.new()
+    encode_transmit_animated_rgba(9, 2, 1, [f0, f1], mut out)
+    let text = must_utf8(out)
+    assert text.contains("a=t,f=32,s=2,v=1,i=9,q=2,m=")
+    assert text.contains("a=a,i=9,r=1,z=80,q=2;")
+    assert text.contains("a=f,f=32,s=2,v=1,i=9,z=120,c=1,q=2,m=")
+    assert text.contains("a=a,i=9,s=3,v=1,q=2;")
+}

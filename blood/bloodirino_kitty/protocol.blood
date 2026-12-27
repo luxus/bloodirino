@@ -289,6 +289,86 @@ pub fn encode_transmit_rgba(id: u32, width: u32, height: u32, rgba: [u8], mut ou
     }
 }
 
+priv fn clamp_anim_delay_ms(delay_ms: u32) -> u32 {
+    if delay_ms < 20 { 20 } else if delay_ms > 10000 { 10000 } else { delay_ms }
+}
+
+/// Encodes a multi-frame animated RGBA8 emote using Kitty Graphics Protocol animation commands:
+/// transmits frame 0 (`a=t`), sets frame 1 delay (`a=a,r=1,z=...`), transmits frames 1..N-1
+/// (`a=f,...,c=1`), and starts infinite playback (`a=a,s=3,v=1`).
+pub fn encode_transmit_animated_rgba(
+    id: u32,
+    width: u32,
+    height: u32,
+    frames: [bloodirino_core.EmoteFrame],
+    mut out: std.bytes.Bytes,
+) {
+    if frames.is_empty() {
+        return
+    }
+    if frames.len() == 1 {
+        encode_transmit_rgba(id, width, height, frames[0].rgba.view_of(), mut out)
+        return
+    }
+    encode_transmit_rgba(id, width, height, frames[0].rgba.view_of(), mut out)
+    let d0 = clamp_anim_delay_ms(frames[0].delay_ms)
+    push_apc_start(mut out)
+    out.push_str("a=a,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",r=1,z=")
+    out.push_u64(d0.to_u64())
+    out.push_str(",q=2;")
+    push_st(mut out)
+
+    let b64_buf: [u8; 4096] = [0; 4096]
+    for fi in 1..frames.len() {
+        let rgba = frames[fi].rgba.view_of()
+        let total = rgba.len()
+        let dk = clamp_anim_delay_ms(frames[fi].delay_ms)
+        let offset: u64 = 0
+        let first = true
+        while offset < total {
+            let rem = total - offset
+            let take = if rem > MAX_RAW_CHUNK_BYTES { MAX_RAW_CHUNK_BYTES } else { rem }
+            let more = (offset + take) < total
+            let chunk = rgba[offset..(offset + take)]
+            let need = std.enc.base64_encoded_len(chunk.len(), std.enc.Base64.Standard)
+            let encoded_len: u64 = 0
+            if need <= MAX_CHUNK_B64_LEN {
+                encoded_len = std.enc.base64_encode_into(chunk, std.enc.Base64.Standard, mut b64_buf)
+            }
+            push_apc_start(mut out)
+            if first {
+                out.push_str("a=f,f=32,s=")
+                out.push_u64(width.to_u64())
+                out.push_str(",v=")
+                out.push_u64(height.to_u64())
+                out.push_str(",i=")
+                out.push_u64(id.to_u64())
+                out.push_str(",z=")
+                out.push_u64(dk.to_u64())
+                out.push_str(",c=1,q=2,m=")
+                first = false
+            } else {
+                out.push_str("m=")
+            }
+            out.push_byte(if more { 49 } else { 48 })
+            out.push_byte(59)
+            if encoded_len > 0 {
+                out.push_bytes(b64_buf[0..encoded_len])
+            }
+            push_st(mut out)
+            offset += take
+        }
+    }
+
+    push_apc_start(mut out)
+    out.push_str("a=a,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",s=3,v=1,q=2;")
+    push_st(mut out)
+}
+
 /// Encodes direct cursor-positioned Kitty image placement wrapped in DEC cursor save/restore
 /// (`ESC 7` / `ESC 8`) with `C=1` so the terminal cursor never shifts.
 pub fn encode_place_direct(

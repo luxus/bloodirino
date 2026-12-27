@@ -604,3 +604,63 @@ test "parse_ivr_stream_status handles live, offline, logo downsizing, and GQL pi
     let no_pin = "{\"data\":{\"channel\":{\"pinnedChatMessages\":{\"edges\":[]}}}}"
     assert((parse_gql_pinned_message(no_pin)?).is_none())
 }
+
+test "decode_gif_animated, BRGBA2 cache round-trip, usercard profile, and EventSub parsing" {
+    // Minimal valid 2-frame 2x2 GIF89a (min code size=2, clear=4, 4 pixels, end=5 => 3-bit codes).
+    // 3-bit sequence [4, 0, 0, 0, 0, 5] = 0b101_000_000_000_000_100 = 0x028004 (LE: 0x04, 0x80, 0x02)
+    // 3-bit sequence [4, 1, 1, 1, 1, 5] = 0b101_001_001_001_001_100 = 0x02924C (LE: 0x4C, 0x92, 0x02)
+    let gif: Vec<u8> = [
+        71, 73, 70, 56, 57, 97, // GIF89a
+        2, 0, 2, 0,             // width=2, height=2
+        0x80, 0, 0,             // GCT flag (2 entries), bg=0, aspect=0
+        255, 0, 0,              // color 0: red
+        0, 0, 255,              // color 1: blue
+        // Frame 1 GCE (delay=10cs = 100ms)
+        0x21, 0xF9, 4, 0, 10, 0, 0, 0,
+        // Frame 1 Image Descriptor
+        0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+        2, 3, 0x04, 0x80, 0x02, 0,
+        // Frame 2 GCE (delay=15cs = 150ms)
+        0x21, 0xF9, 4, 0, 15, 0, 0, 0,
+        // Frame 2 Image Descriptor
+        0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+        2, 3, 0x4C, 0x92, 0x02, 0,
+        0x3B, // trailer
+    ]
+    let dec_opt = decode_gif_animated(gif.view_of(), "g1", "testGif")
+    assert(dec_opt is .Some(_))
+    let .Some(dec_anim) = dec_opt else { fail NetError.ImageDecode("missing gif") }
+    assert(dec_anim.width == 2 && dec_anim.height == 2)
+    assert(dec_anim.frames.len() == 2)
+    assert(dec_anim.frames[0].delay_ms == 100 && dec_anim.frames[1].delay_ms == 150)
+    assert(dec_anim.frames[0].rgba[0] == 255 && dec_anim.frames[0].rgba[2] == 0)
+    assert(dec_anim.frames[1].rgba[0] == 0 && dec_anim.frames[1].rgba[2] == 255)
+
+    // BRGBA2 round-trip preserves all frames & delays
+    let cached = encode_rgba_cache(dec_anim)
+    assert(cached[5] == 50) // '2'
+    let restored = decode_rgba_cache(cached.view_of(), "g1", "testGif")
+    assert(restored is .Some(r) && r.frames.len() == 2 && r.frames[1].delay_ms == 150 && r.frames[1].rgba[2] == 255)
+
+    // Usercard IVR profile parser
+    let ujson = "[{\"login\":\"alice\",\"displayName\":\"Alice\",\"bio\":\"hello\",\"createdAt\":\"2020-01-01\",\"followers\":1234,\"chatColor\":\"#FF00AA\",\"roles\":{\"isPartner\":true,\"isAffiliate\":false,\"isStaff\":false}}]"
+    let prof = parse_ivr_user_profile(ujson)
+    assert(prof is .Some(p) && p.display_name == "Alice" && p.followers == 1234 && p.is_partner)
+
+    // EventSub parser
+    let welcome = "{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"sess-1\"}}}"
+    assert(parse_eventsub_message(welcome) == .SessionWelcome { session_id: "sess-1" })
+
+    let poll = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.poll.begin\"},\"payload\":{\"event\":{\"id\":\"p1\",\"broadcaster_user_login\":\"xQc\",\"title\":\"Game?\",\"choices\":[{\"title\":\"A\",\"votes\":10},{\"title\":\"B\",\"votes\":20}]}}}"
+    assert(parse_eventsub_message(poll) is .Notification { channel, event, .. }
+        && channel == "xqc"
+        && event is .Some(ev)
+        && ev.kind == .Poll
+        && ev.summary.contains("A (10)"))
+
+    let poll_end = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.poll.end\"},\"payload\":{\"event\":{\"id\":\"p1\",\"broadcaster_user_login\":\"xQc\"}}}"
+    assert(parse_eventsub_message(poll_end) is .Notification { channel, event, .. } && channel == "xqc" && event.is_none())
+
+    let hype = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.hype_train.begin\"},\"payload\":{\"event\":{\"id\":\"h1\",\"broadcaster_user_login\":\"xqc\",\"level\":3,\"progress\":120,\"goal\":500}}}"
+    assert(parse_eventsub_message(hype) is .Notification { event, .. } && event is .Some(hv) && hv.kind == .HypeTrain && hv.title == "Hype Train Lv 3")
+}

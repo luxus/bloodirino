@@ -768,3 +768,47 @@ test "URL links, search filters, highlights, ignore list, paints, first-msg, and
     assert found_hl
     assert latest_url_in_messages(msgs.view_of()) == .Some("https://example.com")
 }
+
+test "moderation commands, popups, and ChannelEventUpdated state transitions" {
+    assert parse_slash_command("/timeout @Bob 300 spam") == .Timeout { user: "bob", duration_s: 300, reason: "spam" }
+    assert parse_slash_command("/timeout @Bob bad reason") == .Timeout { user: "bob", duration_s: 600, reason: "bad reason" }
+    assert parse_slash_command("/ban @Troll bye") == .Ban { user: "troll", reason: "bye" }
+    assert parse_slash_command("/unban @Troll") == .Unban("troll")
+    assert parse_slash_command("/delete msg-99") == .DeleteMsg(.Some("msg-99"))
+    assert parse_slash_command("/delete") == .DeleteMsg(.None)
+    assert parse_slash_command("/user @Alice") == .UserCard("alice")
+    assert parse_slash_command("/emotes pog") == .EmotePicker("pog")
+    assert parse_slash_command("/mentions") == .Mentions
+
+    let state = AppState.new(sample_config(["#xqc"], 20))
+    let _ = state.apply_event(.ChannelRoomId { channel: "xqc", room_id: "71092938" })
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "del-1",
+        channel: "xqc",
+        timestamp_ms: 100,
+        author: "troll",
+        display_name: "Troll",
+        color: .None,
+        badges: [],
+        raw_text: "bad",
+        segments: [.Text("bad")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    let _ = state.set_reply_by_msg_index(0)
+    let dcmds = state.submit_input_at("/delete", 200)
+    assert dcmds.len() == 1 && dcmds[0] == .ModDeleteMsg { channel: "xqc", room_id: "71092938", msg_id: "del-1" }
+
+    let bcmds = state.submit_input_at("/timeout troll 120 chill", 210)
+    assert bcmds.len() == 1 && bcmds[0] == .ModBan { channel: "xqc", room_id: "71092938", target_login: "troll", duration_s: .Some(120), reason: "chill" }
+
+    let _ = state.apply_event(.ChannelEventUpdated {
+        channel: "xqc",
+        event: .Some(ChannelLiveEvent { kind: .Poll, id: "p1", title: "Next game?", summary: "CS2 (50) | Variety (80)" }),
+    })
+    assert state.tabs[0].live_event is .Some(lev) && lev.kind == .Poll && lev.title == "Next game?"
+
+    let _ = state.apply_event(.ChannelEventUpdated { channel: "xqc", event: .None })
+    assert state.tabs[0].live_event.is_none()
+}

@@ -102,7 +102,8 @@ pub fn extract_webp_first_frame(bytes: [u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Decodes PNG, static WebP, animated WebP (first frame), or GIF bytes into RGBA8.
+/// Decodes PNG, static WebP, animated WebP, or GIF bytes into RGBA8 (preserving multi-frame
+/// animations when available for Kitty animation playback).
 pub fn decode_emote_bytes(
     bytes: [u8],
     id: str,
@@ -110,6 +111,12 @@ pub fn decode_emote_bytes(
 ) -> bloodirino_core.DecodedEmote fails { NetError } {
     if bytes.len() > MAX_EMOTE_BYTES {
         fail .TooLarge
+    }
+    if decode_webp_animated(bytes, id, code) is .Some(anim_webp) {
+        return anim_webp
+    }
+    if decode_gif_animated(bytes, id, code) is .Some(anim_gif) {
+        return anim_gif
     }
     let caps: image.Caps = image.Caps {
         max_pixels: MAX_EMOTE_PIXELS,
@@ -162,9 +169,22 @@ priv fn provider_cache_prefix(provider: bloodirino_core.EmoteProvider) -> str {
     }
 }
 
-/// Encodes a decoded RGBA8 emote/badge into the `BRGBA1` disk cache format
-/// (`"BRGBA1"` + `width: u32 LE` + `height: u32 LE` + raw RGBA pixels).
+/// Encodes a decoded RGBA8 emote/badge into the `BRGBA1` (static) or `BRGBA2` (animated) disk
+/// cache format.
 pub fn encode_rgba_cache(decoded: bloodirino_core.DecodedEmote) -> Vec<u8> {
+    if decoded.frames.len() > 1 {
+        let frame_bytes = decoded.width.to_u64() * decoded.height.to_u64() * 4
+        let out = std.bytes.Bytes.with_capacity(18 + decoded.frames.len() * (4 + frame_bytes))
+        out.push_str("BRGBA2")
+        out.push_u32_le(decoded.width)
+        out.push_u32_le(decoded.height)
+        out.push_u32_le(decoded.frames.len().to_u32())
+        for i in 0..decoded.frames.len() {
+            out.push_u32_le(decoded.frames[i].delay_ms)
+            out.push_bytes(decoded.frames[i].rgba.view_of())
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
     let out = std.bytes.Bytes.with_capacity(14 + decoded.rgba.len())
     out.push_str("BRGBA1")
     out.push_u32_le(decoded.width)
@@ -173,10 +193,51 @@ pub fn encode_rgba_cache(decoded: bloodirino_core.DecodedEmote) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decodes a `BRGBA1` cached RGBA8 buffer, validating magic, dimensions, pixel cap, and byte size.
+/// Decodes a `BRGBA1` (static) or `BRGBA2` (animated) cached RGBA8 buffer.
 pub fn decode_rgba_cache(bytes: [u8], id: str, code: str) -> Option<bloodirino_core.DecodedEmote> {
     if bytes.len() < 14 {
         return .None
+    }
+    if bytes[0] == 66 && bytes[1] == 82 && bytes[2] == 71 && bytes[3] == 66 && bytes[4] == 65 && bytes[5] == 50 {
+        if bytes.len() < 18 {
+            return .None
+        }
+        let w = read_u32_le(bytes, 6)
+        let h = read_u32_le(bytes, 10)
+        let nf = read_u32_le(bytes, 14).to_u64()
+        if w == 0 || h == 0 || nf < 2 || nf > MAX_ANIM_FRAMES {
+            return .None
+        }
+        let pixels = w.to_u64() * h.to_u64()
+        if pixels > MAX_EMOTE_PIXELS {
+            return .None
+        }
+        let fbytes = pixels * 4
+        let expected = 18 + nf * (4 + fbytes)
+        if bytes.len() != expected {
+            return .None
+        }
+        let frames: Vec<bloodirino_core.EmoteFrame> = Vec.with_capacity(nf)
+        let off: u64 = 18
+        for _ in 0..nf {
+            let delay_ms = read_u32_le(bytes, off)
+            off += 4
+            let rgba = Vec.with_capacity<u8>(fbytes)
+            for j in 0..fbytes {
+                rgba.push(bytes[off + j])
+            }
+            off += fbytes
+            frames.push(bloodirino_core.EmoteFrame { rgba, delay_ms })
+        }
+        let first_rgba = frames[0].rgba.clone()
+        return .Some(bloodirino_core.DecodedEmote {
+            id: id.clone(),
+            code: code.clone(),
+            width: w,
+            height: h,
+            rgba: first_rgba,
+            frames,
+        })
     }
     if bytes[0] != 66 || bytes[1] != 82 || bytes[2] != 71 || bytes[3] != 66 || bytes[4] != 65 || bytes[5] != 49 {
         return .None
