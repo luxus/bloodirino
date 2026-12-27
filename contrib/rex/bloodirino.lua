@@ -4,8 +4,8 @@
 --   1. OSC 7577 Program Resume trust rule for bloodirino panes
 --   2. Custom Rex actions using rex.layout (open tab, split beside, balanced grid)
 --   3. Block-handle actions using rex.block(...) (jump, send, inspect status)
---   4. Keybindings: Alt+Shift+T (tab), Alt+Shift+S (split), Alt+Shift+G (grid),
---      Alt+Shift+J (jump), Alt+Shift+M (send message)
+--   4. Keybindings: Ctrl+Shift+T (tab), Ctrl+Shift+S (split), Ctrl+Shift+G (grid),
+--      Ctrl+Shift+J (jump), Ctrl+Shift+M (send message)
 --   5. Optional listener for OSC 7501 Program Status changes (mentions, auth, disconnects)
 
 rex.set("resume.trust.bloodirino", {
@@ -379,11 +379,11 @@ rex.action({
   end,
 })
 
-rex.bind("alt+shift+t", "bloodirino_open")
-rex.bind("alt+shift+s", "bloodirino_split")
-rex.bind("alt+shift+g", "bloodirino_grid")
-rex.bind("alt+shift+j", "bloodirino_jump")
-rex.bind("alt+shift+m", "bloodirino_send")
+rex.bind("ctrl+shift+t", "bloodirino_open")
+rex.bind("ctrl+shift+s", "bloodirino_split")
+rex.bind("ctrl+shift+g", "bloodirino_grid")
+rex.bind("ctrl+shift+j", "bloodirino_jump")
+rex.bind("ctrl+shift+m", "bloodirino_send")
 
 -- Optional (available in newer Rex builds): react to OSC 7501 status changes
 -- rex.on("terminal.program_status_changed", function(ev)

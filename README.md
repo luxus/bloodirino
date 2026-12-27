@@ -129,9 +129,15 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 - **Lua config snippet:** copy [contrib/rex/bloodirino.lua](contrib/rex/bloodirino.lua)
   into `~/.config/rex/init.lua` for the `resume.trust.bloodirino` rule and custom
   actions bound to:
-  - `Alt+Shift+T` (`bloodirino_open`) — open a channel in a new Rex tab
-  - `Alt+Shift+S` (`bloodirino_split`) — split a channel beside the focused pane
-  - `Alt+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
+  - `Ctrl+Shift+T` (`bloodirino_open`) — open a channel in a new Rex tab
+  - `Ctrl+Shift+S` (`bloodirino_split`) — split a channel beside the focused pane
+  - `Ctrl+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
+  - `Ctrl+Shift+J` (`bloodirino_jump`) — jump to an open Bloodirino block (mentions first)
+  - `Ctrl+Shift+M` (`bloodirino_send`) — send a sanitized message or slash command to a block
+  - *(No restart needed — run `rex config reload`. Note: on remote sessions,
+    Rex for Mac/Windows loads keybindings and custom actions from the local
+    client's `~/.config/rex/init.lua`, while the remote Linux server's
+    `~/.config/rex/init.lua` handles `resume.trust.bloodirino`.)*
 
 - **Mention & stream-live sounds:**
   - Synthesizes a 140ms dual-tone WAV chime (`880 Hz -> 1320 Hz`) cached in
