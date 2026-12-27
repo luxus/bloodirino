@@ -38,6 +38,7 @@ pub struct AppState {
     pub badges: BadgeRegistry
     pub decoded_emotes: Map<str, DecodedEmoteSize>
     pub requested_emotes: Set<str>
+    pub failed_emotes: Set<str>
     pub system_log: Vec<str>
     pub last_error: Option<str>
 }
@@ -64,6 +65,7 @@ pub fn AppState.new(cfg: AppConfig) -> AppState {
         badges: BadgeRegistry.new(),
         decoded_emotes: Map.new(),
         requested_emotes: Set.new(),
+        failed_emotes: Set.new(),
         system_log: [],
         last_error: .None,
     }
@@ -352,9 +354,11 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
             }
         }
         .EmoteImageReady(decoded) => {
+            let _ = s.failed_emotes.remove(decoded.id)
             s.register_decoded_emote(decoded.id, decoded.width, decoded.height)
         }
         .EmoteImageFailed { id, error } => {
+            let _ = s.failed_emotes.insert(id.clone())
             s.last_error = .Some(error.clone())
             s.system_log.push("emote $id failed: $error")
         }

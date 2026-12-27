@@ -504,3 +504,78 @@ test "format_reply_privmsg formats IRCv3 tag and rejects unsafe parent ids" {
     assert((try format_reply_privmsg("#xqc", "bad id", "hi")) is .Err(_))
     assert((try format_reply_privmsg("#xqc", "bad\nid", "hi")) is .Err(_))
 }
+
+test "BRGBA1 RGBA cache round-trips and rejects corrupt headers" {
+    let dec = bloodirino_core.DecodedEmote {
+        id: "em1",
+        code: "Test",
+        width: 2,
+        height: 1,
+        rgba: [255, 0, 128, 255, 0, 200, 100, 255],
+    }
+    let blob = encode_rgba_cache(dec)
+    assert(blob.len() == 14 + 8)
+    assert(decode_rgba_cache(blob.view_of(), "em1", "Test") is .Some(out) && out.width == 2 && out.height == 1 && out.rgba == dec.rgba)
+    let bad = blob.clone()
+    bad[0] = 88
+    assert(decode_rgba_cache(bad.view_of(), "em1", "Test").is_none())
+    let trunc = blob.slice(0, 10)
+    assert(decode_rgba_cache(trunc.view_of(), "em1", "Test").is_none())
+}
+
+test "catalog TTL disk cache hits within TTL and expires past TTL via MemFs" {
+    provide { std.sys.MemFs } {
+        let dir = "/mem/catalogs"
+        write_cached_catalog(dir, "global_7tv", 1000, "{\"ok\":true}")
+        assert(read_cached_catalog(dir, "global_7tv", 1500, 900) == .Some("{\"ok\":true}"))
+        assert(read_cached_catalog(dir, "global_7tv", 1901, 900).is_none())
+        assert(read_cached_catalog(dir, "missing_key", 1500, 900).is_none())
+    }
+}
+
+test "fetch_emote_image_in populates RGBA cache and serves second call offline" {
+    let src_img: image.Image = image.Image {
+        w: 2,
+        h: 2,
+        pixels: [
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 0, 255,
+        ],
+    }
+    let png_bytes: Vec<u8> = try { image.png_encode(src_img)? } catch {
+        err => fail NetError.ImageDecode("png_encode failed: $err"),
+    }
+    let em = bloodirino_core.EmoteEntry {
+        id: "rgba_test_1",
+        code: "Test",
+        provider: .Twitch,
+        zero_width: false,
+        asset: bloodirino_core.EmoteAsset {
+            url: "https://static-cdn.jtvnw.net/emoticons/v2/rgba_test_1/default/dark/2.0",
+            width: 2,
+            height: 2,
+            animated: false,
+            format: "png",
+        },
+    }
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/mem/emotes")? } catch {
+            std.sys.IoError { .. } => fail NetError.Io("failed creating mem emotes dir"),
+        }
+        try { std.sys.Fs.write_atomic("/mem/emotes/tw_rgba_test_1.png", png_bytes.view_of())? } catch {
+            std.sys.IoError { .. } => fail NetError.Io("failed seeding mem png"),
+        }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d1 = fetch_emote_image_in("/mem/emotes", em)?
+            assert(d1.width == 2 && d1.height == 2)
+        }
+        // Delete the compressed file and use an empty HTTP stub — second fetch must hit RGBA cache.
+        let _ = try std.sys.Fs.remove("/mem/emotes/tw_rgba_test_1.png")
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d2 = fetch_emote_image_in("/mem/emotes", em)?
+            assert(d2.width == 2 && d2.height == 2 && d2.rgba == src_img.pixels)
+        }
+    }
+}

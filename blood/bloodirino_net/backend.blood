@@ -147,6 +147,131 @@ priv fn load_all_global_emotes() -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, 
     (all, stv_n, bttv_n, ffz_n)
 }
 
+priv fn wall_unix_sec() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1000000000).to_u64() } else { 0 }
+}
+
+priv fn load_all_global_emotes_cached(
+    catalog_dir: str,
+    now_sec: u64,
+) -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64) needs { http.Client, std.sys.Fs } {
+    // Load FFZ -> BTTV -> 7TV so 7TV wins any name collisions in EmoteRegistry.set_global.
+    let all: Vec<bloodirino_core.EmoteEntry> = []
+    let ffz_n: u64 = 0
+    let bttv_n: u64 = 0
+    let stv_n: u64 = 0
+    if fetch_cached_json(catalog_dir, "global_ffz", "https://api.frankerfacez.com/v1/set/global", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_ffz_global_json(body)) is .Ok(ems) {
+            ffz_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    if fetch_cached_json(catalog_dir, "global_bttv", "https://api.betterttv.net/3/cached/emotes/global", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_bttv_global_json(body)) is .Ok(ems) {
+            bttv_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    if fetch_cached_json(catalog_dir, "global_7tv", "https://7tv.io/v3/emote-sets/global", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_emote_set_json(body, .SevenTvGlobal)) is .Ok(ems) {
+            stv_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    (all, stv_n, bttv_n, ffz_n)
+}
+
+priv fn load_all_channel_emotes_cached(
+    catalog_dir: str,
+    room_id: str,
+    now_sec: u64,
+) -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64) needs { http.Client, std.sys.Fs } {
+    let all: Vec<bloodirino_core.EmoteEntry> = []
+    if !is_ascii_digits(room_id) {
+        return (all, 0, 0, 0)
+    }
+    let ffz_n: u64 = 0
+    let bttv_n: u64 = 0
+    let stv_n: u64 = 0
+    if fetch_cached_json(catalog_dir, "chan_${room_id}_ffz", "https://api.frankerfacez.com/v1/room/id/$room_id", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_ffz_channel_json(body)) is .Ok(ems) {
+            ffz_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    if fetch_cached_json(catalog_dir, "chan_${room_id}_bttv", "https://api.betterttv.net/3/cached/users/twitch/$room_id", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_bttv_channel_json(body)) is .Ok(ems) {
+            bttv_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    if fetch_cached_json(catalog_dir, "chan_${room_id}_7tv", "https://7tv.io/v3/users/twitch/$room_id", MAX_SEVENTV_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_user_emotes_json(body)) is .Ok(ems) {
+            stv_n = ems.len()
+            for i in 0..ems.len() { all.push(ems[i].clone()) }
+        }
+    }
+    (all, stv_n, bttv_n, ffz_n)
+}
+
+priv fn load_global_badges_cached(
+    catalog_dir: str,
+    now_sec: u64,
+) -> Vec<bloodirino_core.BadgeEntry> needs { http.Client, std.sys.Fs } {
+    if fetch_cached_json(catalog_dir, "global_badges", "https://api.ivr.fi/v2/twitch/badges/global", MAX_BADGE_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_twitch_badges_json(body)) is .Ok(bs) {
+            return bs
+        }
+    }
+    []
+}
+
+priv fn load_channel_badges_cached(
+    catalog_dir: str,
+    room_id: str,
+    now_sec: u64,
+) -> Vec<bloodirino_core.BadgeEntry> needs { http.Client, std.sys.Fs } {
+    if !is_ascii_digits(room_id) {
+        return []
+    }
+    if fetch_cached_json(catalog_dir, "chan_${room_id}_badges", "https://api.ivr.fi/v2/twitch/badges/channel?id=$room_id", MAX_BADGE_JSON_BYTES, now_sec) is .Some(body) {
+        if (try parse_twitch_badges_json(body)) is .Ok(bs) {
+            return bs
+        }
+    }
+    []
+}
+
+priv fn prewarm_core_badges(
+    global_badges: [bloodirino_core.BadgeEntry],
+    mut mem_decoded: Map<str, bloodirino_core.DecodedEmote>,
+    evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let want_sets: [str; 8] = ["broadcaster", "moderator", "vip", "partner", "premium", "turbo", "founder", "subscriber"]
+    let want_vers: [str; 8] = ["1", "1", "1", "1", "1", "1", "0", "0"]
+    for i in 0..global_badges.len() {
+        let be = global_badges[i]
+        let wanted = for w in 0..want_sets.len() {
+            if be.set_id == want_sets[w] && be.version == want_vers[w] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !wanted || mem_decoded.contains(be.image_id) {
+            continue
+        }
+        let em = bloodirino_core.badge_to_emote_entry(be)
+        if (try fetch_emote_image(em)) is .Ok(decoded) {
+            if mem_decoded.len() < 512 {
+                mem_decoded.insert(decoded.id.clone(), decoded.clone())
+            }
+            emit_event(evt_tx, .EmoteImageReady(decoded))
+        }
+    }
+}
+
 priv fn load_all_channel_emotes(room_id: str) -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64) needs { http.Client } {
     let all: Vec<bloodirino_core.EmoteEntry> = []
     let ffz_n: u64 = 0
@@ -232,17 +357,20 @@ pub fn run_backend_worker(
             channels.push(bloodirino_core.normalize_channel(initial_channels[i]))
         }
 
-        // Load global emotes from FFZ, BTTV, and 7TV once on startup (7TV wins collisions).
-        let (glob_all, g_7tv, g_bttv, g_ffz) = load_all_global_emotes()
+        let catalog_dir = bloodirino_platform.catalog_cache_dir()
+        let start_sec = wall_unix_sec()
+        let mem_decoded: Map<str, bloodirino_core.DecodedEmote> = Map.new()
+
+        // Load global emotes from disk TTL cache or FFZ -> BTTV -> 7TV (7TV wins collisions).
+        let (glob_all, g_7tv, g_bttv, g_ffz) = load_all_global_emotes_cached(catalog_dir, start_sec)
         if !glob_all.is_empty() {
             emit_event(evt_tx, .GlobalEmotesLoaded { emotes: glob_all })
         }
-        let g_badges: u64 = 0
-        if (try fetch_global_badges()) is .Ok(gb) {
-            g_badges = gb.len()
-            if !gb.is_empty() {
-                emit_event(evt_tx, .GlobalBadgesLoaded { badges: gb })
-            }
+        let g_badges_list = load_global_badges_cached(catalog_dir, start_sec)
+        let g_badges = g_badges_list.len()
+        if !g_badges_list.is_empty() {
+            emit_event(evt_tx, .GlobalBadgesLoaded { badges: g_badges_list.clone() })
+            prewarm_core_badges(g_badges_list.view_of(), mut mem_decoded, evt_tx)
         }
         emit_notice(evt_tx, .None, "Global emotes: 7TV=$g_7tv BTTV=$g_bttv FFZ=$g_ffz Badges=$g_badges")
 
@@ -392,27 +520,33 @@ pub fn run_backend_worker(
                         want_connect = true
                     }
                     .LoadChannelEmotes { channel, room_id } => {
-                        let (chan_all, c_7tv, c_bttv, c_ffz) = load_all_channel_emotes(room_id)
+                        let now_sec = wall_unix_sec()
+                        let (chan_all, c_7tv, c_bttv, c_ffz) = load_all_channel_emotes_cached(catalog_dir, room_id, now_sec)
                         if !chan_all.is_empty() {
                             emit_event(evt_tx, .ChannelEmotesLoaded { channel: channel.clone(), emotes: chan_all })
                         }
-                        let c_badges: u64 = 0
-                        if (try fetch_channel_badges(room_id)) is .Ok(cb) {
-                            c_badges = cb.len()
-                            if !cb.is_empty() {
-                                emit_event(evt_tx, .ChannelBadgesLoaded { channel: channel.clone(), badges: cb })
-                            }
+                        let cb = load_channel_badges_cached(catalog_dir, room_id, now_sec)
+                        let c_badges = cb.len()
+                        if !cb.is_empty() {
+                            emit_event(evt_tx, .ChannelBadgesLoaded { channel: channel.clone(), badges: cb })
                         }
                         emit_notice(evt_tx, .Some(channel), "Channel emotes: 7TV=$c_7tv BTTV=$c_bttv FFZ=$c_ffz Badges=$c_badges")
                     }
                     .FetchEmoteImage { emote } => {
                         let eid = emote.id.clone()
-                        match (try fetch_emote_image(emote)) {
-                            .Ok(decoded) => {
-                                emit_event(evt_tx, .EmoteImageReady(decoded))
-                            }
-                            .Err(err) => {
-                                emit_event(evt_tx, .EmoteImageFailed { id: eid, error: "$err" })
+                        if mem_decoded.get_cloned(eid) is .Some(cached) {
+                            emit_event(evt_tx, .EmoteImageReady(cached))
+                        } else {
+                            match (try fetch_emote_image(emote)) {
+                                .Ok(decoded) => {
+                                    if mem_decoded.len() < 512 {
+                                        mem_decoded.insert(decoded.id.clone(), decoded.clone())
+                                    }
+                                    emit_event(evt_tx, .EmoteImageReady(decoded))
+                                }
+                                .Err(err) => {
+                                    emit_event(evt_tx, .EmoteImageFailed { id: eid, error: "$err" })
+                                }
                             }
                         }
                     }

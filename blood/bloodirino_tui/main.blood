@@ -839,7 +839,7 @@ priv fn run_live_tui_inner(
     let state = TuiState.new(eff_kitty)
     state.single_pane = single_pane
     state.mention_sound = cfg.mention_sound
-    let kitty_cache = bloodirino_kitty.KittyImageCache.new(256)
+    let kitty_cache = bloodirino_kitty.KittyImageCache.new(1024)
     let decoded_map: Map<str, bloodirino_core.DecodedEmote> = Map.new()
     let kitty_buf = std.bytes.Bytes.with_capacity(16384)
     let osc_buf = std.bytes.Bytes.with_capacity(512)

@@ -19,6 +19,13 @@ credential storage.
 - **7TV & Twitch support:** anonymous read-only IRC by default, optional
   authenticated Twitch chat via OAuth Device Code flow or pasted token, with
   credentials stored atomically as `0600` files inside a `0700` directory.
+- **Zero-layout-shift image loading & 3-tier item cache:** reserves exact
+  2-cell badge stubs (`B `, `M `, `V `, `S `, ...) and emote-width placeholders
+  (`··`, `····`) while images decode so chat text never jumps. Caches catalog
+  JSON responses (15-min TTL under `$XDG_CACHE_HOME/bloodirino/catalogs`),
+  pre-decoded raw RGBA8 bitmaps (`BRGBA1` under `$XDG_CACHE_HOME/bloodirino/rgba`),
+  and in-memory decoded assets in the worker (plus core badge pre-warming and a
+  1024-slot Kitty image cache).
 - **GUI-ready architecture:** UI-agnostic `BackendCmd` / `BackendEvent` bus and
   strict package boundaries allow adding a native `bloodirino_gui` frontend via
   Blood's `pkg/ui` later without modifying the core, platform, or network

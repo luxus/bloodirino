@@ -423,8 +423,87 @@ priv fn badge_color(b: bloodirino_core.Badge) -> tui.Color {
     }
 }
 
-/// Registers decoded Twitch badge PNGs referenced by visible tabs into `state.emotes` under
-/// `"badge:<channel>:<set_id>/<version>"` so `wrap_message_lines` renders Kitty badge icons.
+/// Returns an exact 2-column colored badge stub while a badge PNG is still decoding, preventing
+/// horizontal text shift when the 2-cell Kitty badge icon arrives.
+pub fn badge_stub_2col(b: bloodirino_core.Badge) -> str {
+    if b.name == "broadcaster" {
+        "B "
+    } else if b.name == "moderator" {
+        "M "
+    } else if b.name == "lead_moderator" {
+        "LM"
+    } else if b.name == "vip" {
+        "V "
+    } else if b.name == "subscriber" {
+        "S "
+    } else if b.name == "founder" {
+        "F "
+    } else if b.name == "partner" {
+        "✓ "
+    } else if b.name == "staff" {
+        "ST"
+    } else if b.name == "admin" {
+        "AD"
+    } else if b.name == "global_mod" {
+        "GM"
+    } else if b.name == "premium" {
+        "Pr"
+    } else if b.name == "turbo" {
+        "Tb"
+    } else if b.name == "bits" {
+        "♦ "
+    } else if b.name == "bits-leader" {
+        "♦#"
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        "G "
+    } else if b.name == "hype-train" {
+        "HT"
+    } else if b.name == "artist-badge" {
+        "Ar"
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") { "P1" } else { "P2" }
+    } else if b.name == "ambassador" {
+        "Am"
+    } else if b.name == "dj" {
+        "DJ"
+    } else if b.name == "bot-badge" {
+        "BO"
+    } else if b.name == "no_audio" {
+        "NA"
+    } else if b.name == "no_video" {
+        "NV"
+    } else if b.name == "glhf-pledge" {
+        "GL"
+    } else {
+        let tag = fallback_badge_tag(b.name)
+        let inner = if tag.len() >= 2 { tag[1..tag.len() - 1].clone() } else { "*" }
+        if display_col_len(inner) == 1 {
+            "$inner "
+        } else if display_col_len(inner) >= 2 {
+            truncate_chars(inner, 2)
+        } else {
+            "* "
+        }
+    }
+}
+
+priv fn loading_placeholder(cols: u16) -> str {
+    if cols <= 2 {
+        "··"
+    } else if cols == 3 {
+        "···"
+    } else if cols == 4 {
+        "····"
+    } else if cols == 5 {
+        "·····"
+    } else {
+        "······"
+    }
+}
+
+/// Registers decoded and pending Twitch badge PNGs and pending emotes referenced by visible tabs
+/// into `state.emotes` so `wrap_message_lines` reserves exact cell widths before images finish
+/// downloading/decoding (zero layout shift). Failed assets are removed so text fallbacks appear.
 pub fn sync_decoded_badge_entries(
     app: bloodirino_core.AppState,
     kitty_cache: bloodirino_kitty.KittyImageCache,
@@ -436,10 +515,12 @@ pub fn sync_decoded_badge_entries(
             let m = t.messages[mi]
             for bi in 0..m.badges.len() {
                 let b = m.badges[bi]
+                let key = "badge:${t.channel}:${b.name}/${b.version}"
                 if app.badges.resolve(t.channel, b.name, b.version) is .Some(be) {
-                    if app.decoded_emotes.get_view(be.image_id) is .Some(sz) {
+                    if app.failed_emotes.contains(be.image_id) {
+                        let _ = state.emotes.remove(key)
+                    } else if app.decoded_emotes.get_view(be.image_id) is .Some(sz) {
                         let kid = kitty_cache.lookup(be.image_id) ?? 0
-                        let key = "badge:${t.channel}:${b.name}/${b.version}"
                         state.emotes.insert(key, TuiEmoteInfo {
                             id: be.image_id.clone(),
                             code: be.title.clone(),
@@ -447,6 +528,35 @@ pub fn sync_decoded_badge_entries(
                             height: sz.height,
                             decoded: true,
                             kitty_id: kid,
+                        })
+                    } else {
+                        state.emotes.insert(key, TuiEmoteInfo {
+                            id: be.image_id.clone(),
+                            code: be.title.clone(),
+                            width: 36,
+                            height: 36,
+                            decoded: false,
+                            kitty_id: 0,
+                        })
+                    }
+                }
+            }
+            for si in 0..m.segments.len() {
+                if m.segments[si] is .Emote { id, code, .. } {
+                    if app.failed_emotes.contains(id) {
+                        let _ = state.emotes.remove(id)
+                    } else if !app.decoded_emotes.contains(id) && !state.emotes.contains(id) {
+                        let (w, h): (u32, u32) = match app.emotes.lookup_by_id(id) {
+                            .Some(e) => (e.asset.width, e.asset.height)
+                            .None => (56u32, 56u32)
+                        }
+                        state.emotes.insert(id.clone(), TuiEmoteInfo {
+                            id: id.clone(),
+                            code: code.clone(),
+                            width: w,
+                            height: h,
+                            decoded: false,
+                            kitty_id: 0,
                         })
                     }
                 }
@@ -628,35 +738,41 @@ pub fn wrap_message_lines(
             .Some(v) => .Some(v)
             .None => emotes.get_view(gkey)
         }
-        if binfo_opt is .Some(binfo) && binfo.decoded && binfo.kitty_id > 0 && (kitty_mode == .Direct || kitty_mode == .Unicode) {
-            let col_off = cur.col_width.to_u16()
-            if kitty_mode == .Unicode {
-                let placeholder = bloodirino_kitty.encode_unicode_placeholder(binfo.kitty_id, 0, 2)
-                cur.col_width += 2
-                cur.spans.push(StyledSpan {
-                    text: placeholder,
-                    fg: tui.Color.default(),
-                    bg: mention_bg,
-                    bold: false,
-                    dim: false,
-                    italic: false,
-                })
+        if binfo_opt is .Some(binfo) && (kitty_mode == .Direct || kitty_mode == .Unicode) {
+            if binfo.decoded && binfo.kitty_id > 0 {
+                let col_off = cur.col_width.to_u16()
+                if kitty_mode == .Unicode {
+                    let (r, g, bl) = bloodirino_kitty.image_id_rgb(binfo.kitty_id)
+                    let placeholder = bloodirino_kitty.encode_unicode_placeholder_row(2, 0)
+                    cur.col_width += 2
+                    cur.spans.push(StyledSpan {
+                        text: placeholder,
+                        fg: tui.Color.rgb(r, g, bl),
+                        bg: mention_bg,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                    })
+                } else {
+                    cur.col_width += 2
+                    cur.spans.push(StyledSpan {
+                        text: "  ",
+                        fg: tui.Color.default(),
+                        bg: mention_bg,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                    })
+                    cur.emotes.push(WrappedEmote {
+                        emote_id: binfo.id.clone(),
+                        kitty_id: binfo.kitty_id,
+                        col_offset: col_off,
+                        cols: 2,
+                    })
+                }
             } else {
-                cur.col_width += 2
-                cur.spans.push(StyledSpan {
-                    text: "  ",
-                    fg: tui.Color.default(),
-                    bg: mention_bg,
-                    bold: false,
-                    dim: false,
-                    italic: false,
-                })
-                cur.emotes.push(WrappedEmote {
-                    emote_id: binfo.id.clone(),
-                    kitty_id: binfo.kitty_id,
-                    col_offset: col_off,
-                    cols: 2,
-                })
+                // Pending decode: reserve exact 2-cell width so text never shifts on load-in.
+                push_span(mut cur, badge_stub_2col(b), badge_color(b), mention_bg, true, true, false)
             }
         } else {
             push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false)
@@ -732,7 +848,7 @@ pub fn wrap_message_lines(
             .Emote { id, code, .. } => {
                 let use_kitty = kitty_mode == .Direct || kitty_mode == .Unicode
                 let info_opt = emotes.lookup(id)
-                if use_kitty && info_opt is .Some(info) && info.decoded && info.kitty_id > 0 {
+                if use_kitty && info_opt is .Some(info) {
                     let cols = bloodirino_kitty.emote_cell_width(info.width, info.height)
                     let cols_u64 = cols.to_u64()
                     if cur.col_width > 0 && cur.col_width + cols_u64 > eff_max {
@@ -740,35 +856,49 @@ pub fn wrap_message_lines(
                         cur = new_wrapped_line()
                         push_span(mut cur, "  ", tui.Color.default(), mention_bg, false, false, false)
                     }
-                    let col_off = cur.col_width.to_u16()
-                    if kitty_mode == .Unicode {
-                        let (r, g, b) = bloodirino_kitty.image_id_rgb(info.kitty_id)
-                        let ph = bloodirino_kitty.encode_unicode_placeholder_row(cols, 0)
-                        cur.col_width += cols_u64
-                        cur.spans.push(StyledSpan {
-                            text: ph,
-                            fg: tui.Color.rgb(r, g, b),
-                            bg: mention_bg,
-                            bold: false,
-                            dim: false,
-                            italic: false,
-                        })
+                    if info.decoded && info.kitty_id > 0 {
+                        let col_off = cur.col_width.to_u16()
+                        if kitty_mode == .Unicode {
+                            let (r, g, b) = bloodirino_kitty.image_id_rgb(info.kitty_id)
+                            let ph = bloodirino_kitty.encode_unicode_placeholder_row(cols, 0)
+                            cur.col_width += cols_u64
+                            cur.spans.push(StyledSpan {
+                                text: ph,
+                                fg: tui.Color.rgb(r, g, b),
+                                bg: mention_bg,
+                                bold: false,
+                                dim: false,
+                                italic: false,
+                            })
+                        } else {
+                            let reserved = spaces_of(cols)
+                            cur.col_width += cols_u64
+                            cur.spans.push(StyledSpan {
+                                text: reserved,
+                                fg: tui.Color.default(),
+                                bg: mention_bg,
+                                bold: false,
+                                dim: false,
+                                italic: false,
+                            })
+                            cur.emotes.push(WrappedEmote {
+                                emote_id: id.clone(),
+                                kitty_id: info.kitty_id,
+                                col_offset: col_off,
+                                cols,
+                            })
+                        }
                     } else {
-                        let reserved = spaces_of(cols)
+                        // Pending decode: reserve the exact final emote width to prevent layout shift.
+                        let ph_bg = if msg.is_mention { mention_bg } else { tui.Color.rgb(32, 28, 44) }
                         cur.col_width += cols_u64
                         cur.spans.push(StyledSpan {
-                            text: reserved,
-                            fg: tui.Color.default(),
-                            bg: mention_bg,
+                            text: loading_placeholder(cols),
+                            fg: tui.Color.rgb(115, 95, 165),
+                            bg: ph_bg,
                             bold: false,
-                            dim: false,
+                            dim: true,
                             italic: false,
-                        })
-                        cur.emotes.push(WrappedEmote {
-                            emote_id: id.clone(),
-                            kitty_id: info.kitty_id,
-                            col_offset: col_off,
-                            cols,
                         })
                     }
                 } else {

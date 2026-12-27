@@ -363,3 +363,65 @@ test "wrap_message_lines and render_tui display native reply headers and compose
     assert text.contains("↳ Replying to @BloodDev")
     assert text.contains("[Esc to cancel]")
 }
+
+test "zero-layout-shift: pending badges and emotes match decoded col_width exactly" {
+    let badges_check: [str; 12] = [
+        "broadcaster", "moderator", "lead_moderator", "vip", "subscriber",
+        "founder", "partner", "premium", "turbo", "bits", "sub-gifter", "custom-event",
+    ]
+    for i in 0..badges_check.len() {
+        let stub = badge_stub_2col(bloodirino_core.Badge { name: badges_check[i].clone(), version: "1" })
+        assert std.text.char_count(stub) == 2
+    }
+
+    let msg = bloodirino_core.ChatMessage {
+        id: "cls1",
+        channel: "xqc",
+        timestamp_ms: 0,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [
+            bloodirino_core.Badge { name: "moderator", version: "1" },
+            bloodirino_core.Badge { name: "subscriber", version: "12" },
+        ],
+        raw_text: "hi WIDEPEEPO bye",
+        segments: [
+            .Text("hi "),
+            .Emote { id: "w1", code: "WIDEPEEPO", provider: .SevenTvGlobal, zero_width: false },
+            .Text(" bye"),
+        ],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+
+    let pending_map: Map<str, TuiEmoteInfo> = Map.new()
+    pending_map.insert("badge:xqc:moderator/1", TuiEmoteInfo {
+        id: "b_mod", code: "Mod", width: 36, height: 36, decoded: false, kitty_id: 0,
+    })
+    pending_map.insert("badge:xqc:subscriber/12", TuiEmoteInfo {
+        id: "b_sub", code: "Sub", width: 36, height: 36, decoded: false, kitty_id: 0,
+    })
+    pending_map.insert("w1", TuiEmoteInfo {
+        id: "w1", code: "WIDEPEEPO", width: 64, height: 32, decoded: false, kitty_id: 0,
+    })
+
+    let decoded_map: Map<str, TuiEmoteInfo> = Map.new()
+    decoded_map.insert("badge:xqc:moderator/1", TuiEmoteInfo {
+        id: "b_mod", code: "Mod", width: 36, height: 36, decoded: true, kitty_id: 1,
+    })
+    decoded_map.insert("badge:xqc:subscriber/12", TuiEmoteInfo {
+        id: "b_sub", code: "Sub", width: 36, height: 36, decoded: true, kitty_id: 2,
+    })
+    decoded_map.insert("w1", TuiEmoteInfo {
+        id: "w1", code: "WIDEPEEPO", width: 64, height: 32, decoded: true, kitty_id: 3,
+    })
+
+    let p_lines = wrap_message_lines(msg, 28, pending_map, .Direct)
+    let d_lines = wrap_message_lines(msg, 28, decoded_map, .Direct)
+    assert p_lines.len() == d_lines.len()
+    for i in 0..p_lines.len() {
+        assert p_lines[i].col_width == d_lines[i].col_width
+    }
+}

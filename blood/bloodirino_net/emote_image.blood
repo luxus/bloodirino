@@ -161,6 +161,58 @@ priv fn provider_cache_prefix(provider: bloodirino_core.EmoteProvider) -> str {
     }
 }
 
+/// Encodes a decoded RGBA8 emote/badge into the `BRGBA1` disk cache format
+/// (`"BRGBA1"` + `width: u32 LE` + `height: u32 LE` + raw RGBA pixels).
+pub fn encode_rgba_cache(decoded: bloodirino_core.DecodedEmote) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14 + decoded.rgba.len())
+    out.push_str("BRGBA1")
+    out.push_u32_le(decoded.width)
+    out.push_u32_le(decoded.height)
+    out.push_bytes(decoded.rgba.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `BRGBA1` cached RGBA8 buffer, validating magic, dimensions, pixel cap, and byte size.
+pub fn decode_rgba_cache(bytes: [u8], id: str, code: str) -> Option<bloodirino_core.DecodedEmote> {
+    if bytes.len() < 14 {
+        return .None
+    }
+    if bytes[0] != 66 || bytes[1] != 82 || bytes[2] != 71 || bytes[3] != 66 || bytes[4] != 65 || bytes[5] != 49 {
+        return .None
+    }
+    let w = read_u32_le(bytes, 6)
+    let h = read_u32_le(bytes, 10)
+    if w == 0 || h == 0 {
+        return .None
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > MAX_EMOTE_PIXELS {
+        return .None
+    }
+    let expected = 14 + pixels * 4
+    if bytes.len() != expected {
+        return .None
+    }
+    let rgba = Vec.with_capacity<u8>(pixels * 4)
+    for i in 14..bytes.len() {
+        rgba.push(bytes[i])
+    }
+    .Some(bloodirino_core.DecodedEmote {
+        id: id.clone(),
+        code: code.clone(),
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+/// Computes `<rgba_dir>/<provider>_<id>.rgba` for an emote or badge entry.
+pub fn rgba_cache_path(rgba_dir: str, emote: bloodirino_core.EmoteEntry) -> str fails { NetError } {
+    let prefix: str = provider_cache_prefix(emote.provider)
+    let safe_id: str = sanitize_cache_component(emote.id)?
+    std.path.join(rgba_dir, "${prefix}_$safe_id.rgba")
+}
+
 /// Computes `<cache_dir>/<provider>_<id>.<format>` for an emote entry.
 pub fn emote_cache_path(cache_dir: str, emote: bloodirino_core.EmoteEntry) -> str fails { NetError } {
     let prefix: str = provider_cache_prefix(emote.provider)
@@ -179,12 +231,33 @@ priv fn validate_emote_download_url(emote: bloodirino_core.EmoteEntry) fails { N
     }
 }
 
-/// Fetches, caches, and decodes an emote image inside an explicit `cache_dir`.
-pub fn fetch_emote_image_in(
+priv fn try_write_rgba_cache(rgba_dir: str, rgba_path: str, decoded: bloodirino_core.DecodedEmote) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(rgba_dir)) is .Err(_) {
+        return
+    }
+    let encoded = encode_rgba_cache(decoded)
+    if (try std.sys.Fs.write_atomic(rgba_path, encoded.view_of())) is .Err(_) {
+        return
+    }
+}
+
+/// Fetches, caches (compressed + pre-decoded `BRGBA1` raw RGBA), and decodes an emote or badge.
+pub fn fetch_emote_image_in_with_rgba(
     cache_dir: str,
+    rgba_dir: str,
     emote: bloodirino_core.EmoteEntry,
 ) -> bloodirino_core.DecodedEmote needs { http.Client, std.sys.Fs } fails { NetError } {
     validate_emote_download_url(emote)?
+    let rgba_path: str = rgba_cache_path(rgba_dir, emote)?
+    let max_rgba_bytes: u64 = 14 + MAX_EMOTE_PIXELS * 4
+    let rgba_exists: bool = (try std.sys.Fs.exists(rgba_path)).ok() ?? false
+    if rgba_exists {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(rgba_path, max_rgba_bytes)) is .Ok(raw) {
+            if decode_rgba_cache(raw.view_of(), emote.id, emote.code) is .Some(decoded) {
+                return decoded
+            }
+        }
+    }
     let path: str = emote_cache_path(cache_dir, emote)?
     let exists: bool = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => fail .Io("failed checking emote cache"),
@@ -195,7 +268,9 @@ pub fn fetch_emote_image_in(
         } catch {
             std.sys.IoError { .. } => fail .Io("failed reading cached emote"),
         }
-        return decode_emote_bytes(cached.view_of(), emote.id, emote.code)?
+        let decoded: bloodirino_core.DecodedEmote = decode_emote_bytes(cached.view_of(), emote.id, emote.code)?
+        try_write_rgba_cache(rgba_dir, rgba_path, decoded)
+        return decoded
     }
     let opts: http.RequestOptions = http.RequestOptions {
         max_response_bytes: .Some(MAX_EMOTE_BYTES),
@@ -218,13 +293,23 @@ pub fn fetch_emote_image_in(
     try { std.sys.Fs.write_atomic(path, resp.body.view_of())? } catch {
         std.sys.IoError { .. } => fail .Io("failed writing emote cache file"),
     }
+    try_write_rgba_cache(rgba_dir, rgba_path, decoded)
     decoded
 }
 
-/// Fetches, caches (under XDG emote cache dir), and decodes an emote image.
+/// Fetches, caches, and decodes an emote image inside an explicit `cache_dir`.
+pub fn fetch_emote_image_in(
+    cache_dir: str,
+    emote: bloodirino_core.EmoteEntry,
+) -> bloodirino_core.DecodedEmote needs { http.Client, std.sys.Fs } fails { NetError } {
+    fetch_emote_image_in_with_rgba(cache_dir, std.path.join(cache_dir, "rgba"), emote)?
+}
+
+/// Fetches, caches (under XDG emote + RGBA cache dirs), and decodes an emote image.
 pub fn fetch_emote_image(
     emote: bloodirino_core.EmoteEntry,
 ) -> bloodirino_core.DecodedEmote needs { http.Client, std.sys.Env, std.sys.Fs } fails { NetError } {
     let dir: str = bloodirino_platform.cache_dir()
-    fetch_emote_image_in(dir, emote)?
+    let rgba_dir: str = bloodirino_platform.rgba_cache_dir()
+    fetch_emote_image_in_with_rgba(dir, rgba_dir, emote)?
 }

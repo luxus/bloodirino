@@ -30,6 +30,30 @@ pub fn cache_dir() -> str needs { std.sys.Env } {
     ".cache/bloodirino/emotes"
 }
 
+/// Returns the XDG raw RGBA decoded emote/badge cache directory.
+pub fn rgba_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "bloodirino/rgba")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let base: str = std.path.join(home, ".cache")
+        return std.path.join(base, "bloodirino/rgba")
+    }
+    ".cache/bloodirino/rgba"
+}
+
+/// Returns the XDG emote/badge catalog JSON TTL cache directory.
+pub fn catalog_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "bloodirino/catalogs")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let base: str = std.path.join(home, ".cache")
+        return std.path.join(base, "bloodirino/catalogs")
+    }
+    ".cache/bloodirino/catalogs"
+}
+
 /// Returns the full path to `config.json`.
 pub fn config_path() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "config.json")
