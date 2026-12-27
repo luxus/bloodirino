@@ -651,7 +651,11 @@ test "decode_gif_animated, BRGBA2 cache round-trip, usercard profile, and EventS
         && p.display_name == "Alice"
         && p.followers == 1234
         && p.is_partner
-        && p.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-300x300.png")
+        && p.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-70x70.png")
+
+    assert(is_irc_auth_failure_notice("Login authentication failed"))
+    assert(is_irc_auth_failure_notice("Improperly formatted auth"))
+    assert(!is_irc_auth_failure_notice("Welcome to Twitch"))
 
     let sa_active = "{\"statusHidden\":false,\"followedAt\":\"2020-05-10T00:00:00Z\",\"streak\":{\"months\":6},\"cumulative\":{\"months\":14},\"meta\":{\"type\":\"paid\",\"tier\":\"1\"}}"
     let rel1 = parse_ivr_subage(sa_active)

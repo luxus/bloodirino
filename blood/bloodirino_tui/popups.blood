@@ -200,6 +200,7 @@ pub fn run_emotes_pane(snapshot_path: str, target_rex_block: str) -> u8
         rcfg,
     )
     rt.set_title("Emotes — #${snap.channel}")
+    rex_focus_self()
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let scratch: [u8; 2048] = [0; 2048]
     let quit = false
@@ -321,7 +322,7 @@ pub fn render_mentions_view(
 
 /// Runs the standalone floating `--mentions-pane` TUI (auto-refreshes every 1s).
 pub fn run_mentions_pane() -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let entries = bloodirino_platform.read_mention_log()
     let scroll_off: u64 = 0
     let caps = terminal.caps_from_env()
@@ -341,6 +342,7 @@ pub fn run_mentions_pane() -> u8
         rcfg,
     )
     rt.set_title("Bloodirino Mentions")
+    rex_focus_self()
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let scratch: [u8; 2048] = [0; 2048]
     let last_refresh = h.now()
@@ -554,6 +556,7 @@ pub fn run_hud_pane() -> u8
         rcfg,
     )
     rt.set_title("Bloodirino Overview")
+    rex_focus_self()
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let scratch: [u8; 2048] = [0; 2048]
     let quit = false

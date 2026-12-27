@@ -657,6 +657,8 @@ test "live event banner and popup views render cleanly" {
         channel: "jungroan",
         room_id: "42764895",
         login: "alice",
+        display_name: "Alice",
+        chat_color: "#B22222",
         messages: [
             UserCardMessage { timestamp_ms: 1798272000000, text: "yesterday message" }, // Dec 26, 2026
             UserCardMessage { timestamp_ms: 1798362000000, text: "today message" },     // Dec 27, 2026
@@ -667,29 +669,50 @@ test "live event banner and popup views render cleanly" {
     assert format_count_commas(142800) == "142,800"
     assert format_epoch_ms_date(1798362000000) == "Dec 27, 2026"
     assert format_iso_date_nice("2018-11-15T11:36:16.128124Z", 1798362000) == "Nov 15, 2018 (8y 1m ago)"
+    // Progressive Frame 1 renders instant basic data & grouped messages before HTTP finishes.
     let _ = app.draw { mut v =>
         let _ = render_usercard_view(
             uc_snap,
-            .Some(bloodirino_net.UserCardProfile {
-                id: "275129193",
-                login: "alice",
-                display_name: "Alice",
-                bio: "gamer",
-                created_at: "2018-11-15T11:36:16.128124Z",
-                followers: 142800,
-                is_partner: true,
-                chat_color: "#B22222",
-            }),
-            bloodirino_net.UserCardRelation {
-                followed_at: "2020-05-10T00:00:00Z",
-                sub_active: true,
-                sub_months: 14,
-                sub_tier: "1",
-                sub_type: "paid",
+            UserCardViewState {
+                loading_profile: true,
+                loading_relation: true,
+                now_unix_sec: 1798362000,
             },
-            1798362000,
-            false,
-            0,
+            100,
+            24,
+            mut v,
+        )
+    }
+    let ucl = app.text()
+    assert ucl.contains("Loading profile & stats")
+    assert ucl.contains("Loading follow & sub info")
+    assert ucl.contains("today message")
+
+    let _ = app.draw { mut v =>
+        let _ = render_usercard_view(
+            uc_snap,
+            UserCardViewState {
+                profile: .Some(bloodirino_net.UserCardProfile {
+                    id: "275129193",
+                    login: "alice",
+                    display_name: "Alice",
+                    bio: "gamer",
+                    created_at: "2018-11-15T11:36:16.128124Z",
+                    followers: 142800,
+                    is_partner: true,
+                    chat_color: "#B22222",
+                }),
+                rel: bloodirino_net.UserCardRelation {
+                    followed_at: "2020-05-10T00:00:00Z",
+                    sub_active: true,
+                    sub_months: 14,
+                    sub_tier: "1",
+                    sub_type: "paid",
+                },
+                now_unix_sec: 1798362000,
+                has_kitty_avatar: false,
+                scroll_offset: 0,
+            },
             100,
             24,
             mut v,

@@ -77,30 +77,44 @@ priv fn close_irc_opt(move irc_opt: Option<TwitchIrcTls>)
     }
 }
 
+/// Returns true when a Twitch IRC `NOTICE` indicates an expired or invalid OAuth token.
+pub fn is_irc_auth_failure_notice(text: str) -> bool {
+    text.contains("Login authentication failed")
+        || text.contains("Improperly formatted auth")
+        || text.contains("Login unsuccessful")
+}
+
+@derive(Copy)
+priv enum IrcLineAction {
+    Continue
+    Reconnect
+    AuthFailed
+}
+
 priv fn handle_irc_line(
     line: str,
     evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
     mut irc: TwitchIrcTls,
-) -> bool needs { std.sys.Net } {
-    let .Some(cmd) = bloodirino_core.parse_irc_command(line) else { return false }
+) -> IrcLineAction needs { std.sys.Net } {
+    let .Some(cmd) = bloodirino_core.parse_irc_command(line) else { return .Continue }
     match cmd {
         .Welcome { nick } => {
             emit_notice(evt_tx, .None, "Twitch IRC ready (welcome as $nick)")
-            false
+            .Continue
         }
         .Ping { payload } => {
-            (try irc.send_pong(payload)).is_err()
+            if (try irc.send_pong(payload)).is_err() { .Reconnect } else { .Continue }
         }
-        .Reconnect => true
+        .Reconnect => .Reconnect
         .Join { channel, .. } => {
             emit_event(evt_tx, .ChannelJoined { channel: channel.clone() })
-            false
+            .Continue
         }
         .RoomState { channel, room_id, .. } => {
             if room_id is .Some(rid) && !rid.is_empty() {
                 emit_event(evt_tx, .ChannelRoomId { channel: channel.clone(), room_id: rid.clone() })
             }
-            false
+            .Continue
         }
         .UserState { channel, display_name, color, badges } => {
             emit_event(evt_tx, .UserStateUpdated {
@@ -109,20 +123,20 @@ priv fn handle_irc_line(
                 color,
                 badges: badges.clone(),
             })
-            false
+            .Continue
         }
         .Notice { channel, text, .. } => {
             let target: Option<str> = if channel.is_empty() { .None } else { .Some(channel.clone()) }
             emit_notice(evt_tx, move target, text.clone())
-            false
+            if is_irc_auth_failure_notice(text) { .AuthFailed } else { .Continue }
         }
         .PrivMsg { .. } | .UserNotice { .. } => {
             if bloodirino_core.irc_command_to_chat_message(move cmd) is .Some(msg) {
                 emit_event(evt_tx, .MessageReceived(msg))
             }
-            false
+            .Continue
         }
-        _ => false
+        _ => .Continue
     }
 }
 
@@ -798,14 +812,17 @@ pub fn run_backend_worker(
             if !running { continue }
 
             let reconnect_now = false
+            let auth_failed = false
             let disconnect_reason: str = "Twitch IRC disconnected; reconnecting"
             match move irc_opt {
                 .Some(irc) => {
                     match (try irc.poll_lines(50)) {
                         .Ok(lines) => {
                             for li in 0..lines.len() {
-                                if handle_irc_line(lines[li], evt_tx, mut irc) {
-                                    reconnect_now = true
+                                match handle_irc_line(lines[li], evt_tx, mut irc) {
+                                    .Continue => {}
+                                    .Reconnect => { reconnect_now = true }
+                                    .AuthFailed => { auth_failed = true }
                                 }
                             }
                         }
@@ -824,7 +841,17 @@ pub fn run_backend_worker(
                 }
             }
 
-            if reconnect_now {
+            if auth_failed {
+                close_irc_opt(move irc_opt)
+                irc_opt = .None
+                joined_on_conn.clear()
+                auth = .None
+                nick = anon_nick.clone()
+                backoff_ms = 1000
+                want_connect = true
+                emit_event(evt_tx, .AuthUpdated(.Error("Twitch OAuth token expired or invalid — switched to anonymous read-only. Re-auth with `bloodirino auth --web` or `/auth <token>`.")))
+                emit_notice(evt_tx, .None, "Token expired/invalid (NOT banned). Switched to anonymous read-only ($anon_nick); run `bloodirino auth --web` or `/auth <token>` to chat again.")
+            } else if reconnect_now {
                 close_irc_opt(move irc_opt)
                 irc_opt = .None
                 joined_on_conn.clear()

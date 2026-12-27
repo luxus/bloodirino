@@ -445,6 +445,27 @@ pub fn rex_sort_windows(rex_block: str) -> bool needs { std.sys.Process } {
     all_ok
 }
 
+/// Focuses a Rex block by ID (best effort).
+pub fn rex_focus_block(block_id: str) needs { std.sys.Process } {
+    if block_id.is_empty() {
+        return
+    }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["focus", block_id.clone()]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        return
+    }
+}
+
+/// Focuses the current Rex block identified by `$REX_BLOCK` so newly opened floating layers
+/// stay active/bright even when launched from a mouse click on the parent pane.
+pub fn rex_focus_self() needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("REX_BLOCK") is .Some(my_block) {
+        rex_focus_block(my_block)
+    }
+}
+
 /// Opens a floating Rex hover layer inside the current window via `session.new_layer`.
 pub fn rex_open_floating_layer(
     rex_block: str,
@@ -477,7 +498,19 @@ pub fn rex_open_floating_layer(
     let cmd = std.sys.command("rex")
     cmd.args = ["api", "call", "-s", rex_block.clone(), "session.new_layer", payload]
     let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    res.is_some()
+    if res is .Some(out) {
+        if (try std.json.Value.parse(out.stdout)) is .Ok(v) {
+            if v.get_view("block_ids") is .Some(bids) && bids.is_array() && bids.len() > 0 {
+                if bids.at_view(0) is .Some(b0) {
+                    if b0.as_str() is .Some(new_bid) {
+                        rex_focus_block(new_bid)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    false
 }
 
 /// Rex session identity and base label (without any `" (!N)"` mention badge).

@@ -256,6 +256,7 @@ pub fn run_details_pane(snapshot_path: str) -> u8
     let rows = if ws.ws_row > 0 { ws.ws_row } else { 20 }
     let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
     rt.set_title("Details — #${snap.channel}")
+    rex_focus_self()
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let scratch: [u8; 2048] = [0; 2048]
     let quit = false
@@ -602,6 +603,7 @@ pub fn run_settings_pane(rex_block: str, exe_path: str, active_channel: str) -> 
     let rows = if ws.ws_row > 0 { ws.ws_row } else { 22 }
     let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
     rt.set_title("Bloodirino Settings")
+    rex_focus_self()
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let scratch: [u8; 2048] = [0; 2048]
     let quit = false

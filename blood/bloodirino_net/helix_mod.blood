@@ -58,7 +58,9 @@ priv fn card_logo_url(raw: str) -> str {
         return ""
     }
     let out = if try { std.text.split_once(raw, "-600x600.")? } is .Ok(p) {
-        "${p.before}-300x300.${p.after}"
+        "${p.before}-70x70.${p.after}"
+    } else if try { std.text.split_once(raw, "-300x300.")? } is .Ok(p) {
+        "${p.before}-70x70.${p.after}"
     } else {
         raw.clone()
     }

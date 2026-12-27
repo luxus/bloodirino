@@ -13,8 +13,22 @@ pub struct UserCardSnapshot {
     pub channel: str = ""
     pub room_id: str = ""
     pub login: str = ""
+    pub display_name: str = ""
+    pub chat_color: str = ""
     pub recent_messages: Vec<str> = []
     pub messages: Vec<UserCardMessage> = []
+}
+
+/// Progressive render state for `render_usercard_view`.
+@derive(Eq, Show)
+pub struct UserCardViewState {
+    pub profile: Option<bloodirino_net.UserCardProfile> = .None
+    pub rel: bloodirino_net.UserCardRelation = bloodirino_net.UserCardRelation {}
+    pub now_unix_sec: u64 = 0
+    pub has_kitty_avatar: bool = false
+    pub loading_profile: bool = false
+    pub loading_relation: bool = false
+    pub scroll_offset: u64 = 0
 }
 
 /// Encodes a `UserCardSnapshot` as JSON.
@@ -24,6 +38,8 @@ pub fn encode_usercard_json(s: UserCardSnapshot) -> str {
     w.field_str("channel", s.channel)
     w.field_str("room_id", s.room_id)
     w.field_str("login", s.login)
+    w.field_str("display_name", s.display_name)
+    w.field_str("chat_color", s.chat_color)
     w.key("messages")
     w.begin_array()
     for i in 0..s.messages.len() {
@@ -51,6 +67,8 @@ pub fn decode_usercard_json(text: str) -> UserCardSnapshot {
     if v.get_view("channel") is .Some(x) { out.channel = x.as_str() ?? "" }
     if v.get_view("room_id") is .Some(x) { out.room_id = x.as_str() ?? "" }
     if v.get_view("login") is .Some(x) { out.login = x.as_str() ?? "" }
+    if v.get_view("display_name") is .Some(x) { out.display_name = x.as_str() ?? "" }
+    if v.get_view("chat_color") is .Some(x) { out.chat_color = x.as_str() ?? "" }
     if v.get_view("messages") is .Some(arr) && arr.is_array() {
         for i in 0..arr.len() {
             if arr.at_view(i) is .Some(item) && item.is_object() {
@@ -296,15 +314,16 @@ priv fn resolve_snapshot_messages(snap: UserCardSnapshot) -> Vec<UserCardMessage
 /// Returns the maximum valid `scroll_offset` for the message history list.
 pub fn render_usercard_view(
     snap: UserCardSnapshot,
-    profile_opt: Option<bloodirino_net.UserCardProfile>,
-    rel: bloodirino_net.UserCardRelation,
-    now_unix_sec: u64,
-    has_kitty_avatar: bool,
-    scroll_offset: u64,
+    vst: UserCardViewState,
     cols: u16,
     rows: u16,
     mut v: tui.View<UiMsg>,
 ) -> u64 {
+    let profile_opt = vst.profile
+    let rel = vst.rel
+    let now_unix_sec = vst.now_unix_sec
+    let has_kitty_avatar = vst.has_kitty_avatar
+    let scroll_offset = vst.scroll_offset
     let bg = tui.Color.rgb(18, 17, 25)
     let card_bg = tui.Color.rgb(30, 27, 44)
     let avatar_bg = tui.Color.rgb(24, 21, 36)
@@ -313,11 +332,11 @@ pub fn render_usercard_view(
 
     let accent = match profile_opt {
         .Some(p) => parse_accent_color(p.chat_color)
-        .None => tui.Color.rgb(145, 70, 255)
+        .None => parse_accent_color(snap.chat_color)
     }
     let display_name = match profile_opt {
         .Some(p) if !p.display_name.is_empty() => p.display_name.clone()
-        _ => snap.login.clone()
+        _ => if !snap.display_name.is_empty() { snap.display_name.clone() } else { snap.login.clone() }
     }
 
     let root = v.open_col_keyed("usercard_root", tui.Box {
@@ -430,26 +449,30 @@ pub fn render_usercard_view(
 
         // Row 3: Follow date & sub tenure in channel
         v.rich(tui.TextOptions { background: card_bg }) { mut v =>
-            if !rel.followed_at.is_empty() {
-                let fnice = format_iso_date_nice(rel.followed_at, now_unix_sec)
-                v.span("♥ Following #${snap.channel} since $fnice", tui.Style { foreground: tui.Color.rgb(255, 130, 165), background: card_bg })
+            if vst.loading_relation {
+                v.span("Loading follow & sub info…", tui.Style { foreground: tui.Color.rgb(145, 140, 172), background: card_bg, italic: true })
             } else {
-                v.span("♥ Follow date: broadcaster/mod only", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
-            }
-            if rel.sub_active {
-                let tier_tag = if !rel.sub_tier.is_empty() { " · T${rel.sub_tier}" } else { "" }
-                let type_tag = if rel.sub_type == "prime" {
-                    " · Prime"
-                } else if rel.sub_type == "gift" {
-                    " · Gift"
+                if !rel.followed_at.is_empty() {
+                    let fnice = format_iso_date_nice(rel.followed_at, now_unix_sec)
+                    v.span("♥ Following #${snap.channel} since $fnice", tui.Style { foreground: tui.Color.rgb(255, 130, 165), background: card_bg })
                 } else {
-                    ""
+                    v.span("♥ Follow date: broadcaster/mod only", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
                 }
-                v.span("   ★ Subbed ${rel.sub_months} mo$tier_tag$type_tag", tui.Style { foreground: tui.Color.rgb(255, 212, 102), background: card_bg, bold: true })
-            } else if rel.sub_months > 0 {
-                v.span("   ★ Ex-sub (${rel.sub_months} mo)", tui.Style { foreground: tui.Color.rgb(200, 175, 110), background: card_bg })
-            } else if rel.status_hidden {
-                v.span("   · Sub status hidden", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
+                if rel.sub_active {
+                    let tier_tag = if !rel.sub_tier.is_empty() { " · T${rel.sub_tier}" } else { "" }
+                    let type_tag = if rel.sub_type == "prime" {
+                        " · Prime"
+                    } else if rel.sub_type == "gift" {
+                        " · Gift"
+                    } else {
+                        ""
+                    }
+                    v.span("   ★ Subbed ${rel.sub_months} mo$tier_tag$type_tag", tui.Style { foreground: tui.Color.rgb(255, 212, 102), background: card_bg, bold: true })
+                } else if rel.sub_months > 0 {
+                    v.span("   ★ Ex-sub (${rel.sub_months} mo)", tui.Style { foreground: tui.Color.rgb(200, 175, 110), background: card_bg })
+                } else if rel.status_hidden {
+                    v.span("   · Sub status hidden", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
+                }
             }
         }
 
@@ -468,6 +491,24 @@ pub fn render_usercard_view(
                 dim: true,
             })
         }
+    } else if vst.loading_profile {
+        v.rich(tui.TextOptions { background: card_bg }) { mut v =>
+            v.span(sanitize_control_chars(display_name), tui.Style { foreground: accent, background: card_bg, bold: true })
+            if !std.text.eq_fold(display_name, snap.login) {
+                v.span(" (@${snap.login})", tui.Style { foreground: tui.Color.rgb(165, 160, 185), background: card_bg })
+            }
+        }
+        v.text("Loading profile & stats…", tui.TextOptions {
+            foreground: tui.Color.rgb(155, 150, 182),
+            background: card_bg,
+            italic: true,
+        })
+        v.text("Loading follow & sub info…", tui.TextOptions {
+            foreground: tui.Color.rgb(128, 124, 152),
+            background: card_bg,
+            italic: true,
+            dim: true,
+        })
     } else {
         v.text("@${snap.login}", tui.TextOptions { foreground: accent, background: card_bg, bold: true })
         v.text("Profile unavailable (offline or lookup failed)", tui.TextOptions {
@@ -567,9 +608,29 @@ priv fn write_usercard_file(path: str, content: str) needs { std.sys.Env, std.sy
     }
 }
 
+priv enum UserCardUpdate {
+    ProfileLoaded(Option<bloodirino_net.UserCardProfile>)
+    AvatarLoaded(bloodirino_core.DecodedEmote)
+    RelationLoaded(bloodirino_net.UserCardRelation)
+    Done
+}
+
+priv fn hex_byte_pair(v: u8) -> str {
+    let hex = "0123456789ABCDEF"
+    let hi = (v / 16).to_u64()
+    let lo = (v % 16).to_u64()
+    "${hex[hi..hi + 1]}${hex[lo..lo + 1]}"
+}
+
+priv fn rgb_to_hex(c: bloodirino_core.Rgb) -> str {
+    "#${hex_byte_pair(c.r)}${hex_byte_pair(c.g)}${hex_byte_pair(c.b)}"
+}
+
 /// Runs the standalone floating `--usercard-pane <json_path>` profile card popup.
+/// Renders basic snapshot data and date-grouped messages immediately while fetching IVR profile,
+/// 70x70 avatar, and sub/follow info asynchronously in the background.
 pub fn run_usercard_pane(snapshot_path: str) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, bloodirino_platform.PrivateFsSys } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, bloodirino_platform.PrivateFsSys, std.sys.Process } {
     let snap = match (try std.sys.Fs.read_regular_bounded_nofollow(snapshot_path, 262144)) {
         .Ok(bytes) => match (try bytes.to_str()) {
             .Ok(text) => decode_usercard_json(text)
@@ -577,7 +638,6 @@ pub fn run_usercard_pane(snapshot_path: str) -> u8
         }
         .Err(_) => UserCardSnapshot {}
     }
-    let profile_opt = bloodirino_net.fetch_usercard_profile_live(snap.login)
     let cfg = match (try bloodirino_platform.load_config()) {
         .Ok(c) => c
         .Err(_) => bloodirino_platform.default_config()
@@ -593,56 +653,24 @@ pub fn run_usercard_pane(snapshot_path: str) -> u8
         )
         _ => (.None, "")
     }
-    let target_uid = match profile_opt {
-        .Some(p) => p.id.clone()
-        .None => ""
-    }
-    let rel = bloodirino_net.fetch_usercard_relation_live(
-        bloodirino_net.UserCardLookup {
-            login: snap.login.clone(),
-            channel: snap.channel.clone(),
-            broadcaster_id: snap.room_id.clone(),
-            user_id: target_uid,
-            self_user_id: self_uid,
-        },
-        helix_auth,
-    )
+    let allow_avatar = cfg.kitty_mode != .Off
     let wall_ns = std.sys.Clock.wall().ns
     let now_unix_sec: u64 = if wall_ns > 0 { (wall_ns / 1000000000).to_u64() } else { 0 }
 
-    let avatar_opt: Option<bloodirino_core.DecodedEmote> = if cfg.kitty_mode != .Off {
-        match profile_opt {
-            .Some(p) if !p.logo_url.is_empty() => {
-                let entry = bloodirino_core.EmoteEntry {
-                    id: "usercard_avatar_${p.login}",
-                    code: p.login.clone(),
-                    provider: .TwitchAvatar,
-                    zero_width: false,
-                    asset: bloodirino_core.EmoteAsset {
-                        url: p.logo_url.clone(),
-                        width: 300,
-                        height: 300,
-                        animated: false,
-                        format: "png",
-                    },
-                }
-                match (try bloodirino_net.fetch_emote_image_live(entry)) {
-                    .Ok(dec) => .Some(dec)
-                    .Err(_) => .None
-                }
-            }
-            _ => .None
-        }
-    } else {
-        .None
-    }
-    let has_avatar = avatar_opt.is_some()
-
+    let f_login = snap.login.clone()
+    let f_channel = snap.channel.clone()
+    let f_room_id = snap.room_id.clone()
+    let f_self_uid = self_uid.clone()
+    let f_auth = helix_auth.clone()
+    let upd_ch = std.sync.Channel.unbounded<UserCardUpdate>()
+    let upd_tx = upd_ch.sink()
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
     let h = tui.open_host(rcfg)
     if !h.is_tty() {
         let _ = terminal.Host.close(move h)
+        std.sync.Channel.release(move upd_ch)
+        std.sync.Sink.release(move upd_tx)
         return 0
     }
     let wch = terminal.WakeChannel.open()
@@ -655,92 +683,185 @@ pub fn run_usercard_pane(snapshot_path: str) -> u8
         rcfg,
     )
     rt.set_title("Profile — @${snap.login}")
+    rex_focus_self()
+
+    let profile_opt: Option<bloodirino_net.UserCardProfile> = .None
+    let rel = bloodirino_net.UserCardRelation {}
+    let avatar_opt: Option<bloodirino_core.DecodedEmote> = .None
+    let loading_profile = true
+    let loading_relation = true
     let kitty_buf = std.bytes.Bytes.with_capacity(8192)
     let uploaded_avatar = false
     let scroll_offset: u64 = 0
     let max_scroll: u64 = 0
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let updates: Vec<UserCardUpdate> = Vec.with_capacity(8)
     let scratch: [u8; 2048] = [0; 2048]
     let quit = false
-    while !quit && h.is_tty() {
-        if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
-        if rt.is_dirty() {
-            let cur_cols = rt.cols
-            let cur_rows = rt.rows
-            let _ = rt.render(h.now(), { mut v =>
-                max_scroll = render_usercard_view(snap, profile_opt, rel, now_unix_sec, has_avatar, scroll_offset, cur_cols, cur_rows, mut v)
-            })
-            if scroll_offset > max_scroll { scroll_offset = max_scroll }
-            if !rt.flush(mut h) { break }
-            if avatar_opt is .Some(av) {
-                kitty_buf.clear()
-                if !uploaded_avatar {
-                    bloodirino_kitty.encode_transmit_rgba(1, av.width, av.height, av.rgba.view_of(), mut kitty_buf)
-                    uploaded_avatar = true
+
+    provide { std.sys.Env.Snapshot } {
+        scope {
+            let fetch_task = fork {
+                let p_opt = bloodirino_net.fetch_usercard_profile_live(f_login.clone())
+                let _ = upd_tx.try_send(.ProfileLoaded(p_opt.clone()))
+                let target_uid = match p_opt {
+                    .Some(p) => p.id.clone()
+                    .None => ""
                 }
+                if allow_avatar {
+                    if p_opt is .Some(p) && !p.logo_url.is_empty() {
+                        let entry = bloodirino_core.EmoteEntry {
+                            id: "usercard_avatar_${p.login}",
+                            code: p.login.clone(),
+                            provider: .TwitchAvatar,
+                            zero_width: false,
+                            asset: bloodirino_core.EmoteAsset {
+                                url: p.logo_url.clone(),
+                                width: 70,
+                                height: 70,
+                                animated: false,
+                                format: "png",
+                            },
+                        }
+                        if (try bloodirino_net.fetch_emote_image_live(entry)) is .Ok(dec) {
+                            let _ = upd_tx.try_send(.AvatarLoaded(dec))
+                        }
+                    }
+                }
+                let r = bloodirino_net.fetch_usercard_relation_live(
+                    bloodirino_net.UserCardLookup {
+                        login: f_login.clone(),
+                        channel: f_channel.clone(),
+                        broadcaster_id: f_room_id.clone(),
+                        user_id: target_uid,
+                        self_user_id: f_self_uid.clone(),
+                    },
+                    f_auth.clone(),
+                )
+                let _ = upd_tx.try_send(.RelationLoaded(r))
+                let _ = upd_tx.try_send(.Done)
+            }
+
+            while !quit && h.is_tty() {
+                updates.clear()
+                let got_u = upd_ch.drain(mut updates)
+                if got_u > 0 {
+                    for ui in 0..got_u {
+                        match updates[ui].clone() {
+                            .ProfileLoaded(p) => {
+                                profile_opt = p
+                                loading_profile = false
+                            }
+                            .AvatarLoaded(av) => {
+                                avatar_opt = .Some(av)
+                                uploaded_avatar = false
+                            }
+                            .RelationLoaded(r) => {
+                                rel = r
+                                loading_relation = false
+                            }
+                            .Done => {
+                                loading_profile = false
+                                loading_relation = false
+                            }
+                        }
+                    }
+                    rt.mark_dirty()
+                }
+
+                if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
+                if rt.is_dirty() {
+                    let cur_cols = rt.cols
+                    let cur_rows = rt.rows
+                    let has_avatar = avatar_opt.is_some()
+                    let vst = UserCardViewState {
+                        profile: profile_opt.clone(),
+                        rel: rel.clone(),
+                        now_unix_sec,
+                        has_kitty_avatar: has_avatar,
+                        loading_profile,
+                        loading_relation,
+                        scroll_offset,
+                    }
+                    let _ = rt.render(h.now(), { mut v =>
+                        max_scroll = render_usercard_view(snap, vst, cur_cols, cur_rows, mut v)
+                    })
+                    if scroll_offset > max_scroll { scroll_offset = max_scroll }
+                    if !rt.flush(mut h) { break }
+                    if avatar_opt is .Some(av) {
+                        kitty_buf.clear()
+                        if !uploaded_avatar {
+                            bloodirino_kitty.encode_transmit_rgba(1, av.width, av.height, av.rgba.view_of(), mut kitty_buf)
+                            uploaded_avatar = true
+                        }
+                        bloodirino_kitty.encode_delete_placements(mut kitty_buf)
+                        bloodirino_kitty.encode_place_direct(1, 1, 5, 5, 8, 4, mut kitty_buf)
+                        let _ = h.write(kitty_buf.view_of())
+                    }
+                }
+                let ready = rt.poll_host(mut h, wch, h.now() + 50_000_000u64, mut scratch)
+                if ready < 0 { break }
+                if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+                    events.clear()
+                    loop {
+                        let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), h.now())
+                        if ev is .None { break }
+                        events.push(ev)
+                    }
+                    for i in 0..events.len() {
+                        let ev = events[i]
+                        if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                            rt.resize(rcols.to_u16(), rrows.to_u16())
+                            rt.mark_dirty()
+                        } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                            if kind == terminal.MOUSE_SCROLL_UP {
+                                scroll_offset = if scroll_offset + 3 > max_scroll { max_scroll } else { scroll_offset + 3 }
+                            } else {
+                                scroll_offset = if scroll_offset > 3 { scroll_offset - 3 } else { 0 }
+                            }
+                            rt.mark_dirty()
+                        } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                            let ctrl = (mods & terminal.MOD_CTRL) != 0
+                            if code == terminal.KEY_ESCAPE || code == 113 || code == 81 || (ctrl && (code == 99 || code == 67)) {
+                                quit = true
+                                break
+                            } else if code == terminal.KEY_UP || code == 107 || code == 75 {
+                                scroll_offset = if scroll_offset + 1 > max_scroll { max_scroll } else { scroll_offset + 1 }
+                                rt.mark_dirty()
+                            } else if code == terminal.KEY_DOWN || code == 106 || code == 74 {
+                                scroll_offset = if scroll_offset > 0 { scroll_offset - 1 } else { 0 }
+                                rt.mark_dirty()
+                            } else if code == terminal.KEY_PAGE_UP {
+                                scroll_offset = if scroll_offset + 8 > max_scroll { max_scroll } else { scroll_offset + 8 }
+                                rt.mark_dirty()
+                            } else if code == terminal.KEY_PAGE_DOWN {
+                                scroll_offset = if scroll_offset > 8 { scroll_offset - 8 } else { 0 }
+                                rt.mark_dirty()
+                            } else if code == terminal.KEY_HOME {
+                                scroll_offset = max_scroll
+                                rt.mark_dirty()
+                            } else if code == terminal.KEY_END {
+                                scroll_offset = 0
+                                rt.mark_dirty()
+                            }
+                        }
+                    }
+                    rt.compact_rx()
+                }
+            }
+            if uploaded_avatar {
+                kitty_buf.clear()
                 bloodirino_kitty.encode_delete_placements(mut kitty_buf)
-                bloodirino_kitty.encode_place_direct(1, 1, 5, 5, 8, 4, mut kitty_buf)
+                bloodirino_kitty.encode_delete_image(1, mut kitty_buf)
                 let _ = h.write(kitty_buf.view_of())
             }
-        }
-        let ready = rt.poll_host(mut h, wch, h.now() + 50_000_000u64, mut scratch)
-        if ready < 0 { break }
-        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
-            events.clear()
-            loop {
-                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), h.now())
-                if ev is .None { break }
-                events.push(ev)
-            }
-            for i in 0..events.len() {
-                let ev = events[i]
-                if ev is .Resize { cols: rcols, rows: rrows, .. } {
-                    rt.resize(rcols.to_u16(), rrows.to_u16())
-                    rt.mark_dirty()
-                } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
-                    if kind == terminal.MOUSE_SCROLL_UP {
-                        scroll_offset = if scroll_offset + 3 > max_scroll { max_scroll } else { scroll_offset + 3 }
-                    } else {
-                        scroll_offset = if scroll_offset > 3 { scroll_offset - 3 } else { 0 }
-                    }
-                    rt.mark_dirty()
-                } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
-                    let ctrl = (mods & terminal.MOD_CTRL) != 0
-                    if code == terminal.KEY_ESCAPE || code == 113 || code == 81 || (ctrl && (code == 99 || code == 67)) {
-                        quit = true
-                        break
-                    } else if code == terminal.KEY_UP || code == 107 || code == 75 {
-                        scroll_offset = if scroll_offset + 1 > max_scroll { max_scroll } else { scroll_offset + 1 }
-                        rt.mark_dirty()
-                    } else if code == terminal.KEY_DOWN || code == 106 || code == 74 {
-                        scroll_offset = if scroll_offset > 0 { scroll_offset - 1 } else { 0 }
-                        rt.mark_dirty()
-                    } else if code == terminal.KEY_PAGE_UP {
-                        scroll_offset = if scroll_offset + 8 > max_scroll { max_scroll } else { scroll_offset + 8 }
-                        rt.mark_dirty()
-                    } else if code == terminal.KEY_PAGE_DOWN {
-                        scroll_offset = if scroll_offset > 8 { scroll_offset - 8 } else { 0 }
-                        rt.mark_dirty()
-                    } else if code == terminal.KEY_HOME {
-                        scroll_offset = max_scroll
-                        rt.mark_dirty()
-                    } else if code == terminal.KEY_END {
-                        scroll_offset = 0
-                        rt.mark_dirty()
-                    }
-                }
-            }
-            rt.compact_rx()
+            terminal.WakeChannel.close(move wch)
+            let _ = terminal.Host.close(move h)
+            let _ = std.tasks.Task.join_ok(move fetch_task)
+            std.sync.Channel.release(move upd_ch)
+            std.sync.Sink.release(move upd_tx)
         }
     }
-    if uploaded_avatar {
-        kitty_buf.clear()
-        bloodirino_kitty.encode_delete_placements(mut kitty_buf)
-        bloodirino_kitty.encode_delete_image(1, mut kitty_buf)
-        let _ = h.write(kitty_buf.view_of())
-    }
-    terminal.WakeChannel.close(move wch)
-    let _ = terminal.Host.close(move h)
     0
 }
 
@@ -754,6 +875,8 @@ pub fn open_usercard_popup(
     if rex_block.is_empty() { return false }
     let ch = app.active_channel() ?? ""
     let room_id = ""
+    let display_name = ""
+    let chat_color = ""
     let messages: Vec<UserCardMessage> = []
     let recent: Vec<str> = []
     let low_login = bloodirino_core.ascii_lower_str(login)
@@ -765,6 +888,8 @@ pub fn open_usercard_popup(
         for i in 0..tab.messages.len() {
             let m = tab.messages[i]
             if bloodirino_core.ascii_lower_str(m.author) == low_login {
+                if !m.display_name.is_empty() { display_name = m.display_name.clone() }
+                if m.color is .Some(c) { chat_color = rgb_to_hex(c) }
                 messages.push(UserCardMessage { timestamp_ms: m.timestamp_ms, text: m.raw_text.clone() })
                 recent.push("${format_timestamp_hhmm(m.timestamp_ms)} ${m.raw_text}")
             }
@@ -774,6 +899,8 @@ pub fn open_usercard_popup(
         channel: ch,
         room_id,
         login: low_login.clone(),
+        display_name,
+        chat_color,
         recent_messages: recent,
         messages,
     }
