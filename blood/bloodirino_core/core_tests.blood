@@ -588,4 +588,24 @@ test "native Twitch replies parse, format, cycle, send, and locally echo" {
     assert quick_cmds.len() == 1
     assert quick_cmds[0] is .SendReply { parent_msg_id, text, .. } && parent_msg_id == "m1" && text == "yo"
     assert state.tabs[0].reply_target.is_none()
+
+    assert parse_slash_command("/details") == .Details
+    assert parse_slash_command("/detail") == .Details
+    assert parse_slash_command("/settings") == .Settings
+    assert parse_slash_command("/config") == .Settings
+
+    let _ = state.apply_event(.StreamStatusUpdated {
+        channel: "xqc",
+        status: StreamStatus { is_live: true, viewer_count: 42100, title: "live now", game: "Just Chatting" },
+    })
+    assert state.tabs[0].stream_status.is_live
+    assert state.tabs[0].stream_status.viewer_count == 42100
+
+    state.scroll_up(50)
+    assert state.tabs[0].scroll_offset > 0
+    state.clamp_active_scroll(3)
+    assert state.tabs[0].scroll_offset == 3
+    state.clamp_active_scroll(0)
+    assert state.tabs[0].scroll_offset == 0
+    assert state.tabs[0].auto_scroll
 }

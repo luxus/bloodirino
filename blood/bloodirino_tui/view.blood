@@ -32,6 +32,7 @@ pub struct TuiChannelTab {
     pub mentions: u64
     pub scroll_offset: u64
     pub reply_target: Option<bloodirino_core.ReplyInfo> = .None
+    pub stream_status: bloodirino_core.StreamStatus = bloodirino_core.StreamStatus {}
 }
 
 /// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
@@ -731,6 +732,9 @@ pub fn wrap_message_lines(
     }
 
     for i in 0..msg.badges.len() {
+        if i > 0 {
+            push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false)
+        }
         let b = msg.badges[i]
         let ckey = "badge:${msg.channel}:${b.name}/${b.version}"
         let gkey = "badge:${b.name}/${b.version}"
@@ -927,6 +931,40 @@ pub fn wrap_message_lines(
     lines
 }
 
+/// Formats viewer counts compactly (`0`, `842`, `12.4k`, `125k`).
+pub fn format_viewer_count(count: u64) -> str {
+    if count < 1000 {
+        return "$count"
+    }
+    if count < 100000 {
+        let whole = count / 1000
+        let tenths = (count % 1000) / 100
+        return "$whole.${tenths}k"
+    }
+    "${count / 1000}k"
+}
+
+/// Computes the exact maximum scroll offset (in wrapped visual rows) for the active tab.
+pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
+    let has_active = state.active_tab < state.tabs.len()
+    if !has_active {
+        return 0
+    }
+    let scroll_off = state.tabs[state.active_tab].scroll_offset
+    let show_banner = scroll_off > 0
+    let show_reply = state.tabs[state.active_tab].reply_target.is_some()
+    let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
+    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
+    let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
+    let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
+    let total_lines: u64 = 0
+    let msgs = state.tabs[state.active_tab].messages
+    for i in 0..msgs.len() {
+        total_lines += wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
+    }
+    if total_lines > chat_height { total_lines - chat_height } else { 0 }
+}
+
 /// Renders the entire Chatterino2-style multi-tab layout into `v` and returns exact 1-based Kitty
 /// direct image placements corresponding to the visible frame rows.
 ///
@@ -942,7 +980,6 @@ pub fn render_tui(
     let active_tab_bg = tui.Color.rgb(48, 40, 68)
     let chat_bg = tui.Color.rgb(18, 18, 22)
     let input_bg = tui.Color.rgb(28, 28, 36)
-    let footer_bg = tui.Color.rgb(22, 22, 29)
     let banner_bg = tui.Color.rgb(74, 52, 18)
 
     let has_active = state.active_tab < state.tabs.len()
@@ -960,7 +997,7 @@ pub fn render_tui(
     }
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
     let chat_top_row: u64 = 1 + tab_rows
-    let chrome_rows: u64 = tab_rows + 2 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
+    let chrome_rows: u64 = tab_rows + 1 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let reply_sel_bg = tui.Color.rgb(40, 34, 60)
@@ -1160,7 +1197,7 @@ pub fn render_tui(
             background: reply_bar_bg,
             italic: true,
         })
-        v.text("[Esc to cancel]", tui.TextOptions {
+        v.text("[Esc / ×]", tui.TextOptions {
             foreground: tui.Color.rgb(180, 165, 220),
             background: reply_bar_bg,
         })
@@ -1168,15 +1205,38 @@ pub fn render_tui(
         v.on_click(UiMsg.CancelReply)
     }
 
-    // 4. Input Bar
+    // 4. Input Bar (with live online dot in front of #channel and viewer count on the right)
     let chan_label = if has_active { "#${state.tabs[state.active_tab].name}" } else { "#-" }
+    let (ind_dot, ind_col, right_text, right_col) = if has_active {
+        let tab = state.tabs[state.active_tab]
+        if tab.stream_status.is_live {
+            (
+                "● ",
+                tui.Color.rgb(235, 4, 0),
+                "◉ ${format_viewer_count(tab.stream_status.viewer_count)}",
+                tui.Color.rgb(235, 105, 105),
+            )
+        } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
+            ("◐ ", tui.Color.rgb(255, 196, 0), "offline", tui.Color.rgb(100, 100, 114))
+        } else {
+            ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
+        }
+    } else {
+        ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
+    }
     let input_g = v.open_row_keyed("input_bar", tui.Box {
         background: input_bg,
         width: .Fill,
         height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
         padding: tui.Insets { left: 1, right: 1 },
     })
     v.rich(tui.TextOptions { background: input_bg }) { mut v =>
+        v.span(ind_dot, tui.Style {
+            foreground: ind_col,
+            background: input_bg,
+            bold: true,
+        })
         v.span("$chan_label > ", tui.Style {
             foreground: tui.Color.rgb(145, 70, 255),
             background: input_bg,
@@ -1192,46 +1252,11 @@ pub fn render_tui(
             bold: true,
         })
     }
+    v.text(right_text, tui.TextOptions {
+        foreground: right_col,
+        background: input_bg,
+    })
     v.end(move input_g)
-
-    // 5. Status Footer
-    let auth_str = auth_footer_text(state.auth_status)
-    let kitty_str = bloodirino_kitty.kitty_mode_label(state.kitty_mode)
-    let snd_str = if state.mention_sound { "on" } else { "off" }
-    let footer_g = v.open_row_keyed("status_footer", tui.Box {
-        background: footer_bg,
-        width: .Fill,
-        height: .Fixed { cells: 1 },
-        justify: .SpaceBetween,
-        padding: tui.Insets { left: 1, right: 1 },
-    })
-    let sep = if state.single_pane { " | " } else { "  |  " }
-    v.rich(tui.TextOptions { background: footer_bg }) { mut v =>
-        if state.single_pane && has_active {
-            let tab = state.tabs[state.active_tab]
-            let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
-            v.span("$dot ", tui.Style { foreground: dot_col, background: footer_bg })
-            v.span("#${tab.name}", tui.Style { foreground: tui.Color.rgb(255, 255, 255), background: footer_bg, bold: true })
-            v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
-        }
-        v.span(auth_str, tui.Style { foreground: tui.Color.rgb(160, 220, 160), background: footer_bg })
-        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
-        v.span("Emotes: ${state.emote_count}", tui.Style { foreground: tui.Color.rgb(145, 180, 255), background: footer_bg })
-        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
-        v.span("kitty:$kitty_str", tui.Style { foreground: tui.Color.rgb(255, 196, 90), background: footer_bg })
-        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
-        v.span("snd:$snd_str", tui.Style { foreground: tui.Color.rgb(190, 140, 255), background: footer_bg })
-    }
-    let hints = if state.single_pane {
-        "/split /join Ctrl+R"
-    } else {
-        "Alt+1..9  Ctrl+R  Ctrl+Q"
-    }
-    v.text(hints, tui.TextOptions {
-        foreground: tui.Color.rgb(140, 140, 155),
-        background: footer_bg,
-    })
-    v.end(move footer_g)
 
     v.end(move root)
     placements

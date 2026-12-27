@@ -385,6 +385,12 @@ pub fn run_backend_worker(
         let pending_next_ms: u64 = 0
         let has_pending_device = false
         let last_sound_ms: u64 = 0
+        let last_stream_poll_ms: u64 = std.sys.Clock.now() / 1000000
+        for ci in 0..channels.len() {
+            if (try fetch_stream_status(channels[ci])) is .Ok(st) {
+                emit_event(evt_tx, .StreamStatusUpdated { channel: channels[ci].clone(), status: st })
+            }
+        }
 
         while running {
             cmds.clear()
@@ -402,6 +408,9 @@ pub fn run_backend_worker(
                             if channels[j] == norm { found = true }
                         }
                         if !found { channels.push(norm.clone()) }
+                        if (try fetch_stream_status(norm)) is .Ok(st) {
+                            emit_event(evt_tx, .StreamStatusUpdated { channel: norm.clone(), status: st })
+                        }
                         match move irc_opt {
                             .Some(irc) => {
                                 if !joined_on_conn.contains(norm) {
@@ -550,6 +559,14 @@ pub fn run_backend_worker(
                             }
                         }
                     }
+                    .RefreshStreamStatus(ch) => {
+                        let norm = bloodirino_core.normalize_channel(ch)
+                        if !norm.is_empty() {
+                            if (try fetch_stream_status(norm)) is .Ok(st) {
+                                emit_event(evt_tx, .StreamStatusUpdated { channel: norm, status: st })
+                            }
+                        }
+                    }
                     .PlayMentionSound => {
                         let now_ms = std.sys.Clock.now() / 1000000
                         if last_sound_ms == 0 || now_ms >= last_sound_ms + 1500 {
@@ -609,6 +626,17 @@ pub fn run_backend_worker(
                             has_pending_device = false
                             emit_event(evt_tx, .AuthUpdated(.Error("Device poll failed: $err")))
                         }
+                    }
+                }
+            }
+
+            // Poll stream live status and viewer counts every 45 seconds.
+            let poll_now_ms = std.sys.Clock.now() / 1000000
+            if poll_now_ms >= last_stream_poll_ms + 45000 {
+                last_stream_poll_ms = poll_now_ms
+                for ci in 0..channels.len() {
+                    if (try fetch_stream_status(channels[ci])) is .Ok(st) {
+                        emit_event(evt_tx, .StreamStatusUpdated { channel: channels[ci].clone(), status: st })
                     }
                 }
             }

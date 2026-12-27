@@ -105,3 +105,21 @@ test "generate_mention_wav produces valid RIFF WAVE PCM and caches" {
         assert(std.sys.Fs.exists(path)?)
     }
 }
+
+test "config startup_layout and startup_windows round-trip JSON" {
+    let cfg = default_config()
+    cfg.mention_sound = false
+    cfg.startup_layout = "grid"
+    cfg.startup_windows = [
+        bloodirino_core.StartupWindow { layout: "splits", channels: ["xqc", "cutedog_"] },
+        bloodirino_core.StartupWindow { layout: "tabs", channels: ["forsen"] },
+    ]
+    let json = encode_config_json(cfg)
+    let decoded = decode_config_json(json)?
+    assert(!decoded.mention_sound)
+    assert(decoded.startup_layout == "grid")
+    assert(decoded.startup_windows.len() == 2)
+    assert(decoded.startup_windows[0].layout == "splits")
+    assert(decoded.startup_windows[0].channels == ["xqc", "cutedog_"])
+    assert(decoded.startup_windows[1].channels == ["forsen"])
+}

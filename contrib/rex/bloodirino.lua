@@ -116,8 +116,19 @@ rex.action({
       layout = rex.layout.vertical(0.5, hrow(chans, 1, top_n), hrow(chans, top_n + 1, #chans - top_n))
     end
 
+    local label
+    if #chans == 1 then
+      label = "#" .. chans[1]
+    elseif #chans == 2 then
+      label = "#" .. chans[1] .. " | #" .. chans[2]
+    elseif #chans == 3 then
+      label = "#" .. chans[1] .. " | #" .. chans[2] .. " | #" .. chans[3]
+    else
+      label = "#" .. chans[1] .. " | #" .. chans[2] .. " +" .. tostring(#chans - 2)
+    end
+
     rex.session.new_window({
-      window_label = "Bloodirino (" .. tostring(#chans) .. ")",
+      window_label = label,
       layout = layout,
     })
   end,

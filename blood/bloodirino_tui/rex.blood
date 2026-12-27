@@ -236,6 +236,246 @@ pub fn rex_rename_current_block(rex_block: str, channel: str) needs { std.sys.Pr
     }
 }
 
+/// Formats a channel-focused Rex window (tab) label such as `#xqc | #cutedog_ (!2)`.
+pub fn format_rex_window_label(channels: [str], unread_mentions: u64) -> str {
+    let norms: Vec<str> = []
+    for i in 0..channels.len() {
+        let c = bloodirino_core.normalize_channel(channels[i])
+        if !c.is_empty() {
+            norms.push(c)
+        }
+    }
+    let base = if norms.is_empty() {
+        "bloodirino"
+    } else if norms.len() == 1 {
+        "#${norms[0]}"
+    } else if norms.len() == 2 {
+        "#${norms[0]} | #${norms[1]}"
+    } else if norms.len() == 3 {
+        "#${norms[0]} | #${norms[1]} | #${norms[2]}"
+    } else {
+        "#${norms[0]} | #${norms[1]} +${norms.len() - 2}"
+    }
+    if unread_mentions > 0 {
+        "$base (!$unread_mentions)"
+    } else {
+        base
+    }
+}
+
+/// Strips a trailing `" (!<digits>)"` mention suffix from a Rex session/window label.
+pub fn strip_mention_suffix(label: str) -> str {
+    if !label.ends_with(")") {
+        return label.clone()
+    }
+    let marker = " (!"
+    let n = label.len()
+    let pos: Option<u64> = .None
+    let i: u64 = 0
+    while i + marker.len() <= n {
+        if label[i..i + marker.len()] == marker {
+            pos = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(idx) = pos else { return label.clone() }
+    let digits = label[idx + marker.len()..n - 1]
+    if digits.is_empty() {
+        return label.clone()
+    }
+    for j in 0..digits.len() {
+        let ch = digits.byte(j)
+        if ch < 48 || ch > 57 {
+            return label.clone()
+        }
+    }
+    label[0..idx].clone()
+}
+
+/// Best-effort rename of the current Rex window (tab).
+pub fn rex_rename_current_window(label: str) needs { std.sys.Process } {
+    if label.is_empty() {
+        return
+    }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["window", "rename", label.clone()]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        return
+    }
+}
+
+/// Opens a floating Rex hover layer inside the current window via `session.new_layer`.
+pub fn rex_open_floating_layer(
+    rex_block: str,
+    label: str,
+    command: [str],
+    bounds: [str; 4],
+) -> bool needs { std.sys.Process } {
+    if rex_block.is_empty() || command.is_empty() {
+        return false
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("block")
+    w.begin_object()
+    w.field_str("flavor", "com.superlogical.terminal.shell")
+    w.field_str("label", label)
+    w.key("options")
+    w.begin_object()
+    w.key("command")
+    w.begin_array()
+    for i in 0..command.len() {
+        w.str(command[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let layout_json = w.finish()
+    let payload = "{\"bounds\":[${bounds[0]},${bounds[1]},${bounds[2]},${bounds[3]}],\"focus\":true,\"layout\":$layout_json}"
+    let cmd = std.sys.command("rex")
+    cmd.args = ["api", "call", "-s", rex_block.clone(), "session.new_layer", payload]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+/// Rex session identity and base label (without any `" (!N)"` mention badge).
+@derive(Eq, Show)
+pub struct RexSessionInfo {
+    pub session_id: str
+    pub base_label: str
+}
+
+/// Inspects the current Rex session via `rex session inspect --json`.
+pub fn rex_inspect_session() -> Option<RexSessionInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("rex")
+    cmd.args = ["session", "inspect", "--json"]
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    let .Ok(v) = try std.json.Value.parse(out.stdout) else { return .None }
+    if !v.is_object() {
+        return .None
+    }
+    let session_id = match v.get_view("session_id") {
+        .Some(sv) => sv.as_str() ?? ""
+        .None => ""
+    }
+    let raw_label = match v.get_view("label") {
+        .Some(lv) => lv.as_str() ?? ""
+        .None => ""
+    }
+    if session_id.is_empty() || raw_label.is_empty() {
+        return .None
+    }
+    .Some(RexSessionInfo {
+        session_id,
+        base_label: strip_mention_suffix(raw_label),
+    })
+}
+
+priv fn safe_session_file_key(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45 || ch == 95 {
+            std.text.push_byte(mut out, ch)
+        } else {
+            std.text.push_byte(mut out, 95)
+        }
+    }
+    out
+}
+
+/// Updates this pane's unread mention count in the shared per-session file and renames the Rex
+/// session to `<base_label> (!<total>)` (or back to `<base_label>` when total is 0).
+pub fn rex_update_session_mentions(
+    info: RexSessionInfo,
+    rex_block: str,
+    my_mentions: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if rex_block.is_empty() || info.session_id.is_empty() || info.base_label.is_empty() {
+        return
+    }
+    let dir = std.path.join(
+        std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? (
+            match std.sys.Env.var_non_empty("HOME") {
+                .Some(h) => std.path.join(h, ".cache")
+                .None => ".cache"
+            }
+        ),
+        "bloodirino",
+    )
+    let file = std.path.join(dir, "rex_mentions_${safe_session_file_key(info.session_id)}.txt")
+    let counts: Map<str, u64> = Map.new()
+    if (try std.sys.Fs.exists(file)) is .Ok(true) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(file, 65536)) is .Ok(bytes) {
+            if (try bytes.to_str()) is .Ok(text) {
+                let lines = text.split("\n")
+                for i in 0..lines.len() {
+                    if try { std.text.split_once(lines[i], "=")? } is .Ok(pair) {
+                        let k = pair.before.trim()
+                        let n_opt: Option<u64> = try { std.num.parse_u64(pair.after.trim())? }
+                        if !k.is_empty() && n_opt is .Some(n) && n > 0 {
+                            counts.insert(k, n)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if my_mentions > 0 {
+        counts.insert(rex_block.clone(), my_mentions)
+    } else {
+        let _ = counts.remove(rex_block)
+    }
+    let total: u64 = 0
+    let payload = ""
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let n = counts.lookup(k) ?? 0
+        if n > 0 {
+            total += n
+            payload = "$payload$k=$n\n"
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) {
+        if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(payload).view_of())) is .Err(_) {
+            return
+        }
+    }
+    let new_label = if total > 0 { "${info.base_label} (!$total)" } else { info.base_label.clone() }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["session", "rename", new_label]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        return
+    }
+}
+
+/// Launches configured startup Rex windows (tabs) with their saved layouts and channel-named labels.
+pub fn rex_launch_startup_windows(
+    rex_block: str,
+    exe_path: str,
+    windows: [bloodirino_core.StartupWindow],
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) -> bool needs { std.sys.Process } {
+    let all_ok = true
+    for i in 0..windows.len() {
+        let win = windows[i]
+        if win.channels.is_empty() {
+            continue
+        }
+        let kind = parse_rex_layout(win.layout) ?? .Tabs
+        if !rex_launch_layout(rex_block, exe_path, win.channels.view_of(), kind, kitty_flag, no_sound) {
+            all_ok = false
+        }
+    }
+    all_ok
+}
+
 /// Opens multiple Twitch channels using Rex tabs or an atomic Rex `session.new_window` layout.
 pub fn rex_launch_layout(
     rex_block: str,
@@ -259,11 +499,7 @@ pub fn rex_launch_layout(
         }
         return all_ok
     }
-    let label = if channels.len() == 1 {
-        "#${bloodirino_core.normalize_channel(channels[0])}"
-    } else {
-        "Bloodirino (${channels.len()})"
-    }
+    let label = format_rex_window_label(channels, 0)
     let payload = build_rex_layout_json(label, exe_path, channels, layout, kitty_flag, no_sound)
     let cmd = std.sys.command("rex")
     cmd.args = ["api", "call", "-s", rex_block.clone(), "session.new_window", payload]

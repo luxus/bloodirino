@@ -23,6 +23,7 @@ pub struct TabState {
     pub self_color: Option<Rgb> = .None
     pub self_badges: Vec<Badge> = []
     pub reply_target: Option<ReplyInfo> = .None
+    pub stream_status: StreamStatus = StreamStatus {}
 }
 
 /// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
@@ -216,6 +217,21 @@ pub fn AppState.scroll_bottom(mut s: AppState) {
     s.tabs[idx].auto_scroll = true
 }
 
+/// Clamps the active tab's scroll offset to the real wrapped-line maximum computed by the view,
+/// preventing overshoot lag when scrolling back down with the mouse wheel or `PgDn`.
+pub fn AppState.clamp_active_scroll(mut s: AppState, max_scroll: u64) {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return
+    }
+    let idx = s.active_idx
+    if s.tabs[idx].scroll_offset > max_scroll {
+        s.tabs[idx].scroll_offset = max_scroll
+    }
+    if s.tabs[idx].scroll_offset == 0 {
+        s.tabs[idx].auto_scroll = true
+    }
+}
+
 /// Marks all messages in `channel` as deleted (for Twitch `CLEARCHAT`).
 pub fn AppState.clear_chat(mut s: AppState, channel: str) {
     let norm = normalize_channel(channel)
@@ -288,6 +304,10 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 s.tabs[idx].self_color = .Some(c)
             }
             s.tabs[idx].self_badges = badges
+        }
+        .StreamStatusUpdated { channel, status } => {
+            let idx = ensure_tab_no_steal(mut s, channel)
+            s.tabs[idx].stream_status = status
         }
         .MessageReceived(msg) => {
             let norm = normalize_channel(msg.channel)
@@ -518,6 +538,12 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
             }
             .CancelReply => {
                 s.clear_reply_target()
+            }
+            .Details => {
+                push_active_notice(mut s, "use /details inside the TUI to open the channel details pane")
+            }
+            .Settings => {
+                push_active_notice(mut s, "use /settings inside the TUI to open the settings pane")
             }
             .Split { channel, direction } => {
                 s.open_tab(channel)

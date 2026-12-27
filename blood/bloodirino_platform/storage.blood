@@ -159,6 +159,22 @@ pub fn encode_config_json(cfg: bloodirino_core.AppConfig) -> str {
     w.field_str("twitch_client_id", cfg.twitch_client_id)
     w.field_u64("max_scrollback", cfg.max_scrollback)
     w.field_bool("mention_sound", cfg.mention_sound)
+    w.field_str("startup_layout", cfg.startup_layout)
+    w.key("startup_windows")
+    w.begin_array()
+    for i in 0..cfg.startup_windows.len() {
+        let win = cfg.startup_windows[i]
+        w.begin_object()
+        w.field_str("layout", win.layout)
+        w.key("channels")
+        w.begin_array()
+        for ch in win.channels {
+            w.str(ch)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
     w.end_object()
     w.finish()
 }
@@ -219,6 +235,28 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         .Some(sv) => sv.as_bool() ?? fail .Parse("mention_sound must be a boolean"),
         .None => def.mention_sound,
     }
+    let startup_layout: str = match v.get_view("startup_layout") {
+        .Some(lv) => lv.as_str() ?? def.startup_layout,
+        .None => def.startup_layout,
+    }
+    let startup_windows: Vec<bloodirino_core.StartupWindow> = []
+    if v.get_view("startup_windows") is .Some(wv) && wv.is_array() {
+        for i in 0..wv.len() {
+            let .Some(item) = wv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let layout = match item.get_view("layout") {
+                .Some(lv) => lv.as_str() ?? "tabs",
+                .None => "tabs",
+            }
+            let wchans: Vec<str> = match item.get_view("channels") {
+                .Some(cv) if cv.is_array() => parse_str_array(cv),
+                _ => [],
+            }
+            if !wchans.is_empty() {
+                startup_windows.push(bloodirino_core.StartupWindow { layout, channels: wchans })
+            }
+        }
+    }
     bloodirino_core.AppConfig {
         channels,
         kitty_mode,
@@ -226,6 +264,8 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         twitch_client_id,
         max_scrollback,
         mention_sound,
+        startup_layout,
+        startup_windows,
     }
 }
 

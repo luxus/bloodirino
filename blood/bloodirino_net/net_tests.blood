@@ -579,3 +579,20 @@ test "fetch_emote_image_in populates RGBA cache and serves second call offline" 
         }
     }
 }
+
+test "parse_ivr_stream_status handles live, offline, and empty responses" {
+    let live = "[{\"stream\":{\"title\":\"big stream\",\"viewersCount\":41641,\"game\":{\"displayName\":\"Just Chatting\"}}}]"
+    let st = parse_ivr_stream_status(live)?
+    assert(st.is_live)
+    assert(st.viewer_count == 41641)
+    assert(st.title == "big stream")
+    assert(st.game == "Just Chatting")
+
+    let offline = "[{\"stream\":null}]"
+    let ost = parse_ivr_stream_status(offline)?
+    assert(!ost.is_live)
+    assert(ost.viewer_count == 0)
+
+    let empty = parse_ivr_stream_status("[]")?
+    assert(!empty.is_live)
+}

@@ -94,8 +94,8 @@ test "render_tui emits clickable tabs, scroll banner, and Kitty placement coordi
     assert text.contains("#forsen")
     assert text.contains("#lirik")
     assert text.contains("[+ /join]")
-    assert text.contains("kitty:direct")
-    assert text.contains("Emotes: 5")
+    assert text.contains("#bloodirino >")
+    assert text.contains("offline")
     assert placements.len() >= 4
 
     // Wide emote reserves 4 cells
@@ -121,13 +121,20 @@ test "render_tui emits clickable tabs, scroll banner, and Kitty placement coordi
 
 test "render_tui unicode mode emits placeholder scalars instead of direct placements" {
     let (state, _, _) = build_demo_state(.Unicode)
+    state.tabs[0].stream_status = bloodirino_core.StreamStatus {
+        is_live: true,
+        viewer_count: 12450,
+        title: "test stream",
+        game: "Coding",
+    }
     let app = tui.TestApp.new<UiMsg>(100, 20)
     let placements: Vec<PlannedEmotePlacement> = []
     let _ = app.draw { mut v =>
         placements = render_tui(state, 100, 20, mut v)
     }
     assert placements.is_empty()
-    assert app.text().contains("kitty:unicode")
+    assert app.text().contains("12.4k")
+    assert app.text().contains("● #bloodirino >")
 }
 
 test "encode_demo_frame_report emits real Kitty transmit and placement sequences" {
@@ -199,8 +206,8 @@ test "render_tui single_pane hides internal tab bar and aligns Kitty row to 1" {
     }
     let text = app.text()
     assert !text.contains("[+ /join]")
-    assert text.contains("snd:off")
-    assert text.contains("/split")
+    assert text.contains("#bloodirino >")
+    assert text.contains("offline")
     assert !single_placements.is_empty()
     assert single_placements.len() == multi_placements.len()
     for i in 0..single_placements.len() {
@@ -361,7 +368,7 @@ test "wrap_message_lines and render_tui display native reply headers and compose
     }
     let text = app.text()
     assert text.contains("↳ Replying to @BloodDev")
-    assert text.contains("[Esc to cancel]")
+    assert text.contains("[Esc / ×]")
 }
 
 test "zero-layout-shift: pending badges and emotes match decoded col_width exactly" {
@@ -424,4 +431,64 @@ test "zero-layout-shift: pending badges and emotes match decoded col_width exact
     for i in 0..p_lines.len() {
         assert p_lines[i].col_width == d_lines[i].col_width
     }
+}
+
+test "viewer counts, Rex window labels, mention suffix stripping, and overlay views" {
+    assert format_viewer_count(0) == "0"
+    assert format_viewer_count(842) == "842"
+    assert format_viewer_count(41641) == "41.6k"
+    assert format_viewer_count(125400) == "125k"
+
+    assert format_rex_window_label(["xqc"], 0) == "#xqc"
+    assert format_rex_window_label(["xqc", "cutedog_"], 0) == "#xqc | #cutedog_"
+    assert format_rex_window_label(["xqc", "cutedog_", "forsen", "lirik"], 2) == "#xqc | #cutedog_ +2 (!2)"
+    assert strip_mention_suffix("bloodirino (!3)") == "bloodirino"
+    assert strip_mention_suffix("bloodirino") == "bloodirino"
+
+    let a8 = parse_cli_args(["--details-pane", "/tmp/d.json"])
+    assert a8.details_pane == .Some("/tmp/d.json")
+    let a9 = parse_cli_args(["--settings-pane"])
+    assert a9.settings_pane
+
+    let snap = DetailsSnapshot {
+        channel: "xqc",
+        room_id: "71092938",
+        auth_text: "@viewer",
+        kitty_mode: "direct",
+        mention_sound: false,
+        emote_count: 967,
+        decoded_count: 12,
+        badge_count: 729,
+        is_live: true,
+        viewer_count: 41641,
+        stream_title: "Big Stream",
+        stream_game: "Just Chatting",
+        rex_block: "block:1",
+        rex_session_label: "bloodirino",
+        cache_dir: "/tmp/cache",
+    }
+    let app = tui.TestApp.new<UiMsg>(100, 24)
+    let _ = app.draw { mut v => render_details_view(snap, mut v) }
+    let dtext = app.text()
+    assert dtext.contains("Bloodirino Details — #xqc")
+    assert dtext.contains("41.6k viewers")
+    assert dtext.contains("Just Chatting")
+    assert dtext.contains("Mention Sound: off")
+
+    let cfg = bloodirino_core.AppConfig {
+        channels: ["xqc", "cutedog_"],
+        kitty_mode: .Direct,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 1000,
+        mention_sound: false,
+        startup_layout: "splits",
+        startup_windows: [bloodirino_core.StartupWindow { layout: "splits", channels: ["xqc", "cutedog_"] }],
+    }
+    let st = SettingsState { cfg }
+    let _ = app.draw { mut v => render_settings_view(st, true, mut v) }
+    let stext = app.text()
+    assert stext.contains("Mention Sound:")
+    assert stext.contains("[OFF]")
+    assert stext.contains("#xqc | #cutedog_")
 }

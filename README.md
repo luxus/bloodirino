@@ -171,8 +171,10 @@ Slash commands:
 
 - `/join #chan` — join a Twitch channel tab
 - `/part [#chan]` — leave the current or named channel tab
+- `/details` (or `/detail`) — open channel details (stream status, viewers, account, Kitty mode, sound, emotes/badges, Rex info) in a floating Rex hover pane
+- `/settings` (or `/config`) — open the interactive settings floating pane (mention sound, Kitty mode, default layout, and startup Rex tabs/splits saved to `config.json`)
 - `/r [@user] [message]` (or `/reply`) — select a reply target or send a one-shot native Twitch reply
-- `/cancel` — cancel the active reply target
+- `/cancel` — cancel the active reply target (or press `Esc` / click `[Esc / ×]`)
 - `/tab <n>` — switch to tab number `<n>`
 - `/login` — start Twitch OAuth Device Code flow
 - `/auth <token>` — sign in with an existing OAuth token

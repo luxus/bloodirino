@@ -14,6 +14,8 @@ pub struct CliArgs {
     pub layout: RexLayoutKind
     pub layout_explicit: bool
     pub no_sound: bool
+    pub details_pane: Option<str>
+    pub settings_pane: bool
     pub rex_layout_cmd: bool
     pub auth_cmd: bool
     pub auth_web: bool
@@ -37,6 +39,8 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
         layout: .Tabs,
         layout_explicit: false,
         no_sound: false,
+        details_pane: .None,
+        settings_pane: false,
         rex_layout_cmd: false,
         auth_cmd: false,
         auth_web: false,
@@ -61,6 +65,15 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             out.internal_tabs = true
         } else if arg == "--no-sound" {
             out.no_sound = true
+        } else if arg == "--settings-pane" {
+            out.settings_pane = true
+        } else if arg == "--details-pane" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --details-pane")
+                return out
+            }
+            i += 1
+            out.details_pane = .Some(args[i].clone())
         } else if arg == "--probe-live" {
             if i + 1 >= args.len() {
                 out.error = .Some("missing value for --probe-live")
@@ -256,6 +269,7 @@ priv fn sync_tui_snapshot(
             mentions: t.mention_count,
             scroll_offset: t.scroll_offset,
             reply_target: t.reply_target.clone(),
+            stream_status: t.stream_status.clone(),
         })
     }
     // Keep `state.emotes` updated with every decoded emote that has a Kitty image ID.
@@ -326,11 +340,19 @@ priv fn handle_live_key_event(
     rex_block: str,
     exe_path: str,
     kitty_flag: Option<str>,
+    rex_session_label: str,
+    mut show_details_inline: bool,
     mut pending_kitty_mode: Option<bloodirino_core.KittyMode>,
-) -> bool needs { std.sys.Process } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE {
+                return false
+            }
+            if show_details_inline {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 113 || code == 81 {
+                    show_details_inline = false
+                }
                 return false
             }
             let ctrl = (mods & terminal.MOD_CTRL) != 0
@@ -352,6 +374,14 @@ priv fn handle_live_key_event(
             }
             if alt && code == terminal.KEY_DOWN {
                 let _ = app.cycle_reply_target(false)
+                return false
+            }
+            if !alt && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && ((mods & terminal.MOD_SHIFT) != 0 || state.input_buf.is_empty()) {
+                if code == terminal.KEY_UP {
+                    app.scroll_up(1)
+                } else {
+                    app.scroll_down(1)
+                }
                 return false
             }
             if alt && code >= 49 && code <= 57 {
@@ -412,8 +442,34 @@ priv fn handle_live_key_event(
                             }
                             return false
                         }
+                        .Details => {
+                            let snap = build_details_snapshot(app, state, rex_block, rex_session_label)
+                            if !rex_block.is_empty() {
+                                let base_dir = std.path.join(bloodirino_platform.cache_dir(), "..")
+                                let snap_path = std.path.join(base_dir, "details_${snap.channel}.json")
+                                write_details_snapshot(base_dir, snap_path, snap)
+                                let cmd: Vec<str> = [exe_path.clone(), "--details-pane", snap_path]
+                                let bounds: [str; 4] = ["0.16", "0.12", "0.68", "0.76"]
+                                if !rex_open_floating_layer(rex_block, "Details — #${snap.channel}", cmd.view_of(), bounds) {
+                                    show_details_inline = true
+                                }
+                            } else {
+                                show_details_inline = true
+                            }
+                            return false
+                        }
+                        .Settings => {
+                            if !rex_block.is_empty() {
+                                let cmd: Vec<str> = [exe_path.clone(), "--settings-pane"]
+                                let bounds: [str; 4] = ["0.14", "0.10", "0.72", "0.80"]
+                                let _ = rex_open_floating_layer(rex_block, "Bloodirino Settings", cmd.view_of(), bounds)
+                            } else {
+                                state.status_notice = "Settings config: ${bloodirino_platform.config_path()}"
+                            }
+                            return false
+                        }
                         .Help => {
-                            state.status_notice = "/join #c  /split #c  /r [@u] [msg]  Ctrl+R reply  /sound on|off|test  /quit"
+                            state.status_notice = "/details  /settings  /join #c  /split #c  /r [@u] [msg]  /cancel  /sound on|off|test  /quit"
                             return false
                         }
                         _ => {}
@@ -750,6 +806,17 @@ priv fn run_demo_tui(
                 if ev is .Resize { cols: rcols, rows: rrows, .. } {
                     rt.resize(rcols.to_u16(), rrows.to_u16())
                     rt.mark_dirty()
+                } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    if kind == terminal.MOUSE_SCROLL_UP {
+                        state.scroll_up(3)
+                    } else {
+                        state.scroll_down(3)
+                    }
+                    let max_s = compute_active_max_scroll(state, rt.cols, rt.rows)
+                    if state.active_tab < state.tabs.len() && state.tabs[state.active_tab].scroll_offset > max_s {
+                        state.tabs[state.active_tab].scroll_offset = max_s
+                    }
+                    rt.mark_dirty()
                 } else if rt.route_event(ev) is .Some(ix) {
                     if rt.msg_at(ix) is .Some(ui_msg) {
                         apply_demo_ui_msg(mut state, ui_msg)
@@ -820,7 +887,7 @@ priv fn run_live_tui_inner(
     kitty_flag: Option<str>,
     osc7577_token: Option<str>,
 ) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
     let h = tui.open_host(rcfg)
@@ -876,6 +943,13 @@ priv fn run_live_tui_inner(
     let next_pid: u32 = 1
     let need_sync = true
     let has_active_mention = false
+    let show_details_inline = false
+    let pane_unread_mentions: u64 = 0
+    let rex_session_opt: Option<RexSessionInfo> = if !rex_block.is_empty() { rex_inspect_session() } else { .None }
+    let rex_session_label = match rex_session_opt {
+        .Some(ri) => ri.base_label.clone()
+        .None => ""
+    }
 
     while !quit && h.is_tty() {
         backend_events.clear()
@@ -905,6 +979,15 @@ priv fn run_live_tui_inner(
                 } else if ev is .MessageReceived(m) {
                     if m.is_mention {
                         has_active_mention = true
+                        pane_unread_mentions += 1
+                        if !rex_block.is_empty() {
+                            let label = "#${m.channel} (!$pane_unread_mentions)"
+                            rex_rename_current_block(rex_block, "${m.channel}")
+                            rex_rename_current_window(label)
+                            if rex_session_opt is .Some(rsi) {
+                                rex_update_session_mentions(rsi, rex_block, pane_unread_mentions)
+                            }
+                        }
                         osc_buf.clear()
                         bloodirino_kitty.encode_bel(mut osc_buf)
                         bloodirino_kitty.encode_osc7501(
@@ -948,24 +1031,39 @@ priv fn run_live_tui_inner(
             let now = h.now()
             let cur_cols = rt.cols
             let cur_rows = rt.rows
-            let _ = rt.render(now, { mut v =>
-                placements = render_tui(state, cur_cols, cur_rows, mut v)
-            })
-            if !rt.flush(mut h) {
-                break
+            if show_details_inline {
+                let snap = build_details_snapshot(app, state, rex_block, rex_session_label)
+                let _ = rt.render(now, { mut v =>
+                    render_details_view(snap, mut v)
+                })
+                if !rt.flush(mut h) {
+                    break
+                }
+            } else {
+                let max_s = compute_active_max_scroll(state, cur_cols, cur_rows)
+                app.clamp_active_scroll(max_s)
+                if state.active_tab < state.tabs.len() && state.tabs[state.active_tab].scroll_offset > max_s {
+                    state.tabs[state.active_tab].scroll_offset = max_s
+                }
+                let _ = rt.render(now, { mut v =>
+                    placements = render_tui(state, cur_cols, cur_rows, mut v)
+                })
+                if !rt.flush(mut h) {
+                    break
+                }
+                flush_kitty_overlay(
+                    state.kitty_mode,
+                    placements.view_of(),
+                    decoded_map,
+                    state,
+                    mut uploaded,
+                    evicted_ids.view_of(),
+                    mut next_pid,
+                    mut kitty_buf,
+                    mut h,
+                )
+                evicted_ids.clear()
             }
-            flush_kitty_overlay(
-                state.kitty_mode,
-                placements.view_of(),
-                decoded_map,
-                state,
-                mut uploaded,
-                evicted_ids.view_of(),
-                mut next_pid,
-                mut kitty_buf,
-                mut h,
-            )
-            evicted_ids.clear()
         }
 
         let dl = h.now() + 50_000_000u64
@@ -984,22 +1082,63 @@ priv fn run_live_tui_inner(
                 if ev is .Resize { cols: rcols, rows: rrows, .. } {
                     rt.resize(rcols.to_u16(), rrows.to_u16())
                     rt.mark_dirty()
-                } else if rt.route_event(ev) is .Some(ix) {
+                } else if ev is .Focus { gained } {
+                    if gained {
+                        if (try bloodirino_platform.load_config()) is .Ok(reloaded) {
+                            app.config.mention_sound = reloaded.mention_sound
+                            state.mention_sound = reloaded.mention_sound
+                        }
+                        if pane_unread_mentions > 0 {
+                            pane_unread_mentions = 0
+                            has_active_mention = false
+                            let ch = app.active_channel() ?? init_chan
+                            if !rex_block.is_empty() {
+                                rex_rename_current_window("#$ch")
+                                if rex_session_opt is .Some(rsi) {
+                                    rex_update_session_mentions(rsi, rex_block, 0)
+                                }
+                            }
+                            emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
+                        }
+                        rt.mark_dirty()
+                    }
+                } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    if kind == terminal.MOUSE_SCROLL_UP {
+                        app.scroll_up(3)
+                    } else {
+                        app.scroll_down(3)
+                    }
+                    need_sync = true
+                    rt.mark_dirty()
+                } else if ev is .Mouse { .. } && rt.route_event(ev) is .Some(ix) {
                     if rt.msg_at(ix) is .Some(ui_msg) {
-                        apply_live_ui_msg(mut app, mut state, ui_msg)
+                        if show_details_inline {
+                            show_details_inline = false
+                        } else {
+                            apply_live_ui_msg(mut app, mut state, ui_msg)
+                        }
                         need_sync = true
                         rt.mark_dirty()
                     }
-                } else {
-                    if has_active_mention {
+                } else if ev is .Mouse { .. } {
+                    // Passive mouse move / release — skip unnecessary redraws.
+                } else if ev is .Key { .. } {
+                    if has_active_mention || pane_unread_mentions > 0 {
                         has_active_mention = false
+                        pane_unread_mentions = 0
                         let ch = app.active_channel() ?? init_chan
+                        if !rex_block.is_empty() {
+                            rex_rename_current_window("#$ch")
+                            if rex_session_opt is .Some(rsi) {
+                                rex_update_session_mentions(rsi, rex_block, 0)
+                            }
+                        }
                         emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
                     }
                     let pending_mode: Option<bloodirino_core.KittyMode> = .None
                     let wall_ns = std.sys.Clock.wall().ns
                     let now_ms: u64 = if wall_ns > 0 { (wall_ns / 1000000).to_u64() } else { 0 }
-                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, single_pane, rex_block, exe_path, kitty_flag, mut pending_mode) {
+                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, single_pane, rex_block, exe_path, kitty_flag, rex_session_label, mut show_details_inline, mut pending_mode) {
                         quit = true
                         break
                     }
@@ -1009,6 +1148,8 @@ priv fn run_live_tui_inner(
                     }
                     need_sync = true
                     rt.mark_dirty()
+                } else {
+                    let _ = rt.route_event(ev)
                 }
             }
             rt.compact_rx()
@@ -1021,6 +1162,11 @@ priv fn run_live_tui_inner(
         let _ = h.write(kitty_buf.view_of())
     }
     emit_status(.Clear, .None, .None, .None, mut osc_buf, mut h)
+    if pane_unread_mentions > 0 && !rex_block.is_empty() {
+        if rex_session_opt is .Some(rsi) {
+            rex_update_session_mentions(rsi, rex_block, 0)
+        }
+    }
     if reported_resume {
         if osc7577_token is .Some(rtok) {
             let now_ns = std.sys.Clock.wall().ns
@@ -1228,6 +1374,17 @@ pub fn main() -> u8 {
             .None
         }
 
+        if cli.details_pane is .Some(dp) {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_details_pane(dp)
+            }
+        }
+        if cli.settings_pane {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_settings_pane(rex_block, exe_path)
+            }
+        }
+
         if cli.rex_layout_cmd {
             if !in_rex {
                 std.sys.Stdio.eprintln("bloodirino rex layout must be run inside Rex (REX_BLOCK is unset)")
@@ -1282,11 +1439,20 @@ pub fn main() -> u8 {
             return run_probe_live(pch, eff_kitty, initial_auth)
         }
 
-        // First-class Rex dispatch: tabs, splits, or atomic grid layouts handled by Rex itself.
+        // First-class Rex dispatch: startup workspace, tabs, splits, or atomic grid layouts.
         let use_single_pane = cli.pane || (in_rex && !cli.internal_tabs)
+        if in_rex && !cli.internal_tabs && !cli.pane && cli.channels.is_empty() && !cli.layout_explicit && !cfg.startup_windows.is_empty() {
+            let ok = rex_launch_startup_windows(rex_block, exe_path, cfg.startup_windows.view_of(), kitty_flag, !cfg.mention_sound)
+            return if ok { 0 } else { 1 }
+        }
         if in_rex && !cli.internal_tabs && !cli.pane && cfg.channels.len() > 1 {
-            if cli.layout == .Splits || cli.layout == .VSplits || cli.layout == .Grid {
-                let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), cli.layout, kitty_flag, !cfg.mention_sound)
+            let eff_layout = if cli.layout_explicit {
+                cli.layout
+            } else {
+                parse_rex_layout(cfg.startup_layout) ?? .Tabs
+            }
+            if eff_layout == .Splits || eff_layout == .VSplits || eff_layout == .Grid {
+                let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), eff_layout, kitty_flag, !cfg.mention_sound)
                 return if ok { 0 } else { 1 }
             }
             let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !cfg.mention_sound }
@@ -1297,6 +1463,7 @@ pub fn main() -> u8 {
         }
         if use_single_pane && in_rex && !cfg.channels.is_empty() {
             rex_rename_current_block(rex_block, cfg.channels[0])
+            rex_rename_current_window("#${cfg.channels[0]}")
         }
 
         let resume_cmd = resume_command_name(exe_path)

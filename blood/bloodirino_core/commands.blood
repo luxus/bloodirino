@@ -17,6 +17,8 @@ pub enum SlashCommand {
     ReplySelect(Option<str>)
     ReplySend { user: str, text: str }
     CancelReply
+    Details
+    Settings
     Help
     Quit
     Unknown(str)
@@ -149,6 +151,12 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
     }
     if cmd == "cancel" {
         return .CancelReply
+    }
+    if cmd == "details" || cmd == "detail" {
+        return .Details
+    }
+    if cmd == "settings" || cmd == "config" {
+        return .Settings
     }
     if cmd == "help" {
         return .Help
