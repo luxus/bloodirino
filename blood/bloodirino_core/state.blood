@@ -289,8 +289,9 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
             }
             let segments = msg.segments
             let is_mention = msg.is_mention
+            let twitch_emotes = msg.twitch_emotes
             if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
-                let (tok_segs, tok_mention) = tokenize_message(msg.raw_text, norm, s.emotes, [], s.nick)
+                let (tok_segs, tok_mention) = tokenize_message(msg.raw_text, norm, s.emotes, twitch_emotes.view_of(), s.nick)
                 segments = tok_segs
                 if tok_mention {
                     is_mention = true
@@ -310,6 +311,7 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 kind: msg.kind,
                 deleted: msg.deleted,
                 is_mention,
+                twitch_emotes,
             }
             push_message_to_tab(mut s, idx, move final_msg)
         }
@@ -568,10 +570,11 @@ priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cm
                 let entry = match s.emotes.lookup_by_id(id) {
                     .Some(e) => e
                     .None => {
-                        let url = match provider {
-                            .Twitch => "https://static-cdn.jtvnw.net/emoticons/v2/$id/default/dark/2.0"
-                            .SevenTvGlobal => "https://cdn.7tv.app/emote/$id/2x.webp"
-                            .SevenTvChannel => "https://cdn.7tv.app/emote/$id/2x.webp"
+                        let (url, format) = match provider {
+                            .Twitch => ("https://static-cdn.jtvnw.net/emoticons/v2/$id/default/dark/2.0", "png")
+                            .SevenTvGlobal | .SevenTvChannel => ("https://cdn.7tv.app/emote/$id/2x.webp", "webp")
+                            .BttvGlobal | .BttvChannel => ("https://cdn.betterttv.net/emote/$id/2x.png", "png")
+                            .FfzGlobal | .FfzChannel => ("https://cdn.frankerfacez.com/emote/$id/2", "png")
                         }
                         EmoteEntry {
                             id: id.clone(),
@@ -583,7 +586,7 @@ priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cm
                                 width: 56,
                                 height: 56,
                                 animated: false,
-                                format: "webp",
+                                format,
                             },
                         }
                     }

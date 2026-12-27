@@ -117,6 +117,68 @@ priv fn handle_irc_line(
     }
 }
 
+priv fn load_all_global_emotes() -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64) needs { http.Client } {
+    // Load FFZ -> BTTV -> 7TV so 7TV wins any name collisions in EmoteRegistry.set_global.
+    let all: Vec<bloodirino_core.EmoteEntry> = []
+    let ffz_n: u64 = 0
+    let bttv_n: u64 = 0
+    let stv_n: u64 = 0
+    if (try fetch_ffz_global_emotes()) is .Ok(ems) {
+        ffz_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    if (try fetch_bttv_global_emotes()) is .Ok(ems) {
+        bttv_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    if (try fetch_global_emotes()) is .Ok(ems) {
+        stv_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    (all, stv_n, bttv_n, ffz_n)
+}
+
+priv fn load_all_channel_emotes(room_id: str) -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64) needs { http.Client } {
+    let all: Vec<bloodirino_core.EmoteEntry> = []
+    let ffz_n: u64 = 0
+    let bttv_n: u64 = 0
+    let stv_n: u64 = 0
+    if (try fetch_ffz_channel_emotes(room_id)) is .Ok(ems) {
+        ffz_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    if (try fetch_bttv_channel_emotes(room_id)) is .Ok(ems) {
+        bttv_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    if (try fetch_channel_emotes(room_id)) is .Ok(ems) {
+        stv_n = ems.len()
+        for i in 0..ems.len() { all.push(ems[i].clone()) }
+    }
+    (all, stv_n, bttv_n, ffz_n)
+}
+
+/// Fetches channel emotes from 7TV, BTTV, and FFZ for `room_id` using live HTTPS.
+pub fn fetch_all_channel_emotes_live(
+    room_id: str,
+) -> (Vec<bloodirino_core.EmoteEntry>, u64, u64, u64)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        load_all_channel_emotes(room_id)
+    }
+}
+
+/// Fetches, caches, and decodes a single emote image using live HTTPS.
+pub fn fetch_emote_image_live(
+    emote: bloodirino_core.EmoteEntry,
+) -> bloodirino_core.DecodedEmote
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_emote_image(emote)?
+    }
+}
+
 /// Runs the long-lived Twitch TLS 1.2 IRC + 7TV v3 + emote decoder + OAuth backend worker loop.
 ///
 /// Designed to run inside `std.tasks.fork` on `PoolTasks` so both `bloodirino_tui` and a future
@@ -149,15 +211,12 @@ pub fn run_backend_worker(
             channels.push(bloodirino_core.normalize_channel(initial_channels[i]))
         }
 
-        // Load global 7TV emotes once on startup.
-        match (try fetch_global_emotes()) {
-            .Ok(emotes) => {
-                emit_event(evt_tx, .GlobalEmotesLoaded { emotes })
-            }
-            .Err(err) => {
-                emit_notice(evt_tx, .None, "7TV global emotes unavailable: $err")
-            }
+        // Load global emotes from FFZ, BTTV, and 7TV once on startup (7TV wins collisions).
+        let (glob_all, g_7tv, g_bttv, g_ffz) = load_all_global_emotes()
+        if !glob_all.is_empty() {
+            emit_event(evt_tx, .GlobalEmotesLoaded { emotes: glob_all })
         }
+        emit_notice(evt_tx, .None, "Global emotes: 7TV=$g_7tv BTTV=$g_bttv FFZ=$g_ffz")
 
         let irc_opt: Option<TwitchIrcTls> = .None
         let joined_on_conn: Set<str> = Set.new()
@@ -286,14 +345,11 @@ pub fn run_backend_worker(
                         want_connect = true
                     }
                     .LoadChannelEmotes { channel, room_id } => {
-                        match (try fetch_channel_emotes(room_id)) {
-                            .Ok(emotes) => {
-                                emit_event(evt_tx, .ChannelEmotesLoaded { channel, emotes })
-                            }
-                            .Err(err) => {
-                                emit_notice(evt_tx, .Some(channel), "7TV channel emotes unavailable: $err")
-                            }
+                        let (chan_all, c_7tv, c_bttv, c_ffz) = load_all_channel_emotes(room_id)
+                        if !chan_all.is_empty() {
+                            emit_event(evt_tx, .ChannelEmotesLoaded { channel: channel.clone(), emotes: chan_all })
                         }
+                        emit_notice(evt_tx, .Some(channel), "Channel emotes: 7TV=$c_7tv BTTV=$c_bttv FFZ=$c_ffz")
                     }
                     .FetchEmoteImage { emote } => {
                         let eid = emote.id.clone()

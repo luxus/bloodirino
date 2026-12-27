@@ -33,6 +33,9 @@ test "detect resolves explicit and auto kitty modes" {
     assert resolve_kitty_mode(.Auto, .None, .Some("xterm-kitty"), .None) == .Direct
     assert resolve_kitty_mode(.Auto, .None, .Some("xterm-ghostty"), .None) == .Direct
     assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .Some("WezTerm")) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("dumb"), .Some("rex")) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .Some("Rio")) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .Some("WarpTerminal")) == .Direct
     assert resolve_kitty_mode(.Auto, .None, .Some("tmux-256color"), .Some("ghostty")) == .Off
     assert resolve_kitty_mode(.Auto, .None, .Some("screen"), .None) == .Off
     assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .None) == .Off

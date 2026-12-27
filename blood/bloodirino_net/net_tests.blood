@@ -340,3 +340,100 @@ test "irc tls drain_complete_lines reassembles split frames" {
     assert(l3.len() == 1)
     assert(l3[0] == "partial line")
 }
+
+test "bttv global and channel fetch via http stub" {
+    let bttv_global = """
+    [
+      { "id": "54fa8f1401e468494b85b537", "code": ":tf:", "imageType": "png", "animated": false },
+      { "id": "56e9f494fff3cc5c35e5287e", "code": "catJAM", "imageType": "gif", "animated": true }
+    ]
+    """
+    let bttv_channel = """
+    {
+      "channelEmotes": [
+        { "id": "chan111", "code": "xqcL", "imageType": "png", "animated": false }
+      ],
+      "sharedEmotes": [
+        { "id": "shared222", "code": "KEKW", "imageType": "gif", "animated": true }
+      ]
+    }
+    """
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/3/cached/emotes/global", 200, bttv_global)
+        http.ClientStubCtrl.on_get("/3/cached/users/twitch/71092938", 200, bttv_channel)
+
+        let globals = fetch_bttv_global_emotes()?
+        assert(globals.len() == 2)
+        assert(globals[0].provider == .BttvGlobal)
+        assert(globals[0].asset.url == "https://cdn.betterttv.net/emote/54fa8f1401e468494b85b537/2x.png")
+        assert(globals[1].asset.format == "gif")
+        assert(globals[1].asset.animated)
+
+        let chans = fetch_bttv_channel_emotes("71092938")?
+        assert(chans.len() == 2)
+        assert(chans[0].provider == .BttvChannel)
+        assert(chans[0].code == "xqcL")
+        assert(chans[1].code == "KEKW")
+    }
+}
+
+test "ffz global and channel fetch via http stub" {
+    let ffz_global = """
+    {
+      "default_sets": [3],
+      "sets": {
+        "3": {
+          "emoticons": [
+            {
+              "id": 9,
+              "name": "ZrehplaR",
+              "width": 28,
+              "height": 28,
+              "urls": {
+                "1": "https://cdn.frankerfacez.com/emote/9/1",
+                "2": "https://cdn.frankerfacez.com/emote/9/2"
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+    let ffz_channel = """
+    {
+      "room": { "set": 295317 },
+      "sets": {
+        "295317": {
+          "emoticons": [
+            {
+              "id": 246878,
+              "name": "WideHard",
+              "width": 50,
+              "height": 20,
+              "urls": {
+                "1": "//cdn.frankerfacez.com/emote/246878/1",
+                "2": "//cdn.frankerfacez.com/emote/246878/2"
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/set/global", 200, ffz_global)
+        http.ClientStubCtrl.on_get("/v1/room/id/110276214", 200, ffz_channel)
+
+        let globals = fetch_ffz_global_emotes()?
+        assert(globals.len() == 1)
+        assert(globals[0].provider == .FfzGlobal)
+        assert(globals[0].id == "9")
+        assert(globals[0].asset.url == "https://cdn.frankerfacez.com/emote/9/2")
+
+        let chans = fetch_ffz_channel_emotes("110276214")?
+        assert(chans.len() == 1)
+        assert(chans[0].provider == .FfzChannel)
+        assert(chans[0].code == "WideHard")
+        assert(chans[0].asset.url == "https://cdn.frankerfacez.com/emote/246878/2")
+    }
+}

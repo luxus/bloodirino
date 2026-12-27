@@ -95,7 +95,7 @@ test "render_tui emits clickable tabs, scroll banner, and Kitty placement coordi
     assert text.contains("#lirik")
     assert text.contains("[+ /join]")
     assert text.contains("kitty:direct")
-    assert text.contains("7TV: 5")
+    assert text.contains("Emotes: 5")
     assert placements.len() >= 4
 
     // Wide emote reserves 4 cells

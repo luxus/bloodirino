@@ -836,9 +836,12 @@ priv fn run_live_tui_inner(
 
 priv fn run_probe_live(
     channel: str,
+    eff_kitty: bloodirino_core.KittyMode,
     initial_auth: Option<bloodirino_core.AuthCredentials>,
 ) -> u8
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let klabel = bloodirino_kitty.kitty_mode_label(eff_kitty)
+    let _ = write_stdout("kitty_mode=$klabel\n")
     let nick = match initial_auth {
         .Some(c) => c.login.clone()
         .None => bloodirino_net.generate_anon_nick(std.sys.Clock.now())
@@ -866,6 +869,7 @@ priv fn run_probe_live(
     let deadline = std.sys.Clock.now() + 8_000_000_000u64
     let seen: u64 = 0
     let chat_seen: u64 = 0
+    let probed_emotes = false
     while seen < 12 && chat_seen < 5 && std.sys.Clock.now() < deadline {
         match (try irc.poll_lines(500)) {
             .Ok(lines) => {
@@ -884,6 +888,59 @@ priv fn run_probe_live(
                                 if room_id is .Some(rid) {
                                     let _ = write_stdout("ROOMSTATE #$channel room-id=$rid\n")
                                     seen += 1
+                                    if !probed_emotes {
+                                        probed_emotes = true
+                                        let (ems, n7, nb, nf) = bloodirino_net.fetch_all_channel_emotes_live(rid)
+                                        let _ = write_stdout("EMOTES #$channel: 7TV=$n7 BTTV=$nb FFZ=$nf total=${ems.len()}\n")
+                                        let kbuf = std.bytes.Bytes.new()
+                                        let tried_7 = false
+                                        let tried_b = false
+                                        let tried_f = false
+                                        for ei in 0..ems.len() {
+                                            let em = ems[ei]
+                                            let want = match em.provider {
+                                                .SevenTvChannel if !tried_7 => { tried_7 = true; true }
+                                                .BttvChannel if !tried_b => { tried_b = true; true }
+                                                .FfzChannel if !tried_f => { tried_f = true; true }
+                                                _ => false
+                                            }
+                                            if want {
+                                                match (try bloodirino_net.fetch_emote_image_live(em)) {
+                                                    .Ok(dec) => {
+                                                        kbuf.clear()
+                                                        bloodirino_kitty.encode_transmit_rgba(1, dec.width, dec.height, dec.rgba.view_of(), mut kbuf)
+                                                        let _ = write_stdout("DECODED ${em.provider} ${em.code} (${em.asset.format}) ${dec.width}x${dec.height} kitty_bytes=${kbuf.len()}\n")
+                                                    }
+                                                    .Err(err) => {
+                                                        let _ = write_stdout("DECODE_FAIL ${em.provider} ${em.code} (${em.asset.url}): $err\n")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let tw_kappa = bloodirino_core.EmoteEntry {
+                                            id: "25",
+                                            code: "Kappa",
+                                            provider: .Twitch,
+                                            zero_width: false,
+                                            asset: bloodirino_core.EmoteAsset {
+                                                url: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0",
+                                                width: 56,
+                                                height: 56,
+                                                animated: false,
+                                                format: "png",
+                                            },
+                                        }
+                                        match (try bloodirino_net.fetch_emote_image_live(tw_kappa)) {
+                                            .Ok(dec) => {
+                                                kbuf.clear()
+                                                bloodirino_kitty.encode_transmit_rgba(2, dec.width, dec.height, dec.rgba.view_of(), mut kbuf)
+                                                let _ = write_stdout("DECODED Twitch Kappa (png) ${dec.width}x${dec.height} kitty_bytes=${kbuf.len()}\n")
+                                            }
+                                            .Err(err) => {
+                                                let _ = write_stdout("DECODE_FAIL Twitch Kappa: $err\n")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             .Notice { text, .. } => {
@@ -980,7 +1037,7 @@ pub fn main() -> u8 {
             }
         }
         if cli.probe_live is .Some(pch) {
-            return run_probe_live(pch, initial_auth)
+            return run_probe_live(pch, eff_kitty, initial_auth)
         }
 
         let initial_channels = cfg.channels.clone()

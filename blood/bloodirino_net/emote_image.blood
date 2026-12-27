@@ -151,17 +151,29 @@ pub fn sanitize_cache_component(s: str) -> str fails { NetError } {
     s.clone()
 }
 
-/// Computes `<cache_dir>/<id>.<format>` for an emote entry.
+priv fn provider_cache_prefix(provider: bloodirino_core.EmoteProvider) -> str {
+    match provider {
+        .SevenTvGlobal | .SevenTvChannel => "7tv"
+        .BttvGlobal | .BttvChannel => "bttv"
+        .FfzGlobal | .FfzChannel => "ffz"
+        .Twitch => "tw"
+    }
+}
+
+/// Computes `<cache_dir>/<provider>_<id>.<format>` for an emote entry.
 pub fn emote_cache_path(cache_dir: str, emote: bloodirino_core.EmoteEntry) -> str fails { NetError } {
+    let prefix: str = provider_cache_prefix(emote.provider)
     let safe_id: str = sanitize_cache_component(emote.id)?
     let ext_raw: str = if emote.asset.format.is_empty() { "webp" } else { emote.asset.format }
     let safe_ext: str = sanitize_cache_component(ext_raw)?
-    std.path.join(cache_dir, "$safe_id.$safe_ext")
+    std.path.join(cache_dir, "${prefix}_$safe_id.$safe_ext")
 }
 
 priv fn validate_emote_download_url(emote: bloodirino_core.EmoteEntry) fails { NetError } {
     match emote.provider {
         .SevenTvGlobal | .SevenTvChannel => validate_https_host(emote.asset.url, SEVENTV_CDN_HOST)?,
+        .BttvGlobal | .BttvChannel => validate_https_host(emote.asset.url, BTTV_CDN_HOST)?,
+        .FfzGlobal | .FfzChannel => validate_https_host(emote.asset.url, FFZ_CDN_HOST)?,
         .Twitch => validate_https_host(emote.asset.url, TWITCH_CDN_HOST)?,
     }
 }

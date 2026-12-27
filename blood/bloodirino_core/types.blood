@@ -13,7 +13,19 @@ pub struct Rgb {
 pub enum EmoteProvider {
     SevenTvGlobal
     SevenTvChannel
+    BttvGlobal
+    BttvChannel
+    FfzGlobal
+    FfzChannel
     Twitch
+}
+
+/// Native Twitch emote ID and inclusive Unicode scalar range from the `emotes` tag.
+@derive(Eq, Show)
+pub struct TwitchEmoteRange {
+    pub id: str
+    pub start: u64
+    pub end: u64
 }
 
 /// Downloadable image metadata for an emote asset.
@@ -86,6 +98,7 @@ pub struct ChatMessage {
     pub kind: MessageKind
     pub deleted: bool
     pub is_mention: bool
+    pub twitch_emotes: Vec<TwitchEmoteRange> = []
 }
 
 /// Connection authentication mode.

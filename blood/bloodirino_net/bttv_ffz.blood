@@ -1,0 +1,311 @@
+namespace bloodirino_net
+
+/// Allowed hostname for BetterTTV (BTTV) emote CDN assets.
+pub const BTTV_CDN_HOST: str = "cdn.betterttv.net"
+
+/// Allowed hostname for FrankerFaceZ (FFZ) emote CDN assets.
+pub const FFZ_CDN_HOST: str = "cdn.frankerfacez.com"
+
+priv fn parse_bttv_emote_array(
+    arr: view std.json.Value,
+    provider: bloodirino_core.EmoteProvider,
+) -> Vec<bloodirino_core.EmoteEntry> {
+    let out: Vec<bloodirino_core.EmoteEntry> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let .Some(id_v) = item.get_view("id") else { continue }
+        let .Some(id) = id_v.as_str() else { continue }
+        let .Some(code_v) = item.get_view("code") else { continue }
+        let .Some(code) = code_v.as_str() else { continue }
+        if id.is_empty() || code.is_empty() {
+            continue
+        }
+        let img_type = match item.get_view("imageType") {
+            .Some(tv) => ascii_lower_copy(tv.as_str() ?? "png")
+            .None => "png"
+        }
+        let animated = match item.get_view("animated") {
+            .Some(av) => av.as_bool() ?? false
+            .None => false
+        }
+        let ext = if animated || img_type == "gif" { "gif" } else { "png" }
+        let url = "https://$BTTV_CDN_HOST/emote/$id/2x.$ext"
+        if (try validate_https_host(url, BTTV_CDN_HOST)) is .Err(_) {
+            continue
+        }
+        out.push(bloodirino_core.EmoteEntry {
+            id,
+            code,
+            provider,
+            zero_width: false,
+            asset: bloodirino_core.EmoteAsset {
+                url,
+                width: 56,
+                height: 56,
+                animated: animated || ext == "gif",
+                format: ext,
+            },
+        })
+    }
+    out
+}
+
+/// Parses a BTTV global emotes JSON array (`GET /3/cached/emotes/global`).
+pub fn parse_bttv_global_json(json_str: str) -> Vec<bloodirino_core.EmoteEntry> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid BTTV global JSON"),
+    }
+    if !v.is_array() {
+        fail .Parse("BTTV global JSON must be an array")
+    }
+    parse_bttv_emote_array(v, .BttvGlobal)
+}
+
+/// Parses a BTTV channel JSON object (`GET /3/cached/users/twitch/{room_id}`),
+/// combining `channelEmotes` and `sharedEmotes`.
+pub fn parse_bttv_channel_json(json_str: str) -> Vec<bloodirino_core.EmoteEntry> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid BTTV channel JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("BTTV channel JSON must be an object")
+    }
+    let out: Vec<bloodirino_core.EmoteEntry> = []
+    if v.get_view("channelEmotes") is .Some(arr) {
+        let parsed = parse_bttv_emote_array(arr, .BttvChannel)
+        for i in 0..parsed.len() {
+            out.push(parsed[i].clone())
+        }
+    }
+    if v.get_view("sharedEmotes") is .Some(arr) {
+        let parsed = parse_bttv_emote_array(arr, .BttvChannel)
+        for i in 0..parsed.len() {
+            out.push(parsed[i].clone())
+        }
+    }
+    out
+}
+
+/// Fetches global BTTV emotes from `https://api.betterttv.net/3/cached/emotes/global`.
+pub fn fetch_bttv_global_emotes() -> Vec<bloodirino_core.EmoteEntry> needs { http.Client } fails { NetError } {
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_SEVENTV_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.betterttv.net/3/cached/emotes/global", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("BTTV global emotes failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("BTTV global response is not valid UTF-8"),
+    }
+    parse_bttv_global_json(body)?
+}
+
+/// Fetches channel + shared BTTV emotes for a Twitch numeric room ID.
+pub fn fetch_bttv_channel_emotes(twitch_room_id: str) -> Vec<bloodirino_core.EmoteEntry> needs { http.Client } fails { NetError } {
+    if !is_ascii_digits(twitch_room_id) {
+        fail .InvalidUrl("twitch_room_id must be numeric")
+    }
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_SEVENTV_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.betterttv.net/3/cached/users/twitch/$twitch_room_id", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status == 404 {
+        return []
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("BTTV channel emotes failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("BTTV channel response is not valid UTF-8"),
+    }
+    parse_bttv_channel_json(body)?
+}
+
+priv fn normalize_ffz_url(raw: str) -> Option<str> {
+    let url = if raw.starts_with("//") {
+        "https:$raw"
+    } else if raw.starts_with("https://") {
+        raw.clone()
+    } else {
+        return .None
+    }
+    if (try validate_https_host(url, FFZ_CDN_HOST)) is .Err(_) {
+        return .None
+    }
+    .Some(url)
+}
+
+priv fn parse_ffz_set_emoticons(
+    set_obj: view std.json.Value,
+    provider: bloodirino_core.EmoteProvider,
+    mut out: Vec<bloodirino_core.EmoteEntry>,
+) {
+    let .Some(emos) = set_obj.get_view("emoticons") else { return }
+    if !emos.is_array() {
+        return
+    }
+    for i in 0..emos.len() {
+        let .Some(item) = emos.at_view(i) else { continue }
+        let id_u64 = match item.get_view("id") {
+            .Some(iv) => iv.as_u64() ?? 0
+            .None => 0
+        }
+        if id_u64 == 0 {
+            continue
+        }
+        let .Some(name_v) = item.get_view("name") else { continue }
+        let .Some(code) = name_v.as_str() else { continue }
+        if code.is_empty() {
+            continue
+        }
+        let width: u32 = match item.get_view("width") {
+            .Some(wv) => (wv.as_u64() ?? 28).to_u32()
+            .None => 28
+        }
+        let height: u32 = match item.get_view("height") {
+            .Some(hv) => (hv.as_u64() ?? 28).to_u32()
+            .None => 28
+        }
+        let url_opt: Option<str> = .None
+        if item.get_view("urls") is .Some(urls) && urls.is_object() {
+            if urls.get_view("2") is .Some(u2) {
+                if u2.as_str() is .Some(s) {
+                    url_opt = normalize_ffz_url(s)
+                }
+            }
+            if url_opt is .None {
+                if urls.get_view("1") is .Some(u1) {
+                    if u1.as_str() is .Some(s) {
+                        url_opt = normalize_ffz_url(s)
+                    }
+                }
+            }
+        }
+        let .Some(url) = url_opt else { continue }
+        let id_str = "$id_u64"
+        out.push(bloodirino_core.EmoteEntry {
+            id: id_str,
+            code,
+            provider,
+            zero_width: false,
+            asset: bloodirino_core.EmoteAsset {
+                url,
+                width: width * 2,
+                height: height * 2,
+                animated: false,
+                format: "png",
+            },
+        })
+    }
+}
+
+/// Parses an FFZ global emote sets JSON object (`GET /v1/set/global`).
+pub fn parse_ffz_global_json(json_str: str) -> Vec<bloodirino_core.EmoteEntry> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid FFZ global JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("FFZ global JSON must be an object")
+    }
+    let out: Vec<bloodirino_core.EmoteEntry> = []
+    let .Some(sets) = v.get_view("sets") else { return out }
+    if !sets.is_object() {
+        return out
+    }
+    if v.get_view("default_sets") is .Some(defs) && defs.is_array() {
+        for i in 0..defs.len() {
+            let .Some(idv) = defs.at_view(i) else { continue }
+            let set_id = idv.as_u64() ?? 0
+            if set_id == 0 { continue }
+            let key = "$set_id"
+            if sets.get_view(key) is .Some(sobj) {
+                parse_ffz_set_emoticons(sobj, .FfzGlobal, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Parses an FFZ room JSON object (`GET /v1/room/id/{room_id}`).
+pub fn parse_ffz_channel_json(json_str: str) -> Vec<bloodirino_core.EmoteEntry> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid FFZ channel JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("FFZ channel JSON must be an object")
+    }
+    let out: Vec<bloodirino_core.EmoteEntry> = []
+    let .Some(sets) = v.get_view("sets") else { return out }
+    if !sets.is_object() {
+        return out
+    }
+    if v.get_view("room") is .Some(room) && room.is_object() {
+        let primary = match room.get_view("set") {
+            .Some(sv) => sv.as_u64() ?? 0
+            .None => 0
+        }
+        if primary != 0 {
+            let key = "$primary"
+            if sets.get_view(key) is .Some(sobj) {
+                parse_ffz_set_emoticons(sobj, .FfzChannel, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Fetches global FFZ emotes from `https://api.frankerfacez.com/v1/set/global`.
+pub fn fetch_ffz_global_emotes() -> Vec<bloodirino_core.EmoteEntry> needs { http.Client } fails { NetError } {
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_SEVENTV_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.frankerfacez.com/v1/set/global", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("FFZ global emotes failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("FFZ global response is not valid UTF-8"),
+    }
+    parse_ffz_global_json(body)?
+}
+
+/// Fetches channel FFZ emotes for a Twitch numeric room ID.
+pub fn fetch_ffz_channel_emotes(twitch_room_id: str) -> Vec<bloodirino_core.EmoteEntry> needs { http.Client } fails { NetError } {
+    if !is_ascii_digits(twitch_room_id) {
+        fail .InvalidUrl("twitch_room_id must be numeric")
+    }
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_SEVENTV_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.frankerfacez.com/v1/room/id/$twitch_room_id", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status == 404 {
+        return []
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("FFZ channel emotes failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("FFZ channel response is not valid UTF-8"),
+    }
+    parse_ffz_channel_json(body)?
+}

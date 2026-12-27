@@ -354,3 +354,39 @@ test "parse_slash_command covers all commands" {
     assert parse_slash_command("/help") == .Help
     assert parse_slash_command("/quit") == .Quit
 }
+
+test "native twitch emotes and BTTV/FFZ providers flow end-to-end" {
+    let raw = "@id=m9;display-name=Alice;emotes=25:0-4 :alice!alice@alice.tmi.twitch.tv PRIVMSG #xqc :Kappa hi"
+    let .Some(cmd) = parse_irc_command(raw) else {
+        assert false
+        return
+    }
+    let .Some(msg) = irc_command_to_chat_message(move cmd) else {
+        assert false
+        return
+    }
+    assert msg.twitch_emotes.len() == 1
+    assert msg.twitch_emotes[0].id == "25"
+
+    let state = AppState.new(sample_config(["#xqc"], 10))
+    let globals: Vec<EmoteEntry> = [
+        make_emote("bttv-1", "LULW", .BttvGlobal, false),
+        make_emote("ffz-1", "WideHard", .FfzGlobal, false),
+    ]
+    let _ = state.apply_event(.GlobalEmotesLoaded { emotes: globals })
+    let cmds = state.apply_event(.MessageReceived(msg))
+    assert cmds.len() == 1
+    match cmds[0] {
+        .FetchEmoteImage { emote } => {
+            assert emote.id == "25"
+            assert emote.provider == .Twitch
+            assert emote.asset.url.contains("static-cdn.jtvnw.net")
+        }
+        _ => assert false
+    }
+
+    let (segs, _) = tokenize_message("LULW WideHard", "xqc", state.emotes, [], "me")
+    assert segs.len() == 3
+    assert segs[0] == .Emote { id: "bttv-1", code: "LULW", provider: .BttvGlobal, zero_width: false }
+    assert segs[2] == .Emote { id: "ffz-1", code: "WideHard", provider: .FfzGlobal, zero_width: false }
+}

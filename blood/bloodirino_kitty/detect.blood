@@ -43,6 +43,9 @@ priv fn is_kitty_capable_name(s: str) -> bool {
         || contains_ascii_icase(s, "wezterm")
         || contains_ascii_icase(s, "iterm")
         || contains_ascii_icase(s, "konsole")
+        || contains_ascii_icase(s, "rex")
+        || contains_ascii_icase(s, "rio")
+        || contains_ascii_icase(s, "warp")
 }
 
 /// Resolves the effective Kitty Graphics Protocol mode from explicit configuration and terminal

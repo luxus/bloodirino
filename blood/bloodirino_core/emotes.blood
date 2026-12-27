@@ -181,7 +181,7 @@ pub fn tokenize_message(
             segments.push(.Emote {
                 id: entry.id,
                 code: entry.code,
-                provider: .SevenTvChannel,
+                provider: entry.provider,
                 zero_width: entry.zero_width,
             })
             continue
@@ -192,7 +192,7 @@ pub fn tokenize_message(
             segments.push(.Emote {
                 id: entry.id,
                 code: entry.code,
-                provider: .SevenTvGlobal,
+                provider: entry.provider,
                 zero_width: entry.zero_width,
             })
             continue

@@ -1,13 +1,5 @@
 namespace bloodirino_core
 
-/// Native Twitch emote ID and inclusive Unicode scalar range from the `emotes` tag.
-@derive(Eq, Show)
-pub struct TwitchEmoteRange {
-    pub id: str
-    pub start: u64
-    pub end: u64
-}
-
 /// Parsed, typed Twitch IRCv3 command payload.
 @derive(Eq, Show)
 pub enum IrcCommand {
@@ -438,7 +430,7 @@ pub fn parse_irc_command(line: str) -> Option<IrcCommand> {
 /// Converts a `PrivMsg` or `UserNotice` command into a normalized `ChatMessage`.
 pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> {
     match move cmd {
-        .PrivMsg { id, channel, user, display_name, color, badges, emotes: _, timestamp_ms, text, is_action } => {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action } => {
             let kind = if is_action { MessageKind.Action } else { MessageKind.Chat }
             .Some(ChatMessage {
                 id,
@@ -453,9 +445,10 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 kind,
                 deleted: false,
                 is_mention: false,
+                twitch_emotes: emotes,
             })
         }
-        .UserNotice { id, channel, user, display_name, color, badges, emotes: _, timestamp_ms, system_msg, text } => {
+        .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text } => {
             let body = if text.is_empty() {
                 system_msg
             } else if system_msg.is_empty() {
@@ -476,6 +469,7 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 kind: .UserNotice,
                 deleted: false,
                 is_mention: false,
+                twitch_emotes: emotes,
             })
         }
         _ => .None

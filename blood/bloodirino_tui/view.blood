@@ -239,7 +239,7 @@ pub fn sanitize_control_chars(s: str) -> str {
     let pos: u64 = 0
     while pos < s.len() {
         let dec = std.text.decode_char(s, pos)
-        if dec.c >= 32 && dec.c != 127 {
+        if dec.c >= 32 && dec.c != 127 && dec.c != 847 && dec.c != 917504 {
             std.text.push_char(mut out, dec.c)
         }
         pos += dec.len
@@ -748,7 +748,7 @@ pub fn render_tui(
     v.rich(tui.TextOptions { background: footer_bg }) { mut v =>
         v.span(auth_str, tui.Style { foreground: tui.Color.rgb(160, 220, 160), background: footer_bg })
         v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
-        v.span("7TV: ${state.emote_count}", tui.Style { foreground: tui.Color.rgb(145, 180, 255), background: footer_bg })
+        v.span("Emotes: ${state.emote_count}", tui.Style { foreground: tui.Color.rgb(145, 180, 255), background: footer_bg })
         v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
         v.span("kitty:$kitty_str", tui.Style { foreground: tui.Color.rgb(255, 196, 90), background: footer_bg })
     }

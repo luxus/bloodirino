@@ -79,24 +79,25 @@ pub fn normalize_and_validate_cdn_url(base_url: str, file_name: str) -> str fail
 priv fn file_priority(name: str, format: str, emote_scale: u8) -> u64 {
     let low_name: str = ascii_lower_copy(name)
     let low_fmt: str = ascii_lower_copy(format)
+    // Prefer PNG > GIF > WebP so animated 7TV emotes decode cleanly with full alpha via GIF.
     if emote_scale >= 2 {
         if low_name == "2x.png" { return 100 }
-        if low_name == "1x.png" { return 90 }
-        if low_name == "2x.webp" { return 80 }
-        if low_name == "1x.webp" { return 70 }
-        if low_name == "2x.gif" { return 60 }
-        if low_name == "1x.gif" { return 50 }
+        if low_name == "1x.png" { return 95 }
+        if low_name == "2x.gif" { return 90 }
+        if low_name == "1x.gif" { return 85 }
+        if low_name == "2x.webp" { return 70 }
+        if low_name == "1x.webp" { return 65 }
     } else {
         if low_name == "1x.png" { return 100 }
-        if low_name == "2x.png" { return 90 }
-        if low_name == "1x.webp" { return 80 }
-        if low_name == "2x.webp" { return 70 }
-        if low_name == "1x.gif" { return 60 }
-        if low_name == "2x.gif" { return 50 }
+        if low_name == "2x.png" { return 95 }
+        if low_name == "1x.gif" { return 90 }
+        if low_name == "2x.gif" { return 85 }
+        if low_name == "1x.webp" { return 70 }
+        if low_name == "2x.webp" { return 65 }
     }
     if low_fmt == "png" { return 30 }
-    if low_fmt == "webp" { return 20 }
-    if low_fmt == "gif" { return 10 }
+    if low_fmt == "gif" { return 20 }
+    if low_fmt == "webp" { return 10 }
     0
 }
 
