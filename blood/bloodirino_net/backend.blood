@@ -1,0 +1,400 @@
+namespace bloodirino_net
+
+/// Validates a Twitch OAuth token using live HTTPS (`http.DnsLookup` + `http.Client.Live`).
+pub fn validate_token_live(
+    token: str,
+) -> bloodirino_core.AuthCredentials
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        validate_token(token)?
+    }
+}
+
+/// Starts Twitch OAuth Device Code Flow using live HTTPS.
+pub fn start_device_flow_live(
+    client_id: str,
+) -> DeviceCodeResponse
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        start_device_flow(client_id)?
+    }
+}
+
+/// Polls Twitch's OAuth Device Code token endpoint once using live HTTPS.
+pub fn poll_device_token_live(
+    client_id: str,
+    device_code: str,
+) -> DevicePollResult
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        poll_device_token(client_id, device_code)?
+    }
+}
+
+priv fn emit_event(evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>, move ev: bloodirino_core.BackendEvent) {
+    let _ = evt_tx.try_send(move ev)
+}
+
+priv fn emit_notice(evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>, move channel: Option<str>, move text: str) {
+    emit_event(evt_tx, .SystemNotice { channel, text })
+}
+
+priv fn connect_twitch_ws(
+    nick: str,
+    token: Option<str>,
+    channels: [str],
+) -> Option<TwitchIrcWs>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.DnsLookup } {
+        let ws_opt: Option<TwitchIrcWs> = match (try TwitchIrcWs.connect_twitch(nick, token, 10000)) {
+            .Ok(w) => .Some(w)
+            .Err(_) => .None
+        }
+        match move ws_opt {
+            .Some(w) => {
+                for i in 0..channels.len() {
+                    if (try w.join(channels[i], 5000)) is .Err(_) {
+                        w.close(1000)
+                        return .None
+                    }
+                }
+                .Some(w)
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn close_ws_opt(move ws_opt: Option<TwitchIrcWs>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ws_opt {
+        .Some(w) => w.close(1000)
+        .None => {}
+    }
+}
+
+priv fn handle_irc_line(
+    line: str,
+    evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
+    mut ws: TwitchIrcWs,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(cmd) = bloodirino_core.parse_irc_command(line) else { return false }
+    match cmd {
+        .Ping { payload } => {
+            (try ws.send_pong(payload, 5000)).is_err()
+        }
+        .Reconnect => true
+        .Join { channel, .. } => {
+            emit_event(evt_tx, .ChannelJoined { channel: channel.clone() })
+            false
+        }
+        .RoomState { channel, room_id, .. } => {
+            if room_id is .Some(rid) && !rid.is_empty() {
+                emit_event(evt_tx, .ChannelRoomId { channel: channel.clone(), room_id: rid.clone() })
+            }
+            false
+        }
+        .PrivMsg { .. } | .Notice { .. } | .UserNotice { .. } => {
+            if bloodirino_core.irc_command_to_chat_message(move cmd) is .Some(msg) {
+                emit_event(evt_tx, .MessageReceived(msg))
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Runs the long-lived Twitch WSS IRC + 7TV v3 + emote decoder + OAuth backend worker loop.
+///
+/// Designed to run inside `std.tasks.fork` on `PoolTasks` so both `bloodirino_tui` and a future
+/// `bloodirino_gui` can reuse this exact worker over `BackendCmd`/`BackendEvent` channels.
+pub fn run_backend_worker(
+    cmd_rx: std.sync.Channel<bloodirino_core.BackendCmd>,
+    evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
+    initial_auth: Option<bloodirino_core.AuthCredentials>,
+    initial_channels: Vec<str>,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let now_seed: u64 = std.sys.Clock.now()
+        let anon_nick = generate_anon_nick(now_seed)
+        let auth: Option<bloodirino_core.AuthCredentials> = initial_auth.clone()
+        let nick = match auth {
+            .Some(c) => c.login.clone()
+            .None => anon_nick.clone()
+        }
+        let channels: Vec<str> = []
+        for i in 0..initial_channels.len() {
+            channels.push(bloodirino_core.normalize_channel(initial_channels[i]))
+        }
+
+        // Load global 7TV emotes once on startup.
+        match (try fetch_global_emotes()) {
+            .Ok(emotes) => {
+                emit_event(evt_tx, .GlobalEmotesLoaded { emotes })
+            }
+            .Err(err) => {
+                emit_notice(evt_tx, .None, "7TV global emotes unavailable: $err")
+            }
+        }
+
+        let ws_opt: Option<TwitchIrcWs> = .None
+        let want_connect = true
+        let running = true
+        let backoff_ms: u64 = 1000
+        let cmds: Vec<bloodirino_core.BackendCmd> = Vec.with_capacity(16)
+        let pending_client_id: str = ""
+        let pending_device_code: str = ""
+        let pending_next_ms: u64 = 0
+        let has_pending_device = false
+
+        while running {
+            cmds.clear()
+            let drained = cmd_rx.drain(mut cmds)
+            for i in 0..drained {
+                match cmds[i].clone() {
+                    .Connect => {
+                        want_connect = true
+                    }
+                    .JoinChannel(ch) => {
+                        let norm = bloodirino_core.normalize_channel(ch)
+                        let found = false
+                        for j in 0..channels.len() {
+                            if channels[j] == norm { found = true }
+                        }
+                        if !found { channels.push(norm.clone()) }
+                        match move ws_opt {
+                            .Some(w) => {
+                                if (try w.join(norm, 5000)) is .Err(err) {
+                                    emit_notice(evt_tx, .Some(norm), "Join failed: $err")
+                                }
+                                ws_opt = .Some(w)
+                            }
+                            .None => { ws_opt = .None }
+                        }
+                    }
+                    .PartChannel(ch) => {
+                        let norm = bloodirino_core.normalize_channel(ch)
+                        let kept: Vec<str> = []
+                        for j in 0..channels.len() {
+                            if channels[j] != norm { kept.push(channels[j].clone()) }
+                        }
+                        channels = kept
+                        match move ws_opt {
+                            .Some(w) => {
+                                if (try w.part(norm, 5000)) is .Err(err) {
+                                    emit_notice(evt_tx, .Some(norm), "Part failed: $err")
+                                }
+                                ws_opt = .Some(w)
+                            }
+                            .None => { ws_opt = .None }
+                        }
+                    }
+                    .SendMessage { channel, text } => {
+                        if auth is .None {
+                            emit_notice(evt_tx, .Some(channel), "Anonymous mode: run /login or bloodirino auth to send messages.")
+                        } else {
+                            match move ws_opt {
+                                .Some(w) => {
+                                    if (try w.send_privmsg(channel, text, 5000)) is .Err(err) {
+                                        emit_notice(evt_tx, .Some(channel), "Send failed: $err")
+                                    }
+                                    ws_opt = .Some(w)
+                                }
+                                .None => {
+                                    ws_opt = .None
+                                    emit_notice(evt_tx, .Some(channel), "Not connected to Twitch IRC.")
+                                }
+                            }
+                        }
+                    }
+                    .StartDeviceLogin { client_id } => {
+                        match (try start_device_flow(client_id)) {
+                            .Ok(resp) => {
+                                emit_event(evt_tx, .AuthUpdated(.DeviceCodePending {
+                                    user_code: resp.user_code.clone(),
+                                    verification_uri: resp.verification_uri.clone(),
+                                    expires_in: resp.expires_in,
+                                }))
+                                let interval_ms = if resp.interval > 0 { resp.interval * 1000 } else { 5000 }
+                                let now_ms = std.sys.Clock.now() / 1000000
+                                pending_client_id = client_id
+                                pending_device_code = resp.device_code
+                                pending_next_ms = now_ms + interval_ms
+                                has_pending_device = true
+                            }
+                            .Err(err) => {
+                                emit_event(evt_tx, .AuthUpdated(.Error("Device login failed: $err")))
+                            }
+                        }
+                    }
+                    .LoginWithToken(tok) => {
+                        match (try validate_token(tok)) {
+                            .Ok(creds) => {
+                                nick = creds.login.clone()
+                                emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                                    login: creds.login.clone(),
+                                    user_id: creds.user_id.clone(),
+                                }))
+                                auth = .Some(creds)
+                                close_ws_opt(move ws_opt)
+                                ws_opt = .None
+                                want_connect = true
+                            }
+                            .Err(err) => {
+                                emit_event(evt_tx, .AuthUpdated(.Error("Token validation failed: $err")))
+                            }
+                        }
+                    }
+                    .Logout => {
+                        auth = .None
+                        nick = anon_nick.clone()
+                        has_pending_device = false
+                        emit_event(evt_tx, .AuthUpdated(.Anonymous { nick: nick.clone() }))
+                        close_ws_opt(move ws_opt)
+                        ws_opt = .None
+                        want_connect = true
+                    }
+                    .LoadChannelEmotes { channel, room_id } => {
+                        match (try fetch_channel_emotes(room_id)) {
+                            .Ok(emotes) => {
+                                emit_event(evt_tx, .ChannelEmotesLoaded { channel, emotes })
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .FetchEmoteImage { emote } => {
+                        let eid = emote.id.clone()
+                        match (try fetch_emote_image(emote)) {
+                            .Ok(decoded) => {
+                                emit_event(evt_tx, .EmoteImageReady(decoded))
+                            }
+                            .Err(err) => {
+                                emit_event(evt_tx, .EmoteImageFailed { id: eid, error: "$err" })
+                            }
+                        }
+                    }
+                    .Shutdown => {
+                        running = false
+                    }
+                }
+            }
+            if !running { break }
+
+            // Poll pending Twitch Device Code authorization if active.
+            if has_pending_device {
+                let now_ms = std.sys.Clock.now() / 1000000
+                if now_ms >= pending_next_ms {
+                    match (try poll_device_token(pending_client_id, pending_device_code)) {
+                        .Ok(.Pending) => {
+                            pending_next_ms = now_ms + 5000
+                        }
+                        .Ok(.SlowDown) => {
+                            pending_next_ms = now_ms + 10000
+                        }
+                        .Ok(.Expired) => {
+                            has_pending_device = false
+                            emit_event(evt_tx, .AuthUpdated(.Error("Device code expired")))
+                        }
+                        .Ok(.Denied) => {
+                            has_pending_device = false
+                            emit_event(evt_tx, .AuthUpdated(.Error("Device login denied")))
+                        }
+                        .Ok(.Authorized { access_token, .. }) => {
+                            has_pending_device = false
+                            match (try validate_token(access_token)) {
+                                .Ok(creds) => {
+                                    nick = creds.login.clone()
+                                    emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                                        login: creds.login.clone(),
+                                        user_id: creds.user_id.clone(),
+                                    }))
+                                    auth = .Some(creds)
+                                    close_ws_opt(move ws_opt)
+                                    ws_opt = .None
+                                    want_connect = true
+                                }
+                                .Err(err) => {
+                                    emit_event(evt_tx, .AuthUpdated(.Error("Token validation failed: $err")))
+                                }
+                            }
+                        }
+                        .Err(err) => {
+                            has_pending_device = false
+                            emit_event(evt_tx, .AuthUpdated(.Error("Device poll failed: $err")))
+                        }
+                    }
+                }
+            }
+
+            if want_connect && ws_opt is .None {
+                want_connect = false
+                let tok_opt: Option<str> = match auth {
+                    .Some(c) => .Some(c.access_token.clone())
+                    .None => .None
+                }
+                let is_authed = tok_opt.is_some()
+                match connect_twitch_ws(nick, tok_opt, channels.view_of()) {
+                    .Some(w) => {
+                        close_ws_opt(move ws_opt)
+                        ws_opt = .Some(w)
+                        backoff_ms = 1000
+                        emit_event(evt_tx, .Connected { nick: nick.clone(), authenticated: is_authed })
+                    }
+                    .None => {
+                        emit_event(evt_tx, .Disconnected { reason: "Failed to connect to Twitch IRC; retrying" })
+                        if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
+                            running = false
+                        } else {
+                            backoff_ms = if backoff_ms < 30000 { backoff_ms * 2 } else { 30000 }
+                            want_connect = true
+                        }
+                    }
+                }
+            }
+
+            if !running { continue }
+
+            let reconnect_now = false
+            match move ws_opt {
+                .Some(w) => {
+                    match (try w.poll_lines(50)) {
+                        .Ok(lines) => {
+                            for li in 0..lines.len() {
+                                if handle_irc_line(lines[li], evt_tx, mut w) {
+                                    reconnect_now = true
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            reconnect_now = true
+                        }
+                    }
+                    ws_opt = .Some(w)
+                }
+                .None => {
+                    ws_opt = .None
+                    if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) {
+                        running = false
+                    }
+                }
+            }
+
+            if reconnect_now {
+                close_ws_opt(move ws_opt)
+                ws_opt = .None
+                emit_event(evt_tx, .Disconnected { reason: "Twitch IRC disconnected; reconnecting" })
+                if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
+                    running = false
+                } else {
+                    backoff_ms = if backoff_ms < 30000 { backoff_ms * 2 } else { 30000 }
+                    want_connect = true
+                }
+            }
+        }
+
+        close_ws_opt(move ws_opt)
+    }
+}

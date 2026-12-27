@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  BLOOD_LINUX_SHA256: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+
+jobs:
+  linux:
+    name: Linux (check, lint, test, guards, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${BLOOD_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Check and lint
+        working-directory: blood
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint bloodirino_core bloodirino_platform bloodirino_kitty bloodirino_net bloodirino_tui bloodirino_tool
+
+      - name: Run Blood tests
+        working-directory: blood
+        run: BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood test
+
+      - name: Build and run guardrails
+        run: |
+          mkdir -p blood/target
+          (cd blood && BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build bloodirino_tool.main -o target/bloodirino-tool)
+          ./blood/target/bloodirino-tool guards .
+
+      - name: Build bloodirino TUI
+        working-directory: blood
+        run: |
+          mkdir -p target
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build bloodirino_tui.main -o target/bloodirino
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodirino-linux-x86_64
+          path: |
+            blood/target/bloodirino
+          if-no-files-found: error

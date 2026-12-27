@@ -1,0 +1,812 @@
+namespace bloodirino_core
+
+/// Native Twitch emote ID and inclusive Unicode scalar range from the `emotes` tag.
+@derive(Eq, Show)
+pub struct TwitchEmoteRange {
+    pub id: str
+    pub start: u64
+    pub end: u64
+}
+
+/// Parsed, typed Twitch IRCv3 command payload.
+@derive(Eq, Show)
+pub enum IrcCommand {
+    Welcome { nick: str }
+    Ping { payload: str }
+    Reconnect
+    Join { channel: str, user: str }
+    Part { channel: str, user: str }
+    RoomState { channel: str, room_id: Option<str> }
+    UserState {
+        channel: str
+        display_name: Option<str>
+        color: Option<Rgb>
+        badges: Vec<Badge>
+    }
+    PrivMsg {
+        id: str
+        channel: str
+        user: str
+        display_name: str
+        color: Option<Rgb>
+        badges: Vec<Badge>
+        emotes: Vec<TwitchEmoteRange>
+        timestamp_ms: u64
+        text: str
+        is_action: bool
+    }
+    Notice {
+        id: str
+        channel: str
+        msg_id: Option<str>
+        timestamp_ms: u64
+        text: str
+    }
+    UserNotice {
+        id: str
+        channel: str
+        user: str
+        display_name: str
+        color: Option<Rgb>
+        badges: Vec<Badge>
+        emotes: Vec<TwitchEmoteRange>
+        timestamp_ms: u64
+        system_msg: str
+        text: str
+    }
+    ClearChat {
+        channel: str
+        target_user: Option<str>
+        ban_duration_s: Option<u64>
+        timestamp_ms: u64
+    }
+    ClearMsg {
+        channel: str
+        target_msg_id: Option<str>
+        login: Option<str>
+        timestamp_ms: u64
+    }
+    Other { raw_command: str }
+}
+
+/// Full parsed IRCv3 frame retaining raw tags, prefix, params, trailing text, and typed command.
+pub struct IrcMessage {
+    pub tags: Map<str, str>
+    pub prefix: Option<str>
+    pub raw_command: str
+    pub params: Vec<str>
+    pub trailing: Option<str>
+    pub command: IrcCommand
+}
+
+/// Deterministic Chatterino2 / Twitch default username color palette (15 entries).
+pub fn default_user_color(username: str) -> Rgb {
+    let b: [u8] = username
+    let h: u64 = fnv1a_lower_bytes(b)
+    let idx = h % 15
+    match idx {
+        0 => Rgb { r: 255, g: 0, b: 0 }
+        1 => Rgb { r: 0, g: 0, b: 255 }
+        2 => Rgb { r: 0, g: 128, b: 0 }
+        3 => Rgb { r: 178, g: 34, b: 34 }
+        4 => Rgb { r: 255, g: 127, b: 80 }
+        5 => Rgb { r: 154, g: 205, b: 50 }
+        6 => Rgb { r: 255, g: 69, b: 0 }
+        7 => Rgb { r: 46, g: 139, b: 87 }
+        8 => Rgb { r: 218, g: 165, b: 32 }
+        9 => Rgb { r: 210, g: 105, b: 30 }
+        10 => Rgb { r: 95, g: 158, b: 160 }
+        11 => Rgb { r: 30, g: 144, b: 255 }
+        12 => Rgb { r: 255, g: 105, b: 180 }
+        13 => Rgb { r: 138, g: 43, b: 226 }
+        _ => Rgb { r: 0, g: 255, b: 127 }
+    }
+}
+
+/// Returns `tag_color` when present, otherwise the deterministic default color for `username`.
+pub fn resolve_user_color(tag_color: Option<Rgb>, username: str) -> Rgb {
+    match tag_color {
+        .Some(c) => c
+        .None => default_user_color(username)
+    }
+}
+
+/// Parses `#RRGGBB` into `Rgb` without heap allocation.
+pub fn parse_hex_color(s: str) -> Option<Rgb> {
+    let b: [u8] = s
+    if b.len() != 7 || b[0] != '#' {
+        return .None
+    }
+    let r_hi = hex_nibble(b[1])
+    let r_lo = hex_nibble(b[2])
+    let g_hi = hex_nibble(b[3])
+    let g_lo = hex_nibble(b[4])
+    let b_hi = hex_nibble(b[5])
+    let b_lo = hex_nibble(b[6])
+    if r_hi < 0 || r_lo < 0 || g_hi < 0 || g_lo < 0 || b_hi < 0 || b_lo < 0 {
+        return .None
+    }
+    let r = (r_hi * 16 + r_lo).to_u8()
+    let g = (g_hi * 16 + g_lo).to_u8()
+    let bl = (b_hi * 16 + b_lo).to_u8()
+    .Some(Rgb { r, g, b: bl })
+}
+
+/// Normalizes a Twitch channel name by stripping whitespace, control bytes, and leading `#`,
+/// and lowercasing ASCII letters.
+pub fn normalize_channel(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let started = false
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+            continue
+        }
+        if !started && ch == '#' {
+            continue
+        }
+        started = true
+        std.text.push_scalar(mut out, ascii_lower_byte(ch).to_u32())
+    }
+    out
+}
+
+/// Unescapes an IRCv3 tag value (`\s`, `\:`, `\\`, `\r`, `\n`).
+pub fn unescape_tag_value(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = raw.byte(i)
+        if ch == '\\' {
+            if i + 1 < n {
+                let next = raw.byte(i + 1)
+                if next == 's' {
+                    std.text.push_byte(mut out, ' ')
+                    i += 2
+                } else if next == ':' {
+                    std.text.push_byte(mut out, ';')
+                    i += 2
+                } else if next == '\\' {
+                    std.text.push_byte(mut out, '\\')
+                    i += 2
+                } else if next == 'r' {
+                    std.text.push_byte(mut out, '\r')
+                    i += 2
+                } else if next == 'n' {
+                    std.text.push_byte(mut out, '\n')
+                    i += 2
+                } else if next < 128 {
+                    std.text.push_byte(mut out, next)
+                    i += 2
+                } else {
+                    let dec = std.text.decode_char(raw, i + 1)
+                    std.text.push_char(mut out, dec.c)
+                    i += 1 + dec.len
+                }
+            } else {
+                i += 1
+            }
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Parses a Twitch `badges` tag (`broadcaster/1,moderator/1,subscriber/12`).
+pub fn parse_badges(raw: str) -> Vec<Badge> {
+    let out: Vec<Badge> = []
+    if raw.is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        if try { std.text.split_once(part, "/")? } is .Ok(pair) {
+            let name = pair.before.clone()
+            let version = pair.after.clone()
+            if !name.is_empty() {
+                out.push(Badge { name, version })
+            }
+        }
+    }
+    out
+}
+
+/// Parses a Twitch `emotes` tag (`25:0-4,12-16/1902:6-10`).
+pub fn parse_twitch_emotes(raw: str) -> Vec<TwitchEmoteRange> {
+    let out: Vec<TwitchEmoteRange> = []
+    if raw.is_empty() {
+        return out
+    }
+    let groups = raw.split("/")
+    for group in groups {
+        if group.is_empty() {
+            continue
+        }
+        let .Ok(pair) = try { std.text.split_once(group, ":")? } else {
+            continue
+        }
+        let id = pair.before.clone()
+        if id.is_empty() {
+            continue
+        }
+        let ranges_str = pair.after.clone()
+        let spans = ranges_str.split(",")
+        for span in spans {
+            if try { std.text.split_once(span, "-")? } is .Ok(bounds) {
+                let start_s = bounds.before.clone()
+                let end_s = bounds.after.clone()
+                let start_opt: Option<u64> = try { std.num.parse_u64(start_s)? }
+                let .Some(start) = start_opt else {
+                    continue
+                }
+                let end_opt: Option<u64> = try { std.num.parse_u64(end_s)? }
+                let .Some(end) = end_opt else {
+                    continue
+                }
+                if start <= end {
+                    out.push(TwitchEmoteRange { id: id.clone(), start, end })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strips CTCP `\x01ACTION ...\x01` wrapper if present. Returns `(text, is_action)`.
+pub fn parse_action_text(text: str) -> (str, bool) {
+    let prefix = "\u{0001}ACTION "
+    let n = text.len()
+    if n >= 9 && text.starts_with(prefix) && text.byte(n - 1) == 1 {
+        let inner = text[8..n - 1].clone()
+        return (inner, true)
+    }
+    (text.clone(), false)
+}
+
+/// Removes `\r`, `\n`, and `\0` to prevent IRC command injection.
+pub fn sanitize_irc_field(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Removes `\r`, `\n`, `\0`, and ASCII whitespace for single-token IRC parameters.
+pub fn sanitize_irc_token(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Formats Twitch IRCv3 capability request line.
+pub fn format_cap_req() -> str {
+    "CAP REQ :twitch.tv/membership twitch.tv/tags twitch.tv/commands\r\n"
+}
+
+/// Formats `PASS` wire line with injection sanitization.
+pub fn format_pass(token: str) -> str {
+    let safe = sanitize_irc_token(token)
+    "PASS $safe\r\n"
+}
+
+/// Formats `NICK` wire line with lowercase ASCII and injection sanitization.
+pub fn format_nick(nick: str) -> str {
+    let safe = ascii_lower_str(sanitize_irc_token(nick))
+    "NICK $safe\r\n"
+}
+
+/// Formats `JOIN #<channel>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_join(channel: str) -> str {
+    let chan = normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    "JOIN #$chan\r\n"
+}
+
+/// Formats `PART #<channel>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_part(channel: str) -> str {
+    let chan = normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    "PART #$chan\r\n"
+}
+
+/// Formats `PRIVMSG #<channel> :<text>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_privmsg(channel: str, text: str) -> str {
+    let chan = normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    let safe = sanitize_irc_field(text)
+    "PRIVMSG #$chan :$safe\r\n"
+}
+
+/// Formats `PONG :<payload>` wire line with injection sanitization.
+pub fn format_pong(payload: str) -> str {
+    let safe = sanitize_irc_field(payload)
+    "PONG :$safe\r\n"
+}
+
+/// Parses one raw IRCv3 line into an `IrcMessage`.
+pub fn parse_irc_line(line: str) -> Option<IrcMessage> {
+    let clean = strip_crlf(line)
+    if clean.is_empty() {
+        return .None
+    }
+    let pos: u64 = 0
+    let n = clean.len()
+    let tags: Map<str, str> = Map.new()
+
+    if pos < n && clean.byte(pos) == '@' {
+        let tag_end = find_space_from(clean, pos + 1)
+        let tag_section = clean[pos + 1..tag_end].clone()
+        parse_tags_into(tag_section, mut tags)
+        pos = skip_spaces(clean, tag_end)
+    }
+
+    let prefix: Option<str> = .None
+    if pos < n && clean.byte(pos) == ':' {
+        let pref_end = find_space_from(clean, pos + 1)
+        prefix = .Some(clean[pos + 1..pref_end].clone())
+        pos = skip_spaces(clean, pref_end)
+    }
+
+    if pos >= n {
+        return .None
+    }
+
+    let cmd_end = find_space_from(clean, pos)
+    let raw_command = clean[pos..cmd_end].clone()
+    if raw_command.is_empty() {
+        return .None
+    }
+    pos = skip_spaces(clean, cmd_end)
+
+    let params: Vec<str> = []
+    let trailing: Option<str> = .None
+    while pos < n {
+        if clean.byte(pos) == ':' {
+            trailing = .Some(clean[pos + 1..n].clone())
+            break
+        }
+        let p_end = find_space_from(clean, pos)
+        if p_end > pos {
+            params.push(clean[pos..p_end].clone())
+        }
+        pos = skip_spaces(clean, p_end)
+    }
+
+    let command = decode_irc_command(raw_command, tags, prefix, params, trailing)
+    .Some(IrcMessage {
+        tags,
+        prefix,
+        raw_command,
+        params,
+        trailing,
+        command,
+    })
+}
+
+/// Convenience helper returning only the typed `IrcCommand` from a raw IRCv3 line.
+pub fn parse_irc_command(line: str) -> Option<IrcCommand> {
+    if parse_irc_line(line) is .Some(msg) {
+        return .Some(msg.command)
+    }
+    .None
+}
+
+/// Converts a `PrivMsg` or `UserNotice` command into a normalized `ChatMessage`.
+pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> {
+    match move cmd {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes: _, timestamp_ms, text, is_action } => {
+            let kind = if is_action { MessageKind.Action } else { MessageKind.Chat }
+            .Some(ChatMessage {
+                id,
+                channel,
+                timestamp_ms,
+                author: user,
+                display_name,
+                color,
+                badges,
+                raw_text: text,
+                segments: [],
+                kind,
+                deleted: false,
+                is_mention: false,
+            })
+        }
+        .UserNotice { id, channel, user, display_name, color, badges, emotes: _, timestamp_ms, system_msg, text } => {
+            let body = if text.is_empty() {
+                system_msg
+            } else if system_msg.is_empty() {
+                text
+            } else {
+                "$system_msg: $text"
+            }
+            .Some(ChatMessage {
+                id,
+                channel,
+                timestamp_ms,
+                author: user,
+                display_name,
+                color,
+                badges,
+                raw_text: body,
+                segments: [],
+                kind: .UserNotice,
+                deleted: false,
+                is_mention: false,
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn decode_irc_command(
+    raw_command: str
+    tags: Map<str, str>
+    prefix: Option<str>
+    params: [str]
+    trailing: Option<str>
+) -> IrcCommand {
+    let cmd = ascii_upper_str(raw_command)
+    let trail = trailing_or_empty(trailing)
+    let first_param = if params.len() > 0 { params[0].clone() } else { "" }
+
+    if cmd == "001" {
+        return .Welcome { nick: first_param }
+    }
+    if cmd == "PING" {
+        let payload = if !trail.is_empty() { trail } else { first_param }
+        return .Ping { payload }
+    }
+    if cmd == "RECONNECT" {
+        return .Reconnect
+    }
+    if cmd == "JOIN" {
+        return .Join { channel: normalize_channel(first_param), user: extract_prefix_nick(prefix) }
+    }
+    if cmd == "PART" {
+        return .Part { channel: normalize_channel(first_param), user: extract_prefix_nick(prefix) }
+    }
+    if cmd == "ROOMSTATE" {
+        let room_id = tag_non_empty(tags, "room-id")
+        return .RoomState { channel: normalize_channel(first_param), room_id }
+    }
+    if cmd == "USERSTATE" {
+        let display_name = tag_non_empty(tags, "display-name")
+        let color: Option<Rgb> = match tags.get_view("color") {
+            .Some(c) => parse_hex_color(c.to_owned())
+            .None => .None
+        }
+        let badges = parse_badges(tag_or_empty(tags, "badges"))
+        return .UserState { channel: normalize_channel(first_param), display_name, color, badges }
+    }
+    if cmd == "PRIVMSG" {
+        let user = extract_prefix_nick(prefix)
+        let dn = match tag_non_empty(tags, "display-name") {
+            .Some(d) => d
+            .None => user.clone()
+        }
+        let color: Option<Rgb> = match tags.get_view("color") {
+            .Some(c) => parse_hex_color(c.to_owned())
+            .None => .None
+        }
+        let badges = parse_badges(tag_or_empty(tags, "badges"))
+        let emotes = parse_twitch_emotes(tag_or_empty(tags, "emotes"))
+        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        let id = tag_or_empty(tags, "id")
+        let (text, is_action) = parse_action_text(trail)
+        return .PrivMsg {
+            id,
+            channel: normalize_channel(first_param),
+            user,
+            display_name: dn,
+            color,
+            badges,
+            emotes,
+            timestamp_ms,
+            text,
+            is_action,
+        }
+    }
+    if cmd == "NOTICE" {
+        let id = tag_or_empty(tags, "id")
+        let msg_id = tag_non_empty(tags, "msg-id")
+        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        return .Notice {
+            id,
+            channel: normalize_channel(first_param),
+            msg_id,
+            timestamp_ms,
+            text: trail,
+        }
+    }
+    if cmd == "USERNOTICE" {
+        let user = match tag_non_empty(tags, "login") {
+            .Some(l) => ascii_lower_str(l)
+            .None => extract_prefix_nick(prefix)
+        }
+        let dn = match tag_non_empty(tags, "display-name") {
+            .Some(d) => d
+            .None => user.clone()
+        }
+        let color: Option<Rgb> = match tags.get_view("color") {
+            .Some(c) => parse_hex_color(c.to_owned())
+            .None => .None
+        }
+        let badges = parse_badges(tag_or_empty(tags, "badges"))
+        let emotes = parse_twitch_emotes(tag_or_empty(tags, "emotes"))
+        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        let id = tag_or_empty(tags, "id")
+        let system_msg = tag_or_empty(tags, "system-msg")
+        return .UserNotice {
+            id,
+            channel: normalize_channel(first_param),
+            user,
+            display_name: dn,
+            color,
+            badges,
+            emotes,
+            timestamp_ms,
+            system_msg,
+            text: trail,
+        }
+    }
+    if cmd == "CLEARCHAT" {
+        let target_user: Option<str> = if !trail.is_empty() {
+            .Some(ascii_lower_str(trail))
+        } else {
+            .None
+        }
+        let ban_duration_s: Option<u64> = match tags.get_view("ban-duration") {
+            .Some(d) => try { std.num.parse_u64(d.to_owned())? }
+            .None => .None
+        }
+        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        return .ClearChat {
+            channel: normalize_channel(first_param),
+            target_user,
+            ban_duration_s,
+            timestamp_ms,
+        }
+    }
+    if cmd == "CLEARMSG" {
+        let target_msg_id = tag_non_empty(tags, "target-msg-id")
+        let login: Option<str> = match tag_non_empty(tags, "login") {
+            .Some(l) => .Some(ascii_lower_str(l))
+            .None => .None
+        }
+        let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
+        return .ClearMsg {
+            channel: normalize_channel(first_param),
+            target_msg_id,
+            login,
+            timestamp_ms,
+        }
+    }
+    .Other { raw_command: raw_command.clone() }
+}
+
+priv fn parse_tags_into(section: str, mut tags: Map<str, str>) {
+    if section.is_empty() {
+        return
+    }
+    let items = section.split(";")
+    for item in items {
+        if item.is_empty() {
+            continue
+        }
+        if try { std.text.split_once(item, "=")? } is .Ok(pair) {
+            let key = pair.before.clone()
+            let val = unescape_tag_value(pair.after)
+            if !key.is_empty() {
+                tags.insert(move key, move val)
+            }
+        } else {
+            tags.insert(item.clone(), "")
+        }
+    }
+}
+
+priv fn tag_or_empty(tags: Map<str, str>, key: str) -> str {
+    match tags.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+priv fn tag_non_empty(tags: Map<str, str>, key: str) -> Option<str> {
+    match tags.get_view(key) {
+        .Some(v) => {
+            if v.is_empty() {
+                .None
+            } else {
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_tag_u64(tags: Map<str, str>, key: str) -> u64 {
+    match tags.get_view(key) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(v.to_owned())? }
+            match parsed {
+                .Some(n) => n
+                .None => 0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn trailing_or_empty(t: Option<str>) -> str {
+    match t {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+priv fn extract_prefix_nick(prefix: Option<str>) -> str {
+    let p = match prefix {
+        .Some(v) => v
+        .None => return ""
+    }
+    if try { std.text.split_once(p, "!")? } is .Ok(pair) {
+        return ascii_lower_str(pair.before)
+    }
+    if try { std.text.split_once(p, "@")? } is .Ok(pair) {
+        return ascii_lower_str(pair.before)
+    }
+    ascii_lower_str(p)
+}
+
+priv fn strip_crlf(line: str) -> str {
+    let end = line.len()
+    while end > 0 {
+        let ch = line.byte(end - 1)
+        if ch == '\r' || ch == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == line.len() {
+        return line.clone()
+    }
+    line[0..end].clone()
+}
+
+priv fn find_space_from(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && s.byte(i) != ' ' {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && s.byte(i) == ' ' {
+        i += 1
+    }
+    i
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 128 {
+            if ch >= 'A' && ch <= 'Z' {
+                std.text.push_byte(mut out, ch + 32)
+            } else {
+                std.text.push_byte(mut out, ch)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 128 {
+            if ch >= 'a' && ch <= 'z' {
+                std.text.push_byte(mut out, ch - 32)
+            } else {
+                std.text.push_byte(mut out, ch)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv1a_lower_bytes(b: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0..b.len() {
+        let ch = ascii_lower_byte(b[i]).to_u64()
+        hash = (hash ^ ch) * 0x100000001b3u64
+    }
+    hash
+}

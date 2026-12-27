@@ -1,0 +1,395 @@
+namespace bloodirino_platform
+
+/// Maximum size accepted when loading `config.json` (256 KiB).
+pub const MAX_CONFIG_BYTES: u64 = 262144
+
+/// Maximum size accepted when loading `auth.json` (64 KiB).
+pub const MAX_AUTH_BYTES: u64 = 65536
+
+/// Errors produced when reading, writing, or parsing persisted state.
+@derive(Eq, Show)
+pub enum StorageError {
+    Io(str)
+    Parse(str)
+    TooLarge
+}
+
+/// Environment variable overrides applied on top of persisted configuration and auth.
+@derive(Eq, Show)
+pub struct EnvOverrides {
+    pub twitch_token: Option<str>
+    pub twitch_user: Option<str>
+    pub twitch_client_id: Option<str>
+    pub channels: Option<Vec<str>>
+}
+
+/// Low-level C bindings to `fs_private.c` for `0700` directories and `0600` atomic files.
+pub shareable extern service PrivateFsSys {
+    fn mkdir_private(path: std.ffi.CStr) -> i32 = "bloodirino_platform_fs_mkdir_private"
+    fn read_private(path: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "bloodirino_platform_fs_read_private"
+    fn write_atomic_private(
+        dir_path: std.ffi.CStr,
+        file_path: std.ffi.CStr,
+        data: [u8],
+    ) -> i32 = "bloodirino_platform_fs_write_atomic_private"
+}
+
+/// Ensures `path` and its parents exist as private directories (mode `0700`).
+pub fn ensure_private_dir(path: str) needs { PrivateFsSys } fails { StorageError } {
+    provide { std.mem.Arena } {
+        let c_path: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail .Io("path contains NUL byte"),
+        }
+        if PrivateFsSys.mkdir_private(c_path) != 0 {
+            fail .Io("mkdir_private failed")
+        }
+    }
+}
+
+/// Writes `bytes` atomically to `file_path` inside `dir_path` with mode `0600` and dir mode `0700`.
+pub fn write_private_bytes(dir_path: str, file_path: str, bytes: [u8]) needs { PrivateFsSys } fails { StorageError } {
+    provide { std.mem.Arena } {
+        let c_dir: std.ffi.CStr = try { std.ffi.CStr.from_str(dir_path)? } catch {
+            std.Malformed { .. } => fail .Io("dir_path contains NUL byte"),
+        }
+        let c_file: std.ffi.CStr = try { std.ffi.CStr.from_str(file_path)? } catch {
+            std.Malformed { .. } => fail .Io("file_path contains NUL byte"),
+        }
+        let rc: i32 = PrivateFsSys.write_atomic_private(c_dir, c_file, bytes)
+        if rc != 0 {
+            fail .Io("write_atomic_private failed")
+        }
+    }
+}
+
+/// Reads a private regular file (refusing symlinks) up to `max_len` bytes.
+/// Returns `.None` when the file does not exist or is empty.
+pub fn read_private_bytes(file_path: str, max_len: u64) -> Option<Vec<u8>> needs { PrivateFsSys } fails { StorageError } {
+    if max_len == 0 || max_len > 2147483647 {
+        fail .Io("invalid max_len")
+    }
+    provide { std.mem.Arena } {
+        let c_path: std.ffi.CStr = try { std.ffi.CStr.from_str(file_path)? } catch {
+            std.Malformed { .. } => fail .Io("file_path contains NUL byte"),
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(max_len, 0)
+        let n: i32 = PrivateFsSys.read_private(
+            c_path,
+            mut buf.items.slice_mut(0, max_len),
+        )
+        if n == -2 {
+            fail .TooLarge
+        }
+        if n < 0 {
+            fail .Io("read_private failed")
+        }
+        if n == 0 {
+            return .None
+        }
+        .Some(buf.slice(0, n.to_u64()))
+    }
+}
+
+priv fn kitty_mode_to_str(mode: bloodirino_core.KittyMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .Direct => "direct",
+        .Unicode => "unicode",
+        .Off => "off",
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn parse_kitty_mode(s: str) -> bloodirino_core.KittyMode fails { StorageError } {
+    let low: str = ascii_lower_str(s.trim())
+    if low == "auto" {
+        return .Auto
+    }
+    if low == "direct" {
+        return .Direct
+    }
+    if low == "unicode" {
+        return .Unicode
+    }
+    if low == "off" {
+        return .Off
+    }
+    fail .Parse("invalid kitty_mode")
+}
+
+priv fn parse_str_array(arr: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `AppConfig` as JSON text.
+pub fn encode_config_json(cfg: bloodirino_core.AppConfig) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("channels")
+    w.begin_array()
+    for ch in cfg.channels {
+        w.str(ch)
+    }
+    w.end_array()
+    w.field_str("kitty_mode", kitty_mode_to_str(cfg.kitty_mode))
+    w.field_u64("emote_scale", cfg.emote_scale.to_u64())
+    w.field_str("twitch_client_id", cfg.twitch_client_id)
+    w.field_u64("max_scrollback", cfg.max_scrollback)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `AppConfig` from JSON text, filling omitted optional fields from `default_config()`.
+pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { StorageError } {
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid config JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("config JSON must be an object")
+    }
+    let def: bloodirino_core.AppConfig = default_config()
+    let channels: Vec<str> = match v.get_view("channels") {
+        .Some(cv) => {
+            if !cv.is_array() {
+                fail .Parse("channels must be an array")
+            }
+            parse_str_array(cv)
+        },
+        .None => def.channels,
+    }
+    let kitty_mode: bloodirino_core.KittyMode = match v.get_view("kitty_mode") {
+        .Some(kv) => {
+            let .Some(s) = kv.as_str() else { fail .Parse("kitty_mode must be a string") }
+            parse_kitty_mode(s)?
+        },
+        .None => def.kitty_mode,
+    }
+    let emote_scale: u8 = match v.get_view("emote_scale") {
+        .Some(ev) => {
+            let .Some(n) = ev.as_u64() else { fail .Parse("emote_scale must be an integer") }
+            if n < 1 || n > 4 {
+                fail .Parse("emote_scale must be between 1 and 4")
+            }
+            n.to_u8()
+        },
+        .None => def.emote_scale,
+    }
+    let twitch_client_id: str = match v.get_view("twitch_client_id") {
+        .Some(cv) => {
+            let .Some(s) = cv.as_str() else { fail .Parse("twitch_client_id must be a string") }
+            s
+        },
+        .None => def.twitch_client_id,
+    }
+    let max_scrollback: u64 = match v.get_view("max_scrollback") {
+        .Some(mv) => {
+            let .Some(n) = mv.as_u64() else { fail .Parse("max_scrollback must be an integer") }
+            if n == 0 {
+                fail .Parse("max_scrollback must be positive")
+            }
+            n
+        },
+        .None => def.max_scrollback,
+    }
+    bloodirino_core.AppConfig {
+        channels,
+        kitty_mode,
+        emote_scale,
+        twitch_client_id,
+        max_scrollback,
+    }
+}
+
+/// Encodes `AuthCredentials` as JSON text.
+pub fn encode_auth_json(creds: bloodirino_core.AuthCredentials) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("login", creds.login)
+    w.field_str("user_id", creds.user_id)
+    w.field_str("access_token", creds.access_token)
+    w.key("scopes")
+    w.begin_array()
+    for s in creds.scopes {
+        w.str(s)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `AuthCredentials` from JSON text.
+pub fn decode_auth_json(text: str) -> bloodirino_core.AuthCredentials fails { StorageError } {
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid auth JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("auth JSON must be an object")
+    }
+    let .Some(lv) = v.get_view("login") else { fail .Parse("missing login") }
+    let .Some(login) = lv.as_str() else { fail .Parse("login must be a string") }
+    let .Some(uv) = v.get_view("user_id") else { fail .Parse("missing user_id") }
+    let .Some(user_id) = uv.as_str() else { fail .Parse("user_id must be a string") }
+    let .Some(tv) = v.get_view("access_token") else { fail .Parse("missing access_token") }
+    let .Some(access_token) = tv.as_str() else { fail .Parse("access_token must be a string") }
+    let scopes: Vec<str> = match v.get_view("scopes") {
+        .Some(sv) => {
+            if !sv.is_array() {
+                fail .Parse("scopes must be an array")
+            }
+            parse_str_array(sv)
+        },
+        .None => [],
+    }
+    bloodirino_core.AuthCredentials {
+        login,
+        user_id,
+        access_token,
+        scopes,
+    }
+}
+
+/// Loads `AppConfig` from `path`, returning `default_config()` if the file does not exist.
+pub fn load_config_from(path: str) -> bloodirino_core.AppConfig needs { std.sys.Fs } fails { StorageError } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed checking config file"),
+    }
+    if !exists {
+        return default_config()
+    }
+    let raw: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed reading config file"),
+    }
+    let text: str = try { raw.into_str()? } catch {
+        std.Malformed { .. } => fail .Parse("config file is not valid UTF-8"),
+    }
+    decode_config_json(text)?
+}
+
+/// Saves `AppConfig` atomically to `file_path` inside `dir_path`.
+pub fn save_config_to(dir_path: str, file_path: str, cfg: bloodirino_core.AppConfig) needs { std.sys.Fs } fails { StorageError } {
+    try { std.sys.Fs.make_dir_all(dir_path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed creating config dir"),
+    }
+    let encoded: str = encode_config_json(cfg)
+    let raw: Vec<u8> = std.bytes.of_str(encoded)
+    try { std.sys.Fs.write_atomic(file_path, raw.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io("failed writing config file"),
+    }
+}
+
+/// Loads `AppConfig` from the XDG config path.
+pub fn load_config() -> bloodirino_core.AppConfig needs { std.sys.Env, std.sys.Fs } fails { StorageError } {
+    load_config_from(config_path())?
+}
+
+/// Saves `AppConfig` to the XDG config path.
+pub fn save_config(cfg: bloodirino_core.AppConfig) needs { std.sys.Env, std.sys.Fs } fails { StorageError } {
+    let dir: str = config_dir()
+    save_config_to(dir, std.path.join(dir, "config.json"), cfg)?
+}
+
+/// Loads `AuthCredentials` from a private file path (`O_NOFOLLOW`), returning `.None` if absent.
+pub fn load_auth_from(path: str) -> Option<bloodirino_core.AuthCredentials> needs { PrivateFsSys } fails { StorageError } {
+    let .Some(bytes) = read_private_bytes(path, MAX_AUTH_BYTES)? else {
+        return .None
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail .Parse("auth file is not valid UTF-8"),
+    }
+    .Some(decode_auth_json(text)?)
+}
+
+/// Saves `AuthCredentials` atomically with `0700` dir and `0600` file permissions.
+pub fn save_auth_to(dir_path: str, file_path: str, creds: bloodirino_core.AuthCredentials) needs { PrivateFsSys } fails { StorageError } {
+    let encoded: str = encode_auth_json(creds)
+    let raw: Vec<u8> = std.bytes.of_str(encoded)
+    write_private_bytes(dir_path, file_path, raw.view_of())?
+}
+
+/// Loads `AuthCredentials` from the XDG config path.
+pub fn load_auth() -> Option<bloodirino_core.AuthCredentials> needs { std.sys.Env, PrivateFsSys } fails { StorageError } {
+    load_auth_from(auth_path())?
+}
+
+/// Saves `AuthCredentials` to the XDG config path with mode `0600`.
+pub fn save_auth(creds: bloodirino_core.AuthCredentials) needs { std.sys.Env, PrivateFsSys } fails { StorageError } {
+    let dir: str = config_dir()
+    save_auth_to(dir, std.path.join(dir, "auth.json"), creds)?
+}
+
+priv fn parse_channels_env(raw: str) -> Vec<str> {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<str> = []
+    for p in parts {
+        let trimmed: str = p.trim()
+        let stripped: str = if trimmed.starts_with("#") {
+            trimmed[1..trimmed.len()].clone()
+        } else {
+            trimmed.clone()
+        }
+        let low: str = ascii_lower_str(stripped)
+        if !low.is_empty() {
+            out.push(low)
+        }
+    }
+    out
+}
+
+/// Reads supported `BLOODIRINO_*` environment variable overrides.
+pub fn read_env_overrides() -> EnvOverrides needs { std.sys.Env } {
+    let channels: Option<Vec<str>> = match std.sys.Env.var_non_empty("BLOODIRINO_CHANNELS") {
+        .Some(raw) => {
+            let parsed: Vec<str> = parse_channels_env(raw)
+            if parsed.is_empty() { .None } else { .Some(parsed) }
+        },
+        .None => .None,
+    }
+    EnvOverrides {
+        twitch_token: std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_TOKEN"),
+        twitch_user: std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_USER"),
+        twitch_client_id: std.sys.Env.var_non_empty("BLOODIRINO_TWITCH_CLIENT_ID"),
+        channels,
+    }
+}
+
+/// Applies `EnvOverrides` onto `cfg`, leaving non-overridden fields unchanged.
+pub fn apply_env_overrides(cfg: bloodirino_core.AppConfig, ov: EnvOverrides) -> bloodirino_core.AppConfig {
+    let channels: Vec<str> = match ov.channels {
+        .Some(c) => c.clone(),
+        .None => cfg.channels.clone(),
+    }
+    let twitch_client_id: str = match ov.twitch_client_id {
+        .Some(id) => id.clone(),
+        .None => cfg.twitch_client_id.clone(),
+    }
+    bloodirino_core.AppConfig {
+        channels,
+        kitty_mode: cfg.kitty_mode,
+        emote_scale: cfg.emote_scale,
+        twitch_client_id,
+        max_scrollback: cfg.max_scrollback,
+    }
+}

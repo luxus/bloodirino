@@ -1,0 +1,184 @@
+namespace bloodirino_tui
+
+test "tab switching clears unread and mention counters" {
+    let state = TuiState.new(.Off)
+    let t0 = state.ensure_tab("bloodirino", .Joined)
+    let t1 = state.ensure_tab("forsen", .Joined)
+    assert t0 == 0
+    assert t1 == 1
+
+    state.push_message(t1, bloodirino_core.ChatMessage {
+        id: "m1",
+        channel: "forsen",
+        timestamp_ms: 0,
+        author: "user",
+        display_name: "user",
+        color: .None,
+        badges: [],
+        raw_text: "hi",
+        segments: [.Text("hi")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: true,
+    })
+    assert state.tabs[t1].unread == 1
+    assert state.tabs[t1].mentions == 1
+
+    state.select_tab(t1)
+    assert state.active_tab == t1
+    assert state.tabs[t1].unread == 0
+    assert state.tabs[t1].mentions == 0
+
+    state.next_tab()
+    assert state.active_tab == t0
+    state.prev_tab()
+    assert state.active_tab == t1
+}
+
+test "wrap_message_lines reserves emote cells and computes relative offsets" {
+    let emotes: Map<str, TuiEmoteInfo> = Map.new()
+    emotes.insert("e_sq", TuiEmoteInfo {
+        id: "e_sq",
+        code: "KEKW",
+        width: 32,
+        height: 32,
+        decoded: true,
+        kitty_id: 7,
+    })
+    emotes.insert("e_wide", TuiEmoteInfo {
+        id: "e_wide",
+        code: "WIDE",
+        width: 64,
+        height: 32,
+        decoded: true,
+        kitty_id: 8,
+    })
+    let msg = bloodirino_core.ChatMessage {
+        id: "m1",
+        channel: "test",
+        timestamp_ms: 0,
+        author: "bob",
+        display_name: "bob",
+        color: .Some(bloodirino_core.Rgb { r: 255, g: 0, b: 0 }),
+        badges: [bloodirino_core.Badge { name: "moderator", version: "1" }],
+        raw_text: "",
+        segments: [
+            .Text("hi "),
+            .Emote { id: "e_sq", code: "KEKW", provider: .SevenTvGlobal, zero_width: false },
+            .Text(" "),
+            .Emote { id: "e_wide", code: "WIDE", provider: .SevenTvGlobal, zero_width: false },
+        ],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let lines = wrap_message_lines(msg, 80, emotes, .Direct)
+    assert lines.len() == 1
+    assert lines[0].emotes.len() == 2
+    assert lines[0].emotes[0].cols == 2
+    assert lines[0].emotes[1].cols == 4
+    // "00:00 [M] bob: hi " = 6 + 4 + 5 + 3 = 18 cols
+    assert lines[0].emotes[0].col_offset == 18
+    assert lines[0].emotes[1].col_offset == 21
+}
+
+test "render_tui emits clickable tabs, scroll banner, and Kitty placement coordinates" {
+    let (state, _, _) = build_demo_state(.Direct)
+    let app = tui.TestApp.new<UiMsg>(100, 20)
+    let placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        placements = render_tui(state, 100, 20, mut v)
+    }
+    let text = app.text()
+    assert text.contains("#bloodirino")
+    assert text.contains("#forsen")
+    assert text.contains("#lirik")
+    assert text.contains("[+ /join]")
+    assert text.contains("kitty:direct")
+    assert text.contains("7TV: 5")
+    assert placements.len() >= 4
+
+    // Wide emote reserves 4 cells
+    let saw_wide = false
+    for i in 0..placements.len() {
+        let p = placements[i]
+        assert p.row_1based >= 2
+        assert p.col_1based >= 2
+        if p.emote_id == "demo_widepeepo" {
+            assert p.cols == 4
+            saw_wide = true
+        }
+    }
+    assert saw_wide
+
+    // Scrolled-up banner appears when scroll_offset > 0
+    state.scroll_up(3)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 20, mut v)
+    }
+    assert app.text().contains("SCROLLED UP")
+}
+
+test "render_tui unicode mode emits placeholder scalars instead of direct placements" {
+    let (state, _, _) = build_demo_state(.Unicode)
+    let app = tui.TestApp.new<UiMsg>(100, 20)
+    let placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        placements = render_tui(state, 100, 20, mut v)
+    }
+    assert placements.is_empty()
+    assert app.text().contains("kitty:unicode")
+}
+
+test "encode_demo_frame_report emits real Kitty transmit and placement sequences" {
+    let report = encode_demo_frame_report(100, 20, .Direct)
+    let text = match (try report.to_str()) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert text.contains("bloodirino demo frame")
+    assert text.contains("#bloodirino")
+    assert text.contains("\x1b_Ga=t,f=32,")
+    assert text.contains("\x1b_Ga=p,")
+}
+
+test "parse_cli_args handles flags and auth subcommand" {
+    let a1 = parse_cli_args(["--help"])
+    assert a1.show_help
+    assert a1.error.is_none()
+
+    let a2 = parse_cli_args(["--demo", "--channels", "#foo,bar", "--kitty=unicode"])
+    assert a2.demo
+    assert a2.channels.len() == 2
+    assert a2.channels[0] == "foo"
+    assert a2.channels[1] == "bar"
+    assert a2.kitty_mode == .Unicode
+
+    let a3 = parse_cli_args(["auth", "--device", "--client-id", "abc"])
+    assert a3.auth_cmd
+    assert a3.auth_device
+    assert a3.auth_client_id == .Some("abc")
+
+    let a4 = parse_cli_args(["--kitty=bogus"])
+    assert a4.error.is_some()
+}
+
+test "worker stub channel pair sends and drains events" {
+    let pair = create_worker_pair()
+    assert send_cmd(pair.handle, .JoinChannel("bloodirino"))
+    let cmds: Vec<bloodirino_core.BackendCmd> = []
+    assert pair.cmd_rx.drain(mut cmds) == 1
+    assert pair.evt_tx.try_send(.ChannelJoined { channel: "bloodirino" }).is_ok()
+    let evts: Vec<bloodirino_core.BackendEvent> = []
+    assert poll_events(pair.handle, mut evts) == 1
+    match pair {
+        StubWorkerPair { handle, cmd_rx, evt_tx } => {
+            shutdown_worker(move handle)
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.release(move evt_tx)
+        }
+    }
+}

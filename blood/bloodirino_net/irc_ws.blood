@@ -1,0 +1,286 @@
+namespace bloodirino_net
+
+/// Default Twitch IRC-over-WebSocket endpoint.
+pub const TWITCH_IRC_WS_URL: str = "wss://irc-ws.chat.twitch.tv:443"
+
+/// Splits a WebSocket text frame into individual IRC lines (Twitch batches `\r\n`-separated lines).
+pub fn split_irc_lines(frame: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = frame.split("\n")
+    for part in parts {
+        let line: str = if part.ends_with("\r") {
+            part[0..part.len() - 1].clone()
+        } else {
+            part.clone()
+        }
+        if !line.is_empty() {
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn reject_crlf(s: str, label: str) fails { NetError } {
+    if s.contains("\r") || s.contains("\n") {
+        fail .WebSocket("$label must not contain CR or LF")
+    }
+}
+
+priv fn normalize_channel(channel: str) -> str fails { NetError } {
+    let trimmed: str = channel.trim()
+    reject_crlf(trimmed, "channel")?
+    let stripped: str = if trimmed.starts_with("#") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if stripped.is_empty() {
+        fail .WebSocket("channel must not be empty")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stripped.len() + 1)
+    out.push_byte(35)
+    for i in 0..stripped.len() {
+        let ch: u8 = stripped.byte(i)
+        if ch >= 65 && ch <= 90 {
+            out.push_byte(ch + 32)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Formats Twitch IRC capability negotiation line.
+pub fn format_cap_req() -> str {
+    "CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership"
+}
+
+/// Formats the IRC `PASS` line (normalizing optional `oauth:` prefix).
+pub fn format_pass(token: str) -> str fails { NetError } {
+    reject_crlf(token, "token")?
+    let raw: str = if token.starts_with("oauth:") {
+        token[6..token.len()]
+    } else {
+        token
+    }
+    if raw.is_empty() {
+        fail .Unauthorized("empty IRC OAuth token")
+    }
+    "PASS oauth:$raw"
+}
+
+/// Formats the IRC `NICK` line.
+pub fn format_nick(nick: str) -> str fails { NetError } {
+    reject_crlf(nick, "nick")?
+    if nick.is_empty() {
+        fail .WebSocket("nick must not be empty")
+    }
+    "NICK $nick"
+}
+
+/// Formats the IRC `JOIN` line.
+pub fn format_join(channel: str) -> str fails { NetError } {
+    let ch: str = normalize_channel(channel)?
+    "JOIN $ch"
+}
+
+/// Formats the IRC `PART` line.
+pub fn format_part(channel: str) -> str fails { NetError } {
+    let ch: str = normalize_channel(channel)?
+    "PART $ch"
+}
+
+/// Formats an IRC `PRIVMSG` line.
+pub fn format_privmsg(channel: str, text: str) -> str fails { NetError } {
+    let ch: str = normalize_channel(channel)?
+    reject_crlf(text, "message")?
+    "PRIVMSG $ch :$text"
+}
+
+/// Formats an IRC `PONG` reply line.
+pub fn format_pong(payload: str) -> str fails { NetError } {
+    reject_crlf(payload, "pong payload")?
+    if payload.is_empty() {
+        "PONG"
+    } else {
+        "PONG :$payload"
+    }
+}
+
+/// Live Twitch IRC-over-WSS client wrapping `http.WsConn`.
+pub linear struct TwitchIrcWs {
+    priv conn: http.WsConn
+}
+
+priv fn ws_err_to_net(err: http.WsConnError) -> NetError {
+    match err {
+        .Protocol(p) => .WebSocket("protocol error: $p"),
+        .Transport(t) => match t {
+            .Timeout {} => .WebSocket("transport timeout"),
+            .Cancelled {} => .WebSocket("transport cancelled"),
+            .BadUrl { url } => .InvalidUrl(url.clone()),
+            .Insecure { url } => .InvalidUrl("insecure ws url: $url"),
+            .NoAddress { host } => .WebSocket("dns failed: $host"),
+            .PrivateAddress { host, addr } => .WebSocket("private address rejected: $host ($addr)"),
+            .Network { .. } => .WebSocket("network I/O error"),
+            .Tls { .. } => .WebSocket("TLS handshake error"),
+            .Short {} => .WebSocket("unexpected EOF"),
+            .BadRedirect { why } => .WebSocket("bad redirect: $why"),
+            .BadAddress { addr } => .WebSocket("bad address: $addr"),
+            .UnsupportedAddress { addr } => .WebSocket("unsupported address: $addr"),
+            .Reply { .. } => .WebSocket("invalid upgrade reply"),
+            .TooLarge { .. } => .TooLarge,
+        },
+    }
+}
+
+/// Connects to an IRC-over-WSS endpoint and sends `CAP REQ`, optional `PASS`, and `NICK`.
+pub fn TwitchIrcWs.connect(
+    url: str,
+    nick: str,
+    token: Option<str>,
+    timeout_ms: u64,
+) -> TwitchIrcWs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { NetError } {
+    let config: http.WsDialConfig = http.WsDialConfig {
+        connect_timeout_ms: timeout_ms,
+    }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(url, [], .None, config)?
+    } catch {
+        err => fail ws_err_to_net(err),
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    try { conn.send_text(format_cap_req(), deadline)? } catch {
+        err => {
+            conn.abort()
+            fail ws_err_to_net(err)
+        },
+    }
+    match token {
+        .Some(tok) => {
+            let pass_line: str = try { format_pass(tok)? } catch {
+                err => {
+                    conn.abort()
+                    fail err
+                },
+            }
+            try { conn.send_text(pass_line, deadline)? } catch {
+                err => {
+                    conn.abort()
+                    fail ws_err_to_net(err)
+                },
+            }
+        },
+        .None => (),
+    }
+    let nick_line: str = try { format_nick(nick)? } catch {
+        err => {
+            conn.abort()
+            fail err
+        },
+    }
+    try { conn.send_text(nick_line, deadline)? } catch {
+        err => {
+            conn.abort()
+            fail ws_err_to_net(err)
+        },
+    }
+    TwitchIrcWs { conn }
+}
+
+/// Connects to Twitch's production IRC-over-WSS endpoint (`wss://irc-ws.chat.twitch.tv:443`).
+pub fn TwitchIrcWs.connect_twitch(
+    nick: str,
+    token: Option<str>,
+    timeout_ms: u64,
+) -> TwitchIrcWs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { NetError } {
+    TwitchIrcWs.connect(TWITCH_IRC_WS_URL, nick, token, timeout_ms)?
+}
+
+/// Sends one raw IRC command line over the WebSocket connection.
+pub fn TwitchIrcWs.send_raw(
+    mut ws: TwitchIrcWs,
+    line: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    reject_crlf(line, "raw IRC line")?
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    try { ws.conn.send_text(line, deadline)? } catch {
+        err => fail ws_err_to_net(err),
+    }
+}
+
+/// Joins a Twitch channel.
+pub fn TwitchIrcWs.join(
+    mut ws: TwitchIrcWs,
+    channel: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let line: str = format_join(channel)?
+    ws.send_raw(line, timeout_ms)?
+}
+
+/// Leaves a Twitch channel.
+pub fn TwitchIrcWs.part(
+    mut ws: TwitchIrcWs,
+    channel: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let line: str = format_part(channel)?
+    ws.send_raw(line, timeout_ms)?
+}
+
+/// Sends a chat message (`PRIVMSG`) to a Twitch channel.
+pub fn TwitchIrcWs.send_privmsg(
+    mut ws: TwitchIrcWs,
+    channel: str,
+    text: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let line: str = format_privmsg(channel, text)?
+    ws.send_raw(line, timeout_ms)?
+}
+
+/// Replies to a Twitch IRC `PING` with `PONG`.
+pub fn TwitchIrcWs.send_pong(
+    mut ws: TwitchIrcWs,
+    payload: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let line: str = format_pong(payload)?
+    ws.send_raw(line, timeout_ms)?
+}
+
+/// Polls for incoming IRC lines up to `timeout_ms`. Returns `[]` on timeout.
+pub fn TwitchIrcWs.poll_lines(
+    mut ws: TwitchIrcWs,
+    timeout_ms: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let ev_opt: Option<http.WsEvent> = try {
+        ws.conn.next_event(deadline)?
+    } catch {
+        err => match err {
+            .Transport(.Timeout {}) => return [],
+            other => fail ws_err_to_net(other),
+        },
+    }
+    match move ev_opt {
+        .Some(.Message(.Text(text))) => split_irc_lines(text),
+        .Some(.Closed(_)) | .None => fail .WebSocket("connection closed"),
+        .Some(.Message(.Binary(_))) | .Some(.Opened { .. }) | .Some(.Ping(_)) | .Some(.Pong(_)) => [],
+    }
+}
+
+/// Gracefully closes the WebSocket connection.
+pub fn TwitchIrcWs.close(
+    move ws: TwitchIrcWs,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let TwitchIrcWs { conn } = move ws
+    conn.close(http.WsClose.normal(), timeout_ms)
+}

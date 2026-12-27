@@ -1,0 +1,356 @@
+namespace bloodirino_core
+
+priv fn sample_config(move channels: Vec<str>, max_scrollback: u64) -> AppConfig {
+    AppConfig {
+        channels,
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "test-client",
+        max_scrollback,
+    }
+}
+
+priv fn make_emote(id: str, code: str, provider: EmoteProvider, zero_width: bool) -> EmoteEntry {
+    EmoteEntry {
+        id: id.clone(),
+        code: code.clone(),
+        provider,
+        zero_width,
+        asset: EmoteAsset {
+            url: "https://cdn.example/$id.webp",
+            width: 56,
+            height: 56,
+            animated: false,
+            format: "webp",
+        },
+    }
+}
+
+priv fn make_chat_msg(id: str, channel: str, author: str, text: str, is_mention: bool) -> ChatMessage {
+    ChatMessage {
+        id: id.clone(),
+        channel: channel.clone(),
+        timestamp_ms: 1700000000000,
+        author: author.clone(),
+        display_name: author.clone(),
+        color: .None,
+        badges: [],
+        raw_text: text.clone(),
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_hex_color_zero_alloc(s: str) -> Option<Rgb> {
+    parse_hex_color(s)
+}
+
+test "parse_hex_color valid and invalid with zero heap allocs" {
+    assert parse_hex_color_zero_alloc("#FF00AA") == .Some(Rgb { r: 255, g: 0, b: 170 })
+    assert parse_hex_color_zero_alloc("#09af10") == .Some(Rgb { r: 9, g: 175, b: 16 })
+    assert parse_hex_color_zero_alloc("FF00AA") == .None
+    assert parse_hex_color_zero_alloc("#FFF") == .None
+    assert parse_hex_color_zero_alloc("#GGGGGG") == .None
+    assert parse_hex_color_zero_alloc("") == .None
+}
+
+test "default_user_color is deterministic and case insensitive" {
+    let c1 = default_user_color("Alice")
+    let c2 = default_user_color("alice")
+    let c3 = default_user_color("ALICE")
+    assert c1 == c2
+    assert c2 == c3
+    assert resolve_user_color(.Some(Rgb { r: 1, g: 2, b: 3 }), "alice") == Rgb { r: 1, g: 2, b: 3 }
+    assert resolve_user_color(.None, "alice") == c1
+}
+
+test "normalize_channel strips hash whitespace and control chars" {
+    assert normalize_channel("  #TwitchDev \r\n") == "twitchdev"
+    assert normalize_channel("##FooBar") == "foobar"
+    assert normalize_channel("a\u{0000}b\tc") == "abc"
+    assert normalize_channel("   #  ") == ""
+}
+
+test "unescape_tag_value handles IRCv3 escapes" {
+    assert unescape_tag_value(r"hello\sworld\:test\\path\r\nend") == "hello world;test\\path\r\nend"
+    assert unescape_tag_value(r"unknown\xseq\") == "unknownxseq"
+}
+
+test "parse_badges and parse_twitch_emotes" {
+    let badges = parse_badges("broadcaster/1,moderator/1,subscriber/12")
+    assert badges.len() == 3
+    assert badges[0] == Badge { name: "broadcaster", version: "1" }
+    assert badges[2] == Badge { name: "subscriber", version: "12" }
+
+    let emotes = parse_twitch_emotes("25:0-4,12-16/1902:6-10")
+    assert emotes.len() == 3
+    assert emotes[0] == TwitchEmoteRange { id: "25", start: 0, end: 4 }
+    assert emotes[1] == TwitchEmoteRange { id: "25", start: 12, end: 16 }
+    assert emotes[2] == TwitchEmoteRange { id: "1902", start: 6, end: 10 }
+}
+
+test "parse_irc_line handles PRIVMSG with tags and ACTION" {
+    let line = "@badge-info=subscriber/12;badges=broadcaster/1,subscriber/12;color=#1E90FF;display-name=Alice\\sDev;emotes=25:0-4;id=abc-123;tmi-sent-ts=1700000000001 :alice!alice@alice.tmi.twitch.tv PRIVMSG #Bloodirino :\u{0001}ACTION Kappa waves\u{0001}\r\n"
+    let .Some(msg) = parse_irc_line(line) else {
+        assert false
+        return
+    }
+    match msg.command {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action } => {
+            assert id == "abc-123"
+            assert channel == "bloodirino"
+            assert user == "alice"
+            assert display_name == "Alice Dev"
+            assert color == .Some(Rgb { r: 30, g: 144, b: 255 })
+            assert badges.len() == 2
+            assert emotes.len() == 1
+            assert emotes[0].id == "25"
+            assert timestamp_ms == 1700000000001
+            assert text == "Kappa waves"
+            assert is_action
+        }
+        _ => assert false
+    }
+}
+
+test "parse_irc_line handles all required IRC commands" {
+    let .Some(c001) = parse_irc_command(":tmi.twitch.tv 001 justinfan42 :Welcome, GLHF!\r\n") else {
+        assert false
+        return
+    }
+    assert c001 == .Welcome { nick: "justinfan42" }
+
+    let .Some(cping) = parse_irc_command("PING :tmi.twitch.tv\r\n") else {
+        assert false
+        return
+    }
+    assert cping == .Ping { payload: "tmi.twitch.tv" }
+
+    let .Some(crec) = parse_irc_command(":tmi.twitch.tv RECONNECT\r\n") else {
+        assert false
+        return
+    }
+    assert crec == .Reconnect
+
+    let .Some(cjoin) = parse_irc_command(":bob!bob@bob.tmi.twitch.tv JOIN #MyChan\r\n") else {
+        assert false
+        return
+    }
+    assert cjoin == .Join { channel: "mychan", user: "bob" }
+
+    let .Some(cpart) = parse_irc_command(":bob!bob@bob.tmi.twitch.tv PART #MyChan\r\n") else {
+        assert false
+        return
+    }
+    assert cpart == .Part { channel: "mychan", user: "bob" }
+
+    let .Some(crs) = parse_irc_command("@room-id=98765 :tmi.twitch.tv ROOMSTATE #MyChan\r\n") else {
+        assert false
+        return
+    }
+    assert crs == .RoomState { channel: "mychan", room_id: .Some("98765") }
+
+    let .Some(cus) = parse_irc_command("@color=#00FF00;display-name=ModGuy;badges=moderator/1 :tmi.twitch.tv USERSTATE #MyChan\r\n") else {
+        assert false
+        return
+    }
+    match cus {
+        .UserState { channel, display_name, color, badges } => {
+            assert channel == "mychan"
+            assert display_name == .Some("ModGuy")
+            assert color == .Some(Rgb { r: 0, g: 255, b: 0 })
+            assert badges.len() == 1
+        }
+        _ => assert false
+    }
+
+    let .Some(cnotice) = parse_irc_command("@msg-id=subs_on;id=n1;tmi-sent-ts=5 :tmi.twitch.tv NOTICE #MyChan :This room is in subscribers-only mode.\r\n") else {
+        assert false
+        return
+    }
+    match cnotice {
+        .Notice { id, channel, msg_id, timestamp_ms, text } => {
+            assert id == "n1"
+            assert channel == "mychan"
+            assert msg_id == .Some("subs_on")
+            assert timestamp_ms == 5
+            assert text == "This room is in subscribers-only mode."
+        }
+        _ => assert false
+    }
+
+    let .Some(cun) = parse_irc_command("@login=carol;display-name=Carol;system-msg=Carol\\ssubscribed;id=u1;tmi-sent-ts=9 :tmi.twitch.tv USERNOTICE #MyChan :yay!\r\n") else {
+        assert false
+        return
+    }
+    match cun {
+        .UserNotice { id, channel, user, system_msg, text, .. } => {
+            assert id == "u1"
+            assert channel == "mychan"
+            assert user == "carol"
+            assert system_msg == "Carol subscribed"
+            assert text == "yay!"
+        }
+        _ => assert false
+    }
+
+    let .Some(ccc) = parse_irc_command("@ban-duration=600;tmi-sent-ts=12 :tmi.twitch.tv CLEARCHAT #MyChan :BadUser\r\n") else {
+        assert false
+        return
+    }
+    assert ccc == .ClearChat {
+        channel: "mychan",
+        target_user: .Some("baduser"),
+        ban_duration_s: .Some(600),
+        timestamp_ms: 12,
+    }
+
+    let .Some(ccm) = parse_irc_command("@login=baduser;target-msg-id=m99;tmi-sent-ts=15 :tmi.twitch.tv CLEARMSG #MyChan :deleted\r\n") else {
+        assert false
+        return
+    }
+    assert ccm == .ClearMsg {
+        channel: "mychan",
+        target_msg_id: .Some("m99"),
+        login: .Some("baduser"),
+        timestamp_ms: 15,
+    }
+}
+
+test "wire formatters sanitize IRC command injection" {
+    assert format_cap_req() == "CAP REQ :twitch.tv/membership twitch.tv/tags twitch.tv/commands\r\n"
+    assert format_pass("oauth:abc\r\nPRIVMSG #victim :pwn\u{0000}") == "PASS oauth:abcPRIVMSG#victim:pwn\r\n"
+    assert format_nick("MyNick\r\nJOIN #evil") == "NICK mynickjoin#evil\r\n"
+    assert format_join("#Chan\r\nPART #other") == "JOIN #chanpart#other\r\n"
+    assert format_part("#Chan\r\nQUIT") == "PART #chanquit\r\n"
+    assert format_privmsg("#Chan", "hi\r\nJOIN #evil\u{0000}!") == "PRIVMSG #chan :hiJOIN #evil!\r\n"
+    assert format_pong("tmi.twitch.tv\r\nPRIVMSG #x :y") == "PONG :tmi.twitch.tvPRIVMSG #x :y\r\n"
+    assert format_join("   #  ") == ""
+    assert format_privmsg("", "hello") == ""
+}
+
+test "emote tokenization precedence and zero_width flag" {
+    let reg = EmoteRegistry.new()
+    reg.set_global([
+        make_emote("g-shared", "Pog", .SevenTvGlobal, false),
+        make_emote("g-zw", "RAINBOW", .SevenTvGlobal, true),
+    ])
+    reg.set_channel("chan1", [
+        make_emote("c-shared", "Pog", .SevenTvChannel, true),
+    ])
+    let twitch_ranges = [
+        TwitchEmoteRange { id: "25", start: 0, end: 2 },
+        TwitchEmoteRange { id: "99", start: 12, end: 16 },
+    ]
+    // "Pog RAINBOW Kappa @alice"
+    let (segs, is_mention) = tokenize_message("Pog RAINBOW Kappa @alice,", "chan1", reg, twitch_ranges, "alice")
+    assert is_mention
+    assert segs.len() == 8
+    assert segs[0] == .Emote { id: "c-shared", code: "Pog", provider: .SevenTvChannel, zero_width: true }
+    assert segs[1] == .Text(" ")
+    assert segs[2] == .Emote { id: "g-zw", code: "RAINBOW", provider: .SevenTvGlobal, zero_width: true }
+    assert segs[3] == .Text(" ")
+    assert segs[4] == .Emote { id: "99", code: "Kappa", provider: .Twitch, zero_width: false }
+    assert segs[5] == .Text(" ")
+    assert segs[6] == .Mention("@alice")
+    assert segs[7] == .Text(",")
+
+    // In chan2, global 7TV wins over Twitch range for "Pog"
+    let (segs2, is_mention2) = tokenize_message("Pog", "chan2", reg, twitch_ranges, "alice")
+    assert !is_mention2
+    assert segs2.len() == 1
+    assert segs2[0] == .Emote { id: "g-shared", code: "Pog", provider: .SevenTvGlobal, zero_width: false }
+}
+
+test "complete_token merges and deduplicates with precedence" {
+    let reg = EmoteRegistry.new()
+    reg.set_global([
+        make_emote("g1", "pepeG", .SevenTvGlobal, false),
+        make_emote("g2", "PepeHands", .SevenTvGlobal, false),
+    ])
+    reg.set_channel("chan1", [
+        make_emote("c1", "pepeG", .SevenTvChannel, false),
+        make_emote("c2", "Pepega", .SevenTvChannel, false),
+    ])
+    let users = ["pepeuser", "alice", "PepeFan"]
+    let cands = complete_token("pepe", "chan1", reg, users)
+    assert cands.len() == 5
+    assert cands[0] == "Pepega"
+    assert cands[1] == "pepeG"
+    assert cands[2] == "PepeHands"
+    assert cands[3] == "PepeFan"
+    assert cands[4] == "pepeuser"
+
+    let at_cands = complete_token("@pe", "chan1", reg, users)
+    assert at_cands.len() == 2
+    assert at_cands[0] == "@PepeFan"
+    assert at_cands[1] == "@pepeuser"
+}
+
+test "AppState multi-tab unread mention scroll and dedup invariants" {
+    let state = AppState.new(sample_config(["#alpha", "#beta"], 3))
+    assert state.tabs.len() == 2
+    assert state.active_channel() == .Some("alpha")
+
+    let g: Vec<EmoteEntry> = [make_emote("7tv-1", "catJAM", .SevenTvGlobal, false)]
+    let _ = state.apply_event(move BackendEvent.GlobalEmotesLoaded { emotes: g })
+    assert state.emote_count() == 1
+
+    // Incoming message on inactive tab #beta increments unread & mention
+    let cmds = state.apply_event(move BackendEvent.MessageReceived(make_chat_msg("m1", "beta", "alice", "catJAM hi", true)))
+    assert cmds.len() == 1
+    assert state.tabs[1].unread_count == 1
+    assert state.tabs[1].mention_count == 1
+
+    // Same emote again must be deduplicated by requested_emotes
+    let cmds2 = state.apply_event(move BackendEvent.MessageReceived(make_chat_msg("m2", "beta", "bob", "catJAM again", false)))
+    assert cmds2.len() == 0
+    assert state.tabs[1].unread_count == 2
+    assert state.tabs[1].mention_count == 1
+
+    // Switching to #beta clears unread and mention counts
+    assert state.switch_tab(1)
+    assert state.tabs[1].unread_count == 0
+    assert state.tabs[1].mention_count == 0
+
+    // Scrollback eviction bounds history at max_scrollback = 3
+    let _ = state.apply_event(move BackendEvent.MessageReceived(make_chat_msg("m3", "beta", "carol", "3", false)))
+    let _ = state.apply_event(move BackendEvent.MessageReceived(make_chat_msg("m4", "beta", "dave", "4", false)))
+    assert state.tabs[1].messages.len() == 3
+    assert state.tabs[1].messages[0].id == "m2"
+    assert state.tabs[1].messages[2].id == "m4"
+
+    state.scroll_up(99)
+    assert state.tabs[1].scroll_offset == 2
+    assert !state.tabs[1].auto_scroll
+
+    state.scroll_down(1)
+    assert state.tabs[1].scroll_offset == 1
+    state.scroll_bottom()
+    assert state.tabs[1].scroll_offset == 0
+    assert state.tabs[1].auto_scroll
+
+    state.register_decoded_emote("7tv-1", 56, 56)
+    assert state.decoded_emote_count() == 1
+}
+
+test "parse_slash_command covers all commands" {
+    assert parse_slash_command("/join #TwitchDev") == .Join("twitchdev")
+    assert parse_slash_command("/part") == .Part(.None)
+    assert parse_slash_command("/part #Foo") == .Part(.Some("foo"))
+    assert parse_slash_command("/tab 2") == .Tab(2)
+    assert parse_slash_command("/login") == .Login
+    assert parse_slash_command("/auth tok123") == .Auth("tok123")
+    assert parse_slash_command("/logout") == .Logout
+    assert parse_slash_command("/clear") == .Clear
+    assert parse_slash_command("/demo") == .Demo
+    assert parse_slash_command("/kitty direct") == .Kitty(.Direct)
+    assert parse_slash_command("/kitty unicode") == .Kitty(.Unicode)
+    assert parse_slash_command("/kitty off") == .Kitty(.Off)
+    assert parse_slash_command("/kitty auto") == .Kitty(.Auto)
+    assert parse_slash_command("/help") == .Help
+    assert parse_slash_command("/quit") == .Quit
+}

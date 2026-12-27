@@ -1,0 +1,376 @@
+namespace bloodirino_kitty
+
+/// Maximum Kitty image ID that fits inside a 24-bit RGB foreground color for Unicode placeholders.
+pub const MAX_IMAGE_ID: u32 = 16777215
+
+/// Maximum base64 payload bytes per Kitty Graphics Protocol escape chunk.
+pub const MAX_CHUNK_B64_LEN: u64 = 4096
+
+/// Maximum raw RGBA bytes per chunk so `base64(chunk)` is at most 4096 bytes with zero mid-stream padding.
+pub const MAX_RAW_CHUNK_BYTES: u64 = 3072
+
+/// Kitty Unicode placeholder base codepoint (`U+10EEEE`).
+pub const PLACEHOLDER_CODEPOINT: u32 = 1109742
+
+/// First 16 official Kitty `rowcolumn-diacritics` combining marks (covers rows/cols `0..=15`).
+priv const ROWCOL_DIACRITICS: [u32; 16] = [
+    773,  // U+0305
+    781,  // U+030D
+    782,  // U+030E
+    784,  // U+0310
+    786,  // U+0312
+    829,  // U+033D
+    830,  // U+033E
+    831,  // U+033F
+    838,  // U+0346
+    842,  // U+034A
+    843,  // U+034B
+    844,  // U+034C
+    848,  // U+0350
+    849,  // U+0351
+    850,  // U+0352
+    855,  // U+0357
+]
+
+/// Returns the combining diacritic codepoint for a 0-based Kitty Unicode placeholder row or column index.
+pub fn rowcol_diacritic(idx: u16) -> u32 {
+    let i = if idx >= 16 { 15u64 } else { idx.to_u64() }
+    ROWCOL_DIACRITICS[i]
+}
+
+/// Splits a 24-bit Kitty image ID into `(r, g, b)` bytes for Unicode placeholder foreground coloring.
+pub fn image_id_rgb(id: u32) -> (u8, u8, u8) {
+    let r = ((id >> 16) & 255).to_u8()
+    let g = ((id >> 8) & 255).to_u8()
+    let b = (id & 255).to_u8()
+    (r, g, b)
+}
+
+/// Computes terminal cell width for an emote rendered across 1 row, assuming ~1:2 cell aspect ratio.
+/// Square emotes reserve `2` cells; wide emotes scale up and clamp to `2..=6`.
+pub fn emote_cell_width(width_px: u32, height_px: u32) -> u16 {
+    if width_px == 0 || height_px == 0 {
+        return 2
+    }
+    let w = width_px.to_u64()
+    let h = height_px.to_u64()
+    let cols = (w * 2 + h / 2) / h
+    if cols < 2 {
+        2
+    } else if cols > 6 {
+        6
+    } else {
+        cols.to_u16()
+    }
+}
+
+/// Bounded LRU cache mapping emote IDs to Kitty image IDs in `1..=MAX_IMAGE_ID`.
+pub struct KittyImageCache {
+    pub capacity: u64
+    priv next_id: u32
+    priv entries: Map<str, u32>
+    priv order: Vec<str>
+}
+
+/// Creates a bounded `KittyImageCache`. Zero capacity is clamped to `1`.
+pub fn KittyImageCache.new(capacity: u64) -> KittyImageCache {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    KittyImageCache {
+        capacity: cap,
+        next_id: 1,
+        entries: Map.new(),
+        order: Vec.new(),
+    }
+}
+
+/// Returns the number of cached emote image IDs.
+pub fn KittyImageCache.len(c: KittyImageCache) -> u64 {
+    c.entries.len()
+}
+
+/// Returns `true` if `emote_id` is currently resident in the cache.
+pub fn KittyImageCache.contains(c: KittyImageCache, emote_id: str) -> bool {
+    c.entries.contains(emote_id)
+}
+
+/// Looks up the Kitty image ID for `emote_id` without altering LRU order.
+pub fn KittyImageCache.lookup(c: KittyImageCache, emote_id: str) -> Option<u32> {
+    c.entries.lookup(emote_id)
+}
+
+/// Promotes `emote_id` to most-recently-used position when present.
+priv fn promote_lru(mut order: Vec<str>, emote_id: str) {
+    let found: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == emote_id {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let last = order.len() - 1
+        if idx < last {
+            let moved = order[idx].clone()
+            for j in idx..last {
+                order[j] = order[j + 1].clone()
+            }
+            order[last] = moved
+        }
+    }
+}
+
+/// Removes the oldest entry at index `0` from `order` and returns its key.
+priv fn pop_front_lru(mut order: Vec<str>) -> Option<str> {
+    if order.is_empty() {
+        return .None
+    }
+    let oldest = order[0].clone()
+    let last = order.len() - 1
+    for i in 0..last {
+        order[i] = order[i + 1].clone()
+    }
+    order.truncate(last)
+    .Some(oldest)
+}
+
+/// Returns `true` when `candidate` is currently assigned to any live cache entry.
+priv fn id_is_live(order: Vec<str>, entries: Map<str, u32>, candidate: u32) -> bool {
+    for i in 0..order.len() {
+        if entries.lookup(order[i]) == .Some(candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Allocates the next unused image ID in `1..=MAX_IMAGE_ID`.
+priv fn alloc_next_id(mut c: KittyImageCache) -> u32 {
+    loop {
+        let cand = c.next_id
+        c.next_id = if cand >= MAX_IMAGE_ID { 1 } else { cand + 1 }
+        if !id_is_live(c.order, c.entries, cand) {
+            return cand
+        }
+    }
+}
+
+/// Looks up `emote_id` and marks it most-recently-used if present.
+pub fn KittyImageCache.touch(mut c: KittyImageCache, emote_id: str) -> Option<u32> {
+    let found = c.entries.lookup(emote_id)
+    if found.is_some() {
+        promote_lru(mut c.order, emote_id)
+    }
+    found
+}
+
+/// Inserts `emote_id` into the cache (or touches it if already present), returning its assigned
+/// Kitty image ID along with any evicted image IDs that callers should delete from the terminal.
+pub fn KittyImageCache.insert(mut c: KittyImageCache, emote_id: str) -> (u32, Vec<u32>) {
+    let evicted: Vec<u32> = []
+    if c.entries.lookup(emote_id) is .Some(existing) {
+        promote_lru(mut c.order, emote_id)
+        return (existing, evicted)
+    }
+    while c.order.len() >= c.capacity {
+        if pop_front_lru(mut c.order) is .Some(oldest_key) {
+            if c.entries.remove(oldest_key) is .Some(old_id) {
+                evicted.push(old_id)
+            }
+        } else {
+            break
+        }
+    }
+    let id = alloc_next_id(mut c)
+    let key = emote_id.clone()
+    c.entries.insert(key, id)
+    c.order.push(emote_id.clone())
+    (id, evicted)
+}
+
+/// Removes `emote_id` from the cache and returns its image ID if present.
+pub fn KittyImageCache.remove(mut c: KittyImageCache, emote_id: str) -> Option<u32> {
+    let removed = c.entries.remove(emote_id)
+    if removed.is_some() {
+        let found: Option<u64> = .None
+        for i in 0..c.order.len() {
+            if c.order[i] == emote_id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(idx) {
+            let last = c.order.len() - 1
+            for j in idx..last {
+                c.order[j] = c.order[j + 1].clone()
+            }
+            c.order.truncate(last)
+        }
+    }
+    removed
+}
+
+/// Appends the APC Kitty Graphics Protocol prefix `\x1b_G`.
+priv fn push_apc_start(mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_str("_G")
+}
+
+/// Appends the String Terminator `\x1b\\`.
+priv fn push_st(mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_byte(92)
+}
+
+/// Encodes deletion of a single uploaded image (`a=d,d=I,i=<id>,q=2`).
+pub fn encode_delete_image(id: u32, mut out: std.bytes.Bytes) {
+    push_apc_start(mut out)
+    out.push_str("a=d,d=I,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",q=2;")
+    push_st(mut out)
+}
+
+/// Encodes deletion of all active on-screen placements while keeping uploaded image data cached.
+pub fn encode_delete_placements(mut out: std.bytes.Bytes) {
+    push_apc_start(mut out)
+    out.push_str("a=d,d=a,q=2;")
+    push_st(mut out)
+}
+
+/// Encodes raw RGBA8 pixel data as chunked Kitty Graphics Protocol transmit commands (`f=32,q=2`).
+/// Every chunk payload is base64-encoded into a stack buffer with length `<= 4096` bytes.
+pub fn encode_transmit_rgba(id: u32, width: u32, height: u32, rgba: [u8], mut out: std.bytes.Bytes) {
+    let total = rgba.len()
+    if total == 0 {
+        push_apc_start(mut out)
+        out.push_str("a=t,f=32,s=")
+        out.push_u64(width.to_u64())
+        out.push_str(",v=")
+        out.push_u64(height.to_u64())
+        out.push_str(",i=")
+        out.push_u64(id.to_u64())
+        out.push_str(",q=2,m=0;")
+        push_st(mut out)
+        return
+    }
+    let b64_buf: [u8; 4096] = [0; 4096]
+    let offset: u64 = 0
+    let first = true
+    while offset < total {
+        let rem = total - offset
+        let take = if rem > MAX_RAW_CHUNK_BYTES { MAX_RAW_CHUNK_BYTES } else { rem }
+        let more = (offset + take) < total
+        let chunk = rgba[offset..(offset + take)]
+        let need = std.enc.base64_encoded_len(chunk.len(), std.enc.Base64.Standard)
+        let encoded_len: u64 = 0
+        if need <= MAX_CHUNK_B64_LEN {
+            encoded_len = std.enc.base64_encode_into(chunk, std.enc.Base64.Standard, mut b64_buf)
+        }
+        push_apc_start(mut out)
+        if first {
+            out.push_str("a=t,f=32,s=")
+            out.push_u64(width.to_u64())
+            out.push_str(",v=")
+            out.push_u64(height.to_u64())
+            out.push_str(",i=")
+            out.push_u64(id.to_u64())
+            out.push_str(",q=2,m=")
+            first = false
+        } else {
+            out.push_str("m=")
+        }
+        out.push_byte(if more { 49 } else { 48 })
+        out.push_byte(59)
+        if encoded_len > 0 {
+            out.push_bytes(b64_buf[0..encoded_len])
+        }
+        push_st(mut out)
+        offset += take
+    }
+}
+
+/// Encodes direct cursor-positioned Kitty image placement wrapped in DEC cursor save/restore
+/// (`ESC 7` / `ESC 8`) with `C=1` so the terminal cursor never shifts.
+pub fn encode_place_direct(
+    id: u32,
+    placement_id: u32,
+    row_1based: u16,
+    col_1based: u16,
+    cols: u16,
+    rows: u16,
+    mut out: std.bytes.Bytes,
+) {
+    // Save cursor: ESC 7
+    out.push_byte(27)
+    out.push_byte(55)
+    // Move cursor (CUP): ESC [ row ; col H
+    out.push_byte(27)
+    out.push_byte(91)
+    out.push_u64(row_1based.to_u64())
+    out.push_byte(59)
+    out.push_u64(col_1based.to_u64())
+    out.push_byte(72)
+    // Place image without moving cursor: C=1, q=2
+    push_apc_start(mut out)
+    out.push_str("a=p,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",p=")
+    out.push_u64(placement_id.to_u64())
+    out.push_str(",c=")
+    out.push_u64(cols.to_u64())
+    out.push_str(",r=")
+    out.push_u64(rows.to_u64())
+    out.push_str(",C=1,q=2;")
+    push_st(mut out)
+    // Restore cursor: ESC 8
+    out.push_byte(27)
+    out.push_byte(56)
+}
+
+/// Encodes a virtual placement (`U=1`) used with Kitty Unicode placeholder cells (`U+10EEEE`).
+pub fn encode_virtual_placement(id: u32, cols: u16, rows: u16, mut out: std.bytes.Bytes) {
+    push_apc_start(mut out)
+    out.push_str("a=p,U=1,i=")
+    out.push_u64(id.to_u64())
+    out.push_str(",c=")
+    out.push_u64(cols.to_u64())
+    out.push_str(",r=")
+    out.push_u64(rows.to_u64())
+    out.push_str(",q=2;")
+    push_st(mut out)
+}
+
+/// Encodes a single row of Kitty Unicode placeholder cells (`U+10EEEE` + row diacritic + col diacritic)
+/// without ANSI color escapes. Callers wrap it in a foreground 24-bit RGB color matching `image_id_rgb(id)`.
+pub fn encode_unicode_placeholder_row(cols: u16, row: u16) -> str {
+    let out = ""
+    let base = std.text.from_scalar(PLACEHOLDER_CODEPOINT)
+    let r_mark = std.text.from_scalar(rowcol_diacritic(row))
+    for col in 0..cols {
+        out.push(base)
+        out.push(r_mark)
+        out.push(std.text.from_scalar(rowcol_diacritic(col)))
+    }
+    out
+}
+
+/// Encodes a full Kitty Unicode placeholder grid for image `id` spanning `cols x rows`, including
+/// 24-bit RGB foreground SGR encoding of the image ID and reset (`\x1b[39m`).
+pub fn encode_unicode_placeholder(id: u32, cols: u16, rows: u16) -> str {
+    let (r, g, b) = image_id_rgb(id)
+    let base = std.text.from_scalar(PLACEHOLDER_CODEPOINT)
+    let out = "\x1b[38;2;$r;$g;${b}m"
+    for row in 0..rows {
+        let r_mark = std.text.from_scalar(rowcol_diacritic(row))
+        for col in 0..cols {
+            out.push(base)
+            out.push(r_mark)
+            out.push(std.text.from_scalar(rowcol_diacritic(col)))
+        }
+        if (row + 1) < rows {
+            out.push("\n")
+        }
+    }
+    out.push("\x1b[39m")
+    out
+}

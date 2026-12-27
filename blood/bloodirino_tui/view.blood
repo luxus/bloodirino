@@ -1,0 +1,763 @@
+namespace bloodirino_tui
+
+/// Interactive UI messages emitted by clickable widgets in the pure TUI view.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    SelectTab(u64)
+    JoinPrompt
+    ToggleScroll
+    Noop
+}
+
+/// Pure snapshot of an emote's image metadata and Kitty upload state for view rendering.
+@derive(Eq, Show)
+pub struct TuiEmoteInfo {
+    pub id: str
+    pub code: str
+    pub width: u32
+    pub height: u32
+    pub decoded: bool
+    pub kitty_id: u32
+}
+
+/// Per-channel tab state rendered by `view.blood`.
+@derive(Eq)
+pub struct TuiChannelTab {
+    pub name: str
+    pub conn_state: bloodirino_core.ChannelConnState
+    pub messages: Vec<bloodirino_core.ChatMessage>
+    pub unread: u64
+    pub mentions: u64
+    pub scroll_offset: u64
+}
+
+/// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
+pub struct TuiState {
+    pub tabs: Vec<TuiChannelTab>
+    pub active_tab: u64
+    pub input_buf: str
+    pub input_cursor: u64
+    pub auth_status: bloodirino_core.AuthStatus
+    pub kitty_mode: bloodirino_core.KittyMode
+    pub emote_count: u64
+    pub emotes: Map<str, TuiEmoteInfo>
+    pub status_notice: str
+}
+
+/// Direct Kitty Graphics Protocol placement emitted by `render_tui` for post-flush overlay writes.
+@derive(Eq, Show)
+pub struct PlannedEmotePlacement {
+    pub emote_id: str
+    pub kitty_id: u32
+    pub row_1based: u16
+    pub col_1based: u16
+    pub cols: u16
+    pub rows: u16
+}
+
+/// Styled run inside one wrapped chat line.
+@derive(Eq, Show)
+priv struct StyledSpan {
+    text: str
+    fg: tui.Color
+    bg: tui.Color
+    bold: bool
+    dim: bool
+    italic: bool
+}
+
+/// Emote coordinate relative to the start of a wrapped line.
+@derive(Eq, Show)
+priv struct WrappedEmote {
+    emote_id: str
+    kitty_id: u32
+    col_offset: u16
+    cols: u16
+}
+
+/// One visual wrapped row in the chat pane with precomputed Kitty placement offsets.
+@derive(Eq)
+pub struct WrappedLine {
+    priv spans: Vec<StyledSpan>
+    priv emotes: Vec<WrappedEmote>
+    pub col_width: u64
+}
+
+/// Creates an empty `TuiState` with anonymous auth status and the requested effective Kitty mode.
+pub fn TuiState.new(kitty_mode: bloodirino_core.KittyMode) -> TuiState {
+    TuiState {
+        tabs: Vec.new(),
+        active_tab: 0,
+        input_buf: "",
+        input_cursor: 0,
+        auth_status: .Anonymous { nick: "justinfan" },
+        kitty_mode,
+        emote_count: 0,
+        emotes: Map.new(),
+        status_notice: "",
+    }
+}
+
+/// Adds a new channel tab if not already present and returns its index.
+pub fn TuiState.ensure_tab(
+    mut s: TuiState,
+    channel: str,
+    conn_state: bloodirino_core.ChannelConnState,
+) -> u64 {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].name == channel {
+            return i
+        }
+    }
+    let idx = s.tabs.len()
+    s.tabs.push(TuiChannelTab {
+        name: channel.clone(),
+        conn_state,
+        messages: Vec.new(),
+        unread: 0,
+        mentions: 0,
+        scroll_offset: 0,
+    })
+    idx
+}
+
+/// Returns the active channel name (without leading `#`), or empty string if no tabs exist.
+pub fn TuiState.active_channel_name(s: TuiState) -> str {
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].name.clone()
+    } else {
+        ""
+    }
+}
+
+/// Selects tab `idx` (clamped) and clears its unread and mention counters.
+pub fn TuiState.select_tab(mut s: TuiState, idx: u64) {
+    if s.tabs.is_empty() {
+        s.active_tab = 0
+        return
+    }
+    let target = if idx >= s.tabs.len() { s.tabs.len() - 1 } else { idx }
+    s.active_tab = target
+    s.tabs[target].unread = 0
+    s.tabs[target].mentions = 0
+}
+
+/// Cycles to the next tab (wrapping around).
+pub fn TuiState.next_tab(mut s: TuiState) {
+    if s.tabs.len() <= 1 {
+        return
+    }
+    let next = (s.active_tab + 1) % s.tabs.len()
+    s.select_tab(next)
+}
+
+/// Cycles to the previous tab (wrapping around).
+pub fn TuiState.prev_tab(mut s: TuiState) {
+    if s.tabs.len() <= 1 {
+        return
+    }
+    let prev = if s.active_tab == 0 { s.tabs.len() - 1 } else { s.active_tab - 1 }
+    s.select_tab(prev)
+}
+
+/// Scrolls the active tab upward by `lines` rows.
+pub fn TuiState.scroll_up(mut s: TuiState, lines: u64) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    s.tabs[s.active_tab].scroll_offset += lines
+}
+
+/// Scrolls the active tab downward by `lines` rows, pinning at `0`.
+pub fn TuiState.scroll_down(mut s: TuiState, lines: u64) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    let cur = s.tabs[s.active_tab].scroll_offset
+    s.tabs[s.active_tab].scroll_offset = if lines >= cur { 0 } else { cur - lines }
+}
+
+/// Resumes live auto-scroll at the bottom of the active tab.
+pub fn TuiState.scroll_to_bottom(mut s: TuiState) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    s.tabs[s.active_tab].scroll_offset = 0
+}
+
+/// Appends a message to `tab_idx`, incrementing unread/mention badges when hidden or scrolled up.
+pub fn TuiState.push_message(mut s: TuiState, tab_idx: u64, move msg: bloodirino_core.ChatMessage) {
+    if tab_idx >= s.tabs.len() {
+        return
+    }
+    let is_mention = msg.is_mention
+    let active = tab_idx == s.active_tab
+    let paused = s.tabs[tab_idx].scroll_offset > 0
+    s.tabs[tab_idx].messages.push(move msg)
+    if !active || paused {
+        s.tabs[tab_idx].unread += 1
+        if is_mention {
+            s.tabs[tab_idx].mentions += 1
+        }
+    }
+}
+
+/// Inserts sanitized text into the input buffer at the end/cursor position.
+pub fn TuiState.input_insert(mut s: TuiState, text: str) {
+    let clean = sanitize_control_chars(text)
+    if clean.is_empty() {
+        return
+    }
+    s.input_buf.push(clean)
+    s.input_cursor = s.input_buf.len()
+}
+
+/// Deletes one UTF-8 scalar before the end of the input buffer.
+pub fn TuiState.input_backspace(mut s: TuiState) {
+    let len = s.input_buf.len()
+    if len == 0 {
+        return
+    }
+    let prev = std.text.char_start_before(s.input_buf, len)
+    let next = s.input_buf[0..prev].clone()
+    s.input_buf = next
+    s.input_cursor = s.input_buf.len()
+}
+
+/// Takes and clears the current input buffer contents.
+pub fn TuiState.input_take(mut s: TuiState) -> str {
+    let out = s.input_buf.clone()
+    s.input_buf = ""
+    s.input_cursor = 0
+    out
+}
+
+/// Strips ASCII control characters (`< 0x20` and `0x7F`) while preserving valid UTF-8 scalars so
+/// untrusted chat messages cannot inject ANSI escapes.
+pub fn sanitize_control_chars(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.c >= 32 && dec.c != 127 {
+            std.text.push_char(mut out, dec.c)
+        }
+        pos += dec.len
+    }
+    out
+}
+
+/// Formats a Unix millisecond timestamp as UTC `HH:MM`.
+pub fn format_timestamp_hhmm(ts_ms: u64) -> str {
+    let secs_in_day = (ts_ms / 1000) % 86400
+    let hh = secs_in_day / 3600
+    let mm = (secs_in_day % 3600) / 60
+    "${hh / 10}${hh % 10}:${mm / 10}${mm % 10}"
+}
+
+/// Returns compact Twitch badge shorthand (`[B]`, `[M]`, `[V]`, `[S]`, etc.).
+pub fn badge_label(b: bloodirino_core.Badge) -> str {
+    if b.name == "broadcaster" {
+        "[B]"
+    } else if b.name == "moderator" {
+        "[M]"
+    } else if b.name == "vip" {
+        "[V]"
+    } else if b.name == "subscriber" {
+        "[S]"
+    } else if b.name == "partner" {
+        "[P]"
+    } else if b.name == "staff" || b.name == "admin" {
+        "[!]"
+    } else {
+        "[*]"
+    }
+}
+
+priv fn badge_color(b: bloodirino_core.Badge) -> tui.Color {
+    if b.name == "broadcaster" {
+        tui.Color.rgb(233, 25, 22)
+    } else if b.name == "moderator" {
+        tui.Color.rgb(0, 173, 3)
+    } else if b.name == "vip" {
+        tui.Color.rgb(224, 5, 185)
+    } else if b.name == "subscriber" {
+        tui.Color.rgb(145, 70, 255)
+    } else {
+        tui.Color.rgb(173, 173, 184)
+    }
+}
+
+priv fn spaces_of(count: u16) -> str {
+    if count <= 2 {
+        "  "
+    } else if count == 3 {
+        "   "
+    } else if count == 4 {
+        "    "
+    } else if count == 5 {
+        "     "
+    } else {
+        "      "
+    }
+}
+
+priv fn display_col_len(s: str) -> u64 {
+    std.text.char_count(s)
+}
+
+priv fn author_color(color: Option<bloodirino_core.Rgb>) -> tui.Color {
+    match color {
+        .Some(c) => tui.Color.rgb(c.r, c.g, c.b)
+        .None => tui.Color.rgb(145, 175, 255)
+    }
+}
+
+priv fn auth_footer_text(status: bloodirino_core.AuthStatus) -> str {
+    match status {
+        .Anonymous { .. } => "anon — /login"
+        .DeviceCodePending { user_code, .. } => "login: $user_code"
+        .Authenticated { login, .. } => "@$login"
+        .Error(_) => "auth error"
+    }
+}
+
+priv fn conn_dot_and_color(state: bloodirino_core.ChannelConnState) -> (str, tui.Color) {
+    match state {
+        .Joined => ("●", tui.Color.rgb(0, 200, 83))
+        .Connecting => ("◐", tui.Color.rgb(255, 196, 0))
+        .Reconnecting => ("◐", tui.Color.rgb(255, 145, 0))
+        .Disconnected => ("○", tui.Color.rgb(130, 130, 140))
+    }
+}
+
+priv fn new_wrapped_line() -> WrappedLine {
+    WrappedLine {
+        spans: Vec.new(),
+        emotes: Vec.new(),
+        col_width: 0,
+    }
+}
+
+priv fn push_span(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool) {
+    if text.is_empty() {
+        return
+    }
+    line.col_width += display_col_len(text)
+    line.spans.push(StyledSpan { text: text.clone(), fg, bg, bold, dim, italic })
+}
+
+priv fn push_token_wrapped(
+    mut lines: Vec<WrappedLine>,
+    move cur: WrappedLine,
+    token: str,
+    width: u64,
+    max_cols: u64,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    indent_cols: u64,
+) -> WrappedLine {
+    if cur.col_width > 0 && cur.col_width + width > max_cols {
+        lines.push(move cur)
+        cur = new_wrapped_line()
+        if indent_cols > 0 && max_cols > indent_cols + 8 {
+            push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false)
+        }
+    }
+    cur.col_width += width
+    cur.spans.push(StyledSpan { text: token.clone(), fg, bg, bold, dim, italic })
+    cur
+}
+
+/// Word-wraps one `ChatMessage` into styled terminal lines bounded by `max_cols`, computing exact
+/// cell reservations and relative column offsets for decoded Kitty emotes.
+pub fn wrap_message_lines(
+    msg: bloodirino_core.ChatMessage,
+    max_cols: u64,
+    emotes: Map<str, TuiEmoteInfo>,
+    kitty_mode: bloodirino_core.KittyMode,
+) -> Vec<WrappedLine> {
+    let eff_max = if max_cols < 16 { 16 } else { max_cols }
+    let lines: Vec<WrappedLine> = []
+    let cur = new_wrapped_line()
+
+    let ts_fg = tui.Color.rgb(120, 120, 134)
+    let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
+    push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false)
+
+    let mention_bg = if msg.is_mention { tui.Color.rgb(62, 34, 34) } else { tui.Color.default() }
+
+    if msg.kind == .System || msg.kind == .Notice || msg.kind == .UserNotice {
+        let notice_fg = tui.Color.rgb(160, 165, 190)
+        let body = sanitize_control_chars(msg.raw_text)
+        let words = body.split(" ")
+        for i in 0..words.len() {
+            let w = words[i].clone()
+            let piece = if i + 1 < words.len() { "$w " } else { w }
+            let pw = display_col_len(piece)
+            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, notice_fg, tui.Color.default(), false, true, true, 2)
+        }
+        lines.push(move cur)
+        return lines
+    }
+
+    for i in 0..msg.badges.len() {
+        let b = msg.badges[i]
+        push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false)
+    }
+    if !msg.badges.is_empty() {
+        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false)
+    }
+
+    let name_raw = if msg.display_name.is_empty() { msg.author } else { msg.display_name }
+    let name = sanitize_control_chars(name_raw)
+    let ucol = author_color(msg.color)
+    let suffix = if msg.kind == .Action { " " } else { ": " }
+    push_span(mut cur, "$name$suffix", ucol, mention_bg, true, false, false)
+
+    if msg.deleted {
+        push_span(mut cur, "<message deleted>", ts_fg, mention_bg, false, true, true)
+        lines.push(move cur)
+        return lines
+    }
+
+    let body_fg = if msg.kind == .Action { ucol } else { tui.Color.rgb(235, 235, 242) }
+    let body_italic = msg.kind == .Action
+
+    for i in 0..msg.segments.len() {
+        match msg.segments[i] {
+            .Text(raw) => {
+                let clean = sanitize_control_chars(raw)
+                let start: u64 = 0
+                let slen = clean.len()
+                while start < slen {
+                    if clean.byte(start) == 32 {
+                        let sp_end = start
+                        while sp_end < slen && clean.byte(sp_end) == 32 {
+                            sp_end += 1
+                        }
+                        let sp = clean[start..sp_end].clone()
+                        let sp_w = display_col_len(sp)
+                        if cur.col_width + sp_w <= eff_max {
+                            push_span(mut cur, sp, body_fg, mention_bg, false, false, body_italic)
+                        }
+                        start = sp_end
+                    } else {
+                        let w_end = start
+                        while w_end < slen && clean.byte(w_end) != 32 {
+                            w_end += 1
+                        }
+                        let word = clean[start..w_end].clone()
+                        let ww = display_col_len(word)
+                        cur = push_token_wrapped(mut lines, move cur, word, ww, eff_max, body_fg, mention_bg, false, false, body_italic, 2)
+                        start = w_end
+                    }
+                }
+            }
+            .Mention(raw) => {
+                let clean = sanitize_control_chars(raw)
+                let tok = if clean.starts_with("@") { clean } else { "@$clean" }
+                let tw = display_col_len(tok)
+                cur = push_token_wrapped(
+                    mut lines,
+                    move cur,
+                    tok,
+                    tw,
+                    eff_max,
+                    tui.Color.rgb(255, 210, 90),
+                    mention_bg,
+                    true,
+                    false,
+                    false,
+                    2,
+                )
+            }
+            .Emote { id, code, .. } => {
+                let use_kitty = kitty_mode == .Direct || kitty_mode == .Unicode
+                let info_opt = emotes.lookup(id)
+                if use_kitty && info_opt is .Some(info) && info.decoded && info.kitty_id > 0 {
+                    let cols = bloodirino_kitty.emote_cell_width(info.width, info.height)
+                    let cols_u64 = cols.to_u64()
+                    if cur.col_width > 0 && cur.col_width + cols_u64 > eff_max {
+                        lines.push(move cur)
+                        cur = new_wrapped_line()
+                        push_span(mut cur, "  ", tui.Color.default(), mention_bg, false, false, false)
+                    }
+                    let col_off = cur.col_width.to_u16()
+                    if kitty_mode == .Unicode {
+                        let (r, g, b) = bloodirino_kitty.image_id_rgb(info.kitty_id)
+                        let ph = bloodirino_kitty.encode_unicode_placeholder_row(cols, 0)
+                        cur.col_width += cols_u64
+                        cur.spans.push(StyledSpan {
+                            text: ph,
+                            fg: tui.Color.rgb(r, g, b),
+                            bg: mention_bg,
+                            bold: false,
+                            dim: false,
+                            italic: false,
+                        })
+                    } else {
+                        let reserved = spaces_of(cols)
+                        cur.col_width += cols_u64
+                        cur.spans.push(StyledSpan {
+                            text: reserved,
+                            fg: tui.Color.default(),
+                            bg: mention_bg,
+                            bold: false,
+                            dim: false,
+                            italic: false,
+                        })
+                        cur.emotes.push(WrappedEmote {
+                            emote_id: id.clone(),
+                            kitty_id: info.kitty_id,
+                            col_offset: col_off,
+                            cols,
+                        })
+                    }
+                } else {
+                    let clean_code = sanitize_control_chars(code)
+                    let badge = ":$clean_code:"
+                    let bw = display_col_len(badge)
+                    cur = push_token_wrapped(
+                        mut lines,
+                        move cur,
+                        badge,
+                        bw,
+                        eff_max,
+                        tui.Color.rgb(190, 140, 255),
+                        tui.Color.rgb(38, 30, 56),
+                        true,
+                        false,
+                        false,
+                        2,
+                    )
+                }
+            }
+        }
+    }
+
+    lines.push(move cur)
+    lines
+}
+
+/// Renders the entire Chatterino2-style multi-tab layout into `v` and returns exact 1-based Kitty
+/// direct image placements corresponding to the visible frame rows.
+///
+/// Strictly pure: zero filesystem, network, process, sleep, or FFI operations.
+pub fn render_tui(
+    state: TuiState,
+    cols: u16,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) -> Vec<PlannedEmotePlacement> {
+    let placements: Vec<PlannedEmotePlacement> = []
+    let tab_bar_bg = tui.Color.rgb(24, 24, 31)
+    let active_tab_bg = tui.Color.rgb(48, 40, 68)
+    let chat_bg = tui.Color.rgb(18, 18, 22)
+    let input_bg = tui.Color.rgb(28, 28, 36)
+    let footer_bg = tui.Color.rgb(22, 22, 29)
+    let banner_bg = tui.Color.rgb(74, 52, 18)
+
+    let has_active = state.active_tab < state.tabs.len()
+    let scroll_off = if has_active { state.tabs[state.active_tab].scroll_offset } else { 0 }
+    let show_banner = scroll_off > 0
+    let chrome_rows: u64 = if show_banner { 4 } else { 3 }
+    let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
+    let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
+
+    // Pre-wrap messages for the active tab to compute exact row coordinates deterministically.
+    let all_lines: Vec<WrappedLine> = []
+    if has_active {
+        let msgs = state.tabs[state.active_tab].messages
+        for i in 0..msgs.len() {
+            let wrapped = wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode)
+            for j in 0..wrapped.len() {
+                all_lines.push(wrapped[j].clone())
+            }
+        }
+    }
+    let total_lines = all_lines.len()
+    let max_scroll = if total_lines > chat_height { total_lines - chat_height } else { 0 }
+    let eff_scroll = if scroll_off > max_scroll { max_scroll } else { scroll_off }
+    let end_idx = total_lines - eff_scroll
+    let start_idx = if end_idx > chat_height { end_idx - chat_height } else { 0 }
+
+    let root = v.open_col_keyed("bloodirino_root", tui.Box {
+        background: chat_bg,
+        width: .Fill,
+        height: .Fill,
+    })
+
+    // 1. Top Tab Bar (row 0 -> 1-based row 1)
+    let tab_bar = v.open_row_keyed("tab_bar", tui.Box {
+        background: tab_bar_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        gap: 1,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    for i in 0..state.tabs.len() {
+        let tab = state.tabs[i]
+        let is_active = i == state.active_tab
+        let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
+        let bg = if is_active { active_tab_bg } else { tab_bar_bg }
+        let name_fg = if is_active { tui.Color.rgb(255, 255, 255) } else { tui.Color.rgb(185, 185, 198) }
+        let tkey = "tab_$i"
+        let tg = v.open_row_keyed(tkey, tui.Box {
+            background: bg,
+            height: .Fixed { cells: 1 },
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        v.rich(tui.TextOptions { background: bg }) { mut v =>
+            v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
+            v.span("#${tab.name}", tui.Style { foreground: name_fg, background: bg, bold: is_active })
+            if tab.mentions > 0 {
+                v.span(" (!${tab.mentions})", tui.Style {
+                    foreground: tui.Color.rgb(255, 92, 92),
+                    background: bg,
+                    bold: true,
+                })
+            } else if tab.unread > 0 {
+                v.span(" (${tab.unread})", tui.Style {
+                    foreground: tui.Color.rgb(145, 180, 255),
+                    background: bg,
+                })
+            }
+        }
+        v.end(move tg)
+        v.on_click(UiMsg.SelectTab(i))
+    }
+
+    let add_g = v.open_row_keyed("tab_join_btn", tui.Box {
+        background: tab_bar_bg,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("[+ /join]", tui.TextOptions {
+        foreground: tui.Color.rgb(160, 140, 255),
+        background: tab_bar_bg,
+        bold: true,
+    })
+    v.end(move add_g)
+    v.on_click(UiMsg.JoinPrompt)
+    v.end(move tab_bar)
+
+    // 2. Chat Message Area (starts at 0-based row 1 -> 1-based row 2)
+    let chat_g = v.open_col_keyed("chat_area", tui.Box {
+        background: chat_bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    let visible_count = end_idx - start_idx
+    for k in 0..visible_count {
+        let line = all_lines[start_idx + k]
+        let row_1based = (2 + k).to_u16()
+        if state.kitty_mode == .Direct {
+            for e in 0..line.emotes.len() {
+                let em = line.emotes[e]
+                let col_1based = (2 + em.col_offset.to_u64()).to_u16()
+                placements.push(PlannedEmotePlacement {
+                    emote_id: em.emote_id.clone(),
+                    kitty_id: em.kitty_id,
+                    row_1based,
+                    col_1based,
+                    cols: em.cols,
+                    rows: 1,
+                })
+            }
+        }
+        v.rich(tui.TextOptions { background: chat_bg }) { mut v =>
+            for s_idx in 0..line.spans.len() {
+                let sp = line.spans[s_idx]
+                v.span(sp.text, tui.Style {
+                    foreground: sp.fg,
+                    background: sp.bg,
+                    bold: sp.bold,
+                    dim: sp.dim,
+                    italic: sp.italic,
+                })
+            }
+        }
+    }
+    if visible_count == 0 {
+        v.text("No messages yet. Type /join #channel to join a Twitch chat.", tui.TextOptions {
+            foreground: tui.Color.rgb(120, 120, 134),
+            background: chat_bg,
+            italic: true,
+        })
+    }
+    v.end(move chat_g)
+
+    // 3. Optional Paused-Scroll Banner
+    if show_banner {
+        let banner_g = v.open_row_keyed("scroll_banner", tui.Box {
+            background: banner_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            justify: .Center,
+        })
+        v.text("-- SCROLLED UP (End to resume) --", tui.TextOptions {
+            foreground: tui.Color.rgb(255, 224, 130),
+            background: banner_bg,
+            bold: true,
+        })
+        v.end(move banner_g)
+        v.on_click(UiMsg.ToggleScroll)
+    }
+
+    // 4. Input Bar
+    let chan_label = if has_active { "#${state.tabs[state.active_tab].name}" } else { "#-" }
+    let input_g = v.open_row_keyed("input_bar", tui.Box {
+        background: input_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.rich(tui.TextOptions { background: input_bg }) { mut v =>
+        v.span("$chan_label > ", tui.Style {
+            foreground: tui.Color.rgb(145, 70, 255),
+            background: input_bg,
+            bold: true,
+        })
+        v.span(state.input_buf, tui.Style {
+            foreground: tui.Color.rgb(240, 240, 248),
+            background: input_bg,
+        })
+        v.span("▏", tui.Style {
+            foreground: tui.Color.rgb(190, 140, 255),
+            background: input_bg,
+            bold: true,
+        })
+    }
+    v.end(move input_g)
+
+    // 5. Status Footer
+    let auth_str = auth_footer_text(state.auth_status)
+    let kitty_str = bloodirino_kitty.kitty_mode_label(state.kitty_mode)
+    let footer_g = v.open_row_keyed("status_footer", tui.Box {
+        background: footer_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.rich(tui.TextOptions { background: footer_bg }) { mut v =>
+        v.span(auth_str, tui.Style { foreground: tui.Color.rgb(160, 220, 160), background: footer_bg })
+        v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        v.span("7TV: ${state.emote_count}", tui.Style { foreground: tui.Color.rgb(145, 180, 255), background: footer_bg })
+        v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        v.span("kitty:$kitty_str", tui.Style { foreground: tui.Color.rgb(255, 196, 90), background: footer_bg })
+    }
+    v.text("Alt+1..9  Tab  PgUp/Dn  Ctrl+Q", tui.TextOptions {
+        foreground: tui.Color.rgb(140, 140, 155),
+        background: footer_bg,
+    })
+    v.end(move footer_g)
+
+    v.end(move root)
+    placements
+}

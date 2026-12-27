@@ -1,0 +1,243 @@
+namespace bloodirino_tool
+
+priv const REV_A: str = "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+priv const REV_B: str = "d927ed030fba6840c427fa7cb0f1941cdb8ef5b5"
+
+priv fn write_mem(rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = (try std.path.parent(rel)).ok() ?? ""
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(rel, content)?
+}
+
+priv fn make_clean_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packages: Vec<str> = [
+        "bloodirino_core",
+        "bloodirino_platform",
+        "bloodirino_kitty",
+        "bloodirino_net",
+        "bloodirino_tui",
+        "bloodirino_tool",
+    ]
+    for i in 0..packages.len() {
+        write_mem("blood/${packages[i]}/package.blood", "Package { name: \"${packages[i]}\" }\n")?
+    }
+}
+
+test "clean repo passes all guards on MemFs" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let errors = run_all_checks(".")
+        assert errors.len() == 0
+    }
+}
+
+test "rust cargo files are rejected" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("Cargo.toml", "[package]\nname = \"nope\"\n")?
+        std.sys.Fs.make_dir_all("crates")?
+        let errors = run_all_checks(".")
+        assert errors.len() == 2
+    }
+}
+
+test "blood package boundary guard rejects forbidden deps and core internal deps" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/bloodirino_core/package.blood",
+            "Package {\n  name: \"bloodirino_core\"\n  deps: [Dep { name: \"bloodirino_platform\" }, Dep { name: \"ui\" }]\n}\n",
+        )?
+        write_mem(
+            "blood/bloodirino_net/package.blood",
+            "Package {\n  name: \"bloodirino_net\"\n  deps: [Dep { name: \"bloodirino_tui\" }, Dep { name: \"terminal\" }, Dep { name: \"bloodirino_core\" }]\n}\n",
+        )?
+        let errors = check_blood_boundaries(".")
+        assert errors.len() == 4
+    }
+}
+
+test "blood rev pin guard detects mismatch and untrusted url" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/bloodirino_tui/package.blood",
+            "Package { name: \"bloodirino_tui\", deps: [Dep { name: \"tui\", source: .Git { url: \"https://github.com/anomalyco/blood.git\", rev: \"$REV_A\", path: \"pkg/tui\" } }] }\n",
+        )?
+        write_mem(
+            "blood/bloodirino_core/package.blood",
+            "Package { name: \"bloodirino_core\", deps: [Dep { name: \"verify\", source: .Git { url: \"https://evil.example/repo.git\", rev: \"$REV_B\", path: \"pkg/verify\" } }] }\n",
+        )?
+        let errors = check_blood_rev_pin(".")
+        assert errors.len() == 2
+    }
+}
+
+test "blood lock rev parity guard detects mismatch and multiple commits" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/bloodirino_tool/package.blood",
+            "Package { name: \"bloodirino_tool\", deps: [Dep { name: \"regex\", source: .Git { url: \"https://github.com/anomalyco/blood.git\", rev: \"$REV_A\", path: \"pkg/regex\" } }] }\n",
+        )?
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep {\n    name: \"regex\"\n    commit: \"$REV_A\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 0
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep {\n    name: \"regex\"\n    commit: \"$REV_B\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep { name: \"regex\"\n    commit: \"$REV_A\"\n  }\n  LockedDep { name: \"http\"\n    commit: \"$REV_B\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep { name: \"regex\"\n    commit: \"not-a-sha\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+    }
+}
+
+test "blood lint config guard requires empty allow list and valid json" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("blood/blood-lint.json", "{\"allow\": [], \"affine\": []}\n")?
+        assert check_blood_lint_config(".").len() == 0
+
+        write_mem("blood/blood-lint.json", "{\"allow\": [\"clone_in_loop\", \"custom_lint\"]}\n")?
+        assert check_blood_lint_config(".").len() == 2
+
+        write_mem("blood/blood-lint.json", "{not json")?
+        assert check_blood_lint_config(".").len() == 1
+    }
+}
+
+test "view event loop guard blocks fs process net http sleep and ffi in tui view files" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/bloodirino_tui/view.blood",
+            "// std.sys.Fs.read_text(\"ignored\")\nfn draw() {\n  let _ = std.sys.Fs.read_text(\"bad\")\n  let _ = std.sys.Process.run(\"bad\")\n  let _ = std.sys.Net.dial(\"bad\")\n}\n",
+        )?
+        write_mem(
+            "blood/bloodirino_tui/view_chat.blood",
+            "fn chat() {\n  let _ = http.get(\"bad\")\n  std.sys.Clock.sleep(10)\n  std.time.sleep(10)\n  let _ = bloodirino_platform_fs_read(\"bad\")\n}\n",
+        )?
+        write_mem(
+            "blood/bloodirino_tui/worker.blood",
+            "fn bg() { let _ = std.sys.Fs.read_text(\"ok\") }\n",
+        )?
+        let errors = check_view_event_loop_guards(".")
+        assert errors.len() == 7
+    }
+}
+
+test "lint coverage guard verifies justfile and ci workflow lint all six packages" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let all_pkgs = "bloodirino_core bloodirino_platform bloodirino_kitty bloodirino_net bloodirino_tui bloodirino_tool"
+        write_mem(
+            "justfile",
+            "blood-check:\n    cd blood && blood check && blood lint $all_pkgs\nblood-dead:\n    cd blood && blood lint --dead --entry bloodirino_tui.main bloodirino_tui\n",
+        )?
+        write_mem(
+            ".github/workflows/ci.yml",
+            "      - name: Check and lint\n        run: |\n          blood lint $all_pkgs\n",
+        )?
+        assert check_lint_coverage(".").len() == 0
+
+        write_mem(
+            "justfile",
+            "blood-check:\n    cd blood && blood check && blood lint bloodirino_core bloodirino_tool\n",
+        )?
+        write_mem(
+            ".github/workflows/ci.yml",
+            "      - name: Check and lint\n        run: |\n          blood lint bloodirino_core bloodirino_platform bloodirino_kitty bloodirino_net bloodirino_tui\n",
+        )?
+        let errors = check_lint_coverage(".")
+        assert errors.len() == 5
+    }
+}
+
+test "private strings detect personal path tailnet and cgnat across blood docs and workflows" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/bloodirino_core/foo.blood",
+            "let p = \"/home/alice/key\"\nlet h = \"box.internal.ts.net\"\nlet ip = \"100.64.1.2\"\nlet ok = \"/home/user/demo\"\nlet ok2 = \"/home/player/demo\"\nlet ok3 = \"host.example.ts.net\"\n",
+        )?
+        write_mem("blood/bloodirino_platform/foo.c", "const char *h = \"box.internal.ts.net\";\n")?
+        write_mem("blood/bloodirino_core/foo_tests.blood", "let p = \"/home/alice/test\"\n")?
+        write_mem("blood/target/gen.blood", "let p = \"/home/alice/gen\"\n")?
+        write_mem("docs/guide.md", "Path: /home/alice/notes\n")?
+        write_mem(".github/workflows/ci.yml", "env: HOST=100.65.0.1\n")?
+        let errors = check_private_strings(".")
+        assert errors.len() == 6
+    }
+}
+
+test "blood file size and folder shape limits" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let big = std.bytes.Bytes.with_capacity(FILE_SIZE_LIMIT + 1)
+        for _ in 0..(FILE_SIZE_LIMIT + 1) { big.push_byte('\n') }
+        write_mem("blood/bloodirino_core/big.blood", big.to_str()?)?
+        for idx in 0..(MAX_DIR_BLOOD_FILES + 1) {
+            write_mem("blood/bloodirino_net/m$idx.blood", "")?
+        }
+        assert check_blood_file_sizes(".").len() == 1
+        assert check_blood_folder_shapes(".").len() == 1
+    }
+}
+
+test "dep budget validates blood package.lock cleanly" {
+    let clean = check_blood_lock_text("""
+Lock {
+  deps: [
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      path: "pkg/regex"
+    }
+  ]
+}
+""")
+    assert clean is .Ok(probs) && probs.len() == 0
+
+    let empty = check_blood_lock_text("Lock { deps: [] }\n")
+    assert empty is .Err(_)
+
+    let bad = check_blood_lock_text("""
+Lock {
+  deps: [
+    LockedDep {
+      name: "webkit-bridge"
+      url: "https://evil.example/webkit.git"
+      path: "pkg/webkit"
+    }
+    LockedDep {
+      name: "openssl-sys"
+      url: "https://github.com/anomalyco/blood.git"
+      path: "pkg/openssl"
+    }
+  ]
+}
+""")
+    assert bad is .Ok(bp) && bp.len() == 3
+}
+
+test "strip ansi removes escape codes property" (seed: u64, mut random: std.Tape) {
+    let body = random.ascii(24)
+    let wrapped = "\x1b[31m$body\x1b[0m"
+    assert strip_ansi(wrapped) == strip_ansi(body)
+}

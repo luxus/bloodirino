@@ -1,0 +1,192 @@
+namespace bloodirino_kitty
+
+priv fn must_utf8(b: std.bytes.Bytes) -> str {
+    match (try b.to_str()) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+/// Helper that extracts payload length between `;` and `\x1b\\` across all chunks in `data`.
+priv fn collect_chunk_payload_lens(data: str) -> Vec<u64> {
+    let lens: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let start = data.find_from("\x1b_G", pos) catch { NotFound { .. } => break }
+        let semi = data.find_from(";", start) catch { NotFound { .. } => break }
+        let st = data.find_from("\x1b\\", semi + 1) catch { NotFound { .. } => break }
+        lens.push(st - (semi + 1))
+        pos = st + 2
+    }
+    lens
+}
+
+test "detect resolves explicit and auto kitty modes" {
+    assert resolve_kitty_mode(.Direct, .None, .None, .None) == .Direct
+    assert resolve_kitty_mode(.Unicode, .None, .Some("xterm"), .None) == .Unicode
+    assert resolve_kitty_mode(.Off, .Some("1"), .Some("xterm-kitty"), .Some("kitty")) == .Off
+
+    assert resolve_kitty_mode(.Auto, .Some("42"), .Some("xterm-256color"), .None) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-kitty"), .None) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-ghostty"), .None) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .Some("WezTerm")) == .Direct
+    assert resolve_kitty_mode(.Auto, .None, .Some("tmux-256color"), .Some("ghostty")) == .Off
+    assert resolve_kitty_mode(.Auto, .None, .Some("screen"), .None) == .Off
+    assert resolve_kitty_mode(.Auto, .None, .Some("xterm-256color"), .None) == .Off
+    assert resolve_kitty_mode(.Auto, .Some("   "), .Some("linux"), .None) == .Off
+}
+
+test "parse_kitty_mode and kitty_mode_label roundtrip" {
+    assert parse_kitty_mode("auto") == .Some(.Auto)
+    assert parse_kitty_mode("DIRECT") == .Some(.Direct)
+    assert parse_kitty_mode("unicode") == .Some(.Unicode)
+    assert parse_kitty_mode("off") == .Some(.Off)
+    assert parse_kitty_mode("invalid") == .None
+
+    assert kitty_mode_label(.Auto) == "auto"
+    assert kitty_mode_label(.Direct) == "direct"
+    assert kitty_mode_label(.Unicode) == "unicode"
+    assert kitty_mode_label(.Off) == "off"
+}
+
+test "emote_cell_width clamps square and wide emotes" {
+    assert emote_cell_width(0, 0) == 2
+    assert emote_cell_width(128, 128) == 2
+    assert emote_cell_width(32, 32) == 2
+    assert emote_cell_width(192, 128) == 3
+    assert emote_cell_width(256, 128) == 4
+    assert emote_cell_width(64, 32) == 4
+    assert emote_cell_width(384, 128) == 6
+    assert emote_cell_width(600, 100) == 6
+    assert emote_cell_width(16, 128) == 2
+}
+
+test "encode_transmit_rgba chunks large payloads <= 4096 with m=1 then m=0" {
+    // 10,000 raw bytes (> 3 * 3072) -> 4 chunks: 3072, 3072, 3072, 784 raw bytes
+    let rgba = Vec.with_capacity<u8>(10000)
+    for i in 0..10000 {
+        rgba.push((i % 256).to_u8())
+    }
+    let out = std.bytes.Bytes.new()
+    encode_transmit_rgba(7, 50, 50, rgba.view_of(), mut out)
+    let text = must_utf8(out)
+
+    assert text.starts_with("\x1b_Ga=t,f=32,s=50,v=50,i=7,q=2,m=1;")
+    assert text.contains("\x1b_Gm=1;")
+    assert text.contains("\x1b_Gm=0;")
+    assert text.ends_with("\x1b\\")
+
+    let lens = collect_chunk_payload_lens(text)
+    assert lens.len() == 4
+    for i in 0..lens.len() {
+        assert lens[i] <= MAX_CHUNK_B64_LEN
+    }
+    assert lens[0] == 4096
+    assert lens[1] == 4096
+    assert lens[2] == 4096
+    assert lens[3] == 1048
+}
+
+test "encode_transmit_rgba small payload uses single m=0 chunk" {
+    let rgba: Vec<u8> = [255, 0, 0, 255, 0, 255, 0, 255]
+    let out = std.bytes.Bytes.new()
+    encode_transmit_rgba(12, 2, 1, rgba.view_of(), mut out)
+    let text = must_utf8(out)
+    assert text == "\x1b_Ga=t,f=32,s=2,v=1,i=12,q=2,m=0;/wAA/wD/AP8=\x1b\\"
+}
+
+test "encode_place_direct and delete commands emit exact sequences" {
+    let out = std.bytes.Bytes.new()
+    encode_place_direct(9, 3, 5, 14, 2, 1, mut out)
+    let text = must_utf8(out)
+    assert text == "\x1b7\x1b[5;14H\x1b_Ga=p,i=9,p=3,c=2,r=1,C=1,q=2;\x1b\\\x1b8"
+
+    let del = std.bytes.Bytes.new()
+    encode_delete_placements(mut del)
+    let del_text = must_utf8(del)
+    assert del_text == "\x1b_Ga=d,d=a,q=2;\x1b\\"
+
+    let del_img = std.bytes.Bytes.new()
+    encode_delete_image(9, mut del_img)
+    let del_img_text = must_utf8(del_img)
+    assert del_img_text == "\x1b_Ga=d,d=I,i=9,q=2;\x1b\\"
+}
+
+test "virtual placement and unicode placeholder emit U+10EEEE and diacritics" {
+    let virt = std.bytes.Bytes.new()
+    encode_virtual_placement(258, 4, 1, mut virt)
+    let virt_text = must_utf8(virt)
+    assert virt_text == "\x1b_Ga=p,U=1,i=258,c=4,r=1,q=2;\x1b\\"
+
+    let (r, g, b) = image_id_rgb(258)
+    assert r == 0
+    assert g == 1
+    assert b == 2
+
+    let ph = encode_unicode_placeholder(258, 2, 1)
+    assert ph.starts_with("\x1b[38;2;0;1;2m")
+    assert ph.ends_with("\x1b[39m")
+    // Verify U+10EEEE + U+0305 (row 0) + U+0305 (col 0) and U+030D (col 1)
+    let scalars: Vec<std.text.Char> = []
+    let row_only = encode_unicode_placeholder_row(2, 0)
+    let pos: u64 = 0
+    while pos < row_only.len() {
+        let dec = std.text.decode_char(row_only, pos)
+        scalars.push(dec.c)
+        pos += dec.len
+    }
+    assert scalars.len() == 6
+    assert scalars[0] == PLACEHOLDER_CODEPOINT
+    assert scalars[1] == 773 // U+0305
+    assert scalars[2] == 773 // U+0305
+    assert scalars[3] == PLACEHOLDER_CODEPOINT
+    assert scalars[4] == 773 // U+0305
+    assert scalars[5] == 781 // U+030D
+}
+
+test "KittyImageCache enforces bounded LRU eviction and unique IDs" {
+    let cache = KittyImageCache.new(2)
+    let (id1, ev1) = cache.insert("emote_a")
+    assert id1 == 1
+    assert ev1.is_empty()
+    assert cache.len() == 1
+
+    let (id2, ev2) = cache.insert("emote_b")
+    assert id2 == 2
+    assert ev2.is_empty()
+    assert cache.len() == 2
+
+    // Touch emote_a so emote_b becomes LRU
+    assert cache.touch("emote_a") == .Some(1)
+
+    let (id3, ev3) = cache.insert("emote_c")
+    assert id3 == 3
+    assert ev3.len() == 1
+    assert ev3[0] == 2
+    assert cache.contains("emote_a")
+    assert !cache.contains("emote_b")
+    assert cache.contains("emote_c")
+
+    // Re-inserting existing entry keeps ID and evicts nothing
+    let (id1_again, ev4) = cache.insert("emote_a")
+    assert id1_again == 1
+    assert ev4.is_empty()
+
+    assert cache.remove("emote_c") == .Some(3)
+    assert cache.len() == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn place_direct_into_prealloc(mut out: std.bytes.Bytes) {
+    out.clear()
+    encode_place_direct(5, 1, 2, 10, 2, 1, mut out)
+}
+
+test "encode_place_direct allocates zero times with reused buffer" {
+    let out = std.bytes.Bytes.with_capacity(128)
+    place_direct_into_prealloc(mut out)
+    assert out.len() > 0
+}

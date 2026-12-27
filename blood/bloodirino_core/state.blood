@@ -1,0 +1,660 @@
+namespace bloodirino_core
+
+/// Dimensions of a decoded emote texture registered by the media/kitty layer.
+@derive(Copy, Eq, Show)
+pub struct DecodedEmoteSize {
+    pub width: u32
+    pub height: u32
+}
+
+/// UI-agnostic per-channel tab state shared across TUI and future GUI frontends.
+@derive(Eq)
+pub struct TabState {
+    pub channel: str
+    pub room_id: Option<str>
+    pub conn_state: ChannelConnState
+    pub messages: Vec<ChatMessage>
+    pub scroll_offset: u64
+    pub auto_scroll: bool
+    pub unread_count: u64
+    pub mention_count: u64
+    pub recent_users: Vec<str>
+}
+
+/// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
+pub struct AppState {
+    pub config: AppConfig
+    pub tabs: Vec<TabState>
+    pub active_idx: u64
+    pub connected: bool
+    pub nick: str
+    pub authenticated: bool
+    pub auth_status: AuthStatus
+    pub emotes: EmoteRegistry
+    pub decoded_emotes: Map<str, DecodedEmoteSize>
+    pub requested_emotes: Set<str>
+    pub system_log: Vec<str>
+    pub last_error: Option<str>
+}
+
+/// Creates a new `AppState` populated with normalized tabs from `cfg.channels`.
+pub fn AppState.new(cfg: AppConfig) -> AppState {
+    let tabs: Vec<TabState> = []
+    let seen: Set<str> = Set.new()
+    for ch in cfg.channels {
+        let norm = normalize_channel(ch)
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            tabs.push(new_tab(norm))
+        }
+    }
+    AppState {
+        config: cfg.clone(),
+        tabs,
+        active_idx: 0,
+        connected: false,
+        nick: "justinfan0",
+        authenticated: false,
+        auth_status: .Anonymous { nick: "justinfan0" },
+        emotes: EmoteRegistry.new(),
+        decoded_emotes: Map.new(),
+        requested_emotes: Set.new(),
+        system_log: [],
+        last_error: .None,
+    }
+}
+
+/// Opens a tab for `channel` (or focuses the existing one) and returns its index.
+/// Returns `0` when `channel` normalizes to empty.
+pub fn AppState.open_tab(mut s: AppState, channel: str) -> u64 {
+    let norm = normalize_channel(channel)
+    if norm.is_empty() {
+        return s.active_idx
+    }
+    if find_tab_idx(s.tabs, norm) is .Some(idx) {
+        s.switch_tab(idx)
+        return idx
+    }
+    let idx = s.tabs.len()
+    s.tabs.push(new_tab(norm))
+    s.active_idx = idx
+    clear_active_unread(mut s)
+    idx
+}
+
+/// Closes the tab at `idx`, returning its channel name if it existed.
+/// Keeps `active_idx` in bounds whenever `tabs` is non-empty and clears unread on the active tab.
+pub fn AppState.close_tab(mut s: AppState, idx: u64) -> Option<str> {
+    if idx >= s.tabs.len() {
+        return .None
+    }
+    let .Ok(removed) = try { s.tabs.remove(idx)? } else {
+        return .None
+    }
+    if s.tabs.is_empty() {
+        s.active_idx = 0
+    } else if s.active_idx >= s.tabs.len() {
+        s.active_idx = s.tabs.len() - 1
+    } else if idx < s.active_idx {
+        s.active_idx -= 1
+    }
+    clear_active_unread(mut s)
+    .Some(removed.channel)
+}
+
+/// Switches to tab `idx`, clearing its unread and mention counters.
+pub fn AppState.switch_tab(mut s: AppState, idx: u64) -> bool {
+    if idx >= s.tabs.len() {
+        return false
+    }
+    s.active_idx = idx
+    clear_active_unread(mut s)
+    true
+}
+
+/// Advances to the next tab (wrapping around).
+pub fn AppState.next_tab(mut s: AppState) {
+    let n = s.tabs.len()
+    if n == 0 {
+        s.active_idx = 0
+        return
+    }
+    s.active_idx = (s.active_idx + 1) % n
+    clear_active_unread(mut s)
+}
+
+/// Moves to the previous tab (wrapping around).
+pub fn AppState.prev_tab(mut s: AppState) {
+    let n = s.tabs.len()
+    if n == 0 {
+        s.active_idx = 0
+        return
+    }
+    if s.active_idx == 0 {
+        s.active_idx = n - 1
+    } else {
+        s.active_idx -= 1
+    }
+    clear_active_unread(mut s)
+}
+
+/// Borrows the currently active tab, if any tabs are open.
+pub fn AppState.active_tab(s: AppState) -> Option<view TabState> {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return .None
+    }
+    s.tabs.get_view(s.active_idx)
+}
+
+/// Returns the active tab's normalized channel name, if any.
+pub fn AppState.active_channel(s: AppState) -> Option<str> {
+    match s.active_tab() {
+        .Some(tab) => .Some(tab.channel.clone())
+        .None => .None
+    }
+}
+
+/// Records the dimensions of a decoded emote texture.
+pub fn AppState.register_decoded_emote(mut s: AppState, id: str, width: u32, height: u32) {
+    s.decoded_emotes.insert(id.clone(), DecodedEmoteSize { width, height })
+}
+
+/// Total number of emotes registered in the catalog.
+pub fn AppState.emote_count(s: AppState) -> u64 {
+    s.emotes.emote_count()
+}
+
+/// Total number of decoded emote images registered.
+pub fn AppState.decoded_emote_count(s: AppState) -> u64 {
+    s.decoded_emotes.len()
+}
+
+/// Scrolls the active tab up (older messages) by `lines`, clamped to message history.
+pub fn AppState.scroll_up(mut s: AppState, lines: u64) {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return
+    }
+    let idx = s.active_idx
+    let max_off = max_scroll_for_len(s.tabs[idx].messages.len())
+    let cur = s.tabs[idx].scroll_offset
+    let next = saturating_add(cur, lines)
+    s.tabs[idx].scroll_offset = if next > max_off { max_off } else { next }
+    if s.tabs[idx].scroll_offset > 0 {
+        s.tabs[idx].auto_scroll = false
+    }
+}
+
+/// Scrolls the active tab down (newer messages) by `lines`, re-enabling auto-scroll at bottom.
+pub fn AppState.scroll_down(mut s: AppState, lines: u64) {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return
+    }
+    let idx = s.active_idx
+    let cur = s.tabs[idx].scroll_offset
+    if lines >= cur {
+        s.tabs[idx].scroll_offset = 0
+        s.tabs[idx].auto_scroll = true
+    } else {
+        s.tabs[idx].scroll_offset = cur - lines
+    }
+}
+
+/// Jumps the active tab to the bottom and enables auto-scroll.
+pub fn AppState.scroll_bottom(mut s: AppState) {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return
+    }
+    let idx = s.active_idx
+    s.tabs[idx].scroll_offset = 0
+    s.tabs[idx].auto_scroll = true
+}
+
+/// Marks all messages in `channel` as deleted (for Twitch `CLEARCHAT`).
+pub fn AppState.clear_chat(mut s: AppState, channel: str) {
+    let norm = normalize_channel(channel)
+    if find_tab_idx(s.tabs, norm) is .Some(idx) {
+        let len = s.tabs[idx].messages.len()
+        for i in 0..len {
+            s.tabs[idx].messages[i].deleted = true
+        }
+    }
+}
+
+/// Marks a single message by ID in `channel` as deleted (for Twitch `CLEARMSG`).
+pub fn AppState.delete_message(mut s: AppState, channel: str, msg_id: str) -> bool {
+    let norm = normalize_channel(channel)
+    if find_tab_idx(s.tabs, norm) is .Some(idx) {
+        let len = s.tabs[idx].messages.len()
+        for i in 0..len {
+            if s.tabs[idx].messages[i].id == msg_id {
+                s.tabs[idx].messages[i].deleted = true
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Applies a backend event to state and returns any follow-up commands for the worker.
+pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<BackendCmd> {
+    let cmds: Vec<BackendCmd> = []
+    match move ev {
+        .Connected { nick, authenticated } => {
+            s.connected = true
+            s.nick = nick.clone()
+            s.authenticated = authenticated
+            if authenticated {
+                s.system_log.push("connected as $nick (authenticated)")
+            } else {
+                s.system_log.push("connected as $nick (anonymous)")
+            }
+            let n = s.tabs.len()
+            for i in 0..n {
+                s.tabs[i].conn_state = .Connecting
+                cmds.push(.JoinChannel(s.tabs[i].channel.clone()))
+            }
+        }
+        .Disconnected { reason } => {
+            s.connected = false
+            s.system_log.push("disconnected: $reason")
+            let n = s.tabs.len()
+            for i in 0..n {
+                s.tabs[i].conn_state = .Reconnecting
+            }
+        }
+        .ChannelJoined { channel } => {
+            let idx = ensure_tab_no_steal(mut s, channel)
+            s.tabs[idx].conn_state = .Joined
+        }
+        .ChannelRoomId { channel, room_id } => {
+            let idx = ensure_tab_no_steal(mut s, channel)
+            let norm = s.tabs[idx].channel.clone()
+            s.tabs[idx].room_id = .Some(room_id.clone())
+            cmds.push(.LoadChannelEmotes { channel: norm, room_id })
+        }
+        .MessageReceived(msg) => {
+            let norm = normalize_channel(msg.channel)
+            if norm.is_empty() {
+                return cmds
+            }
+            let idx = ensure_tab_no_steal(mut s, norm)
+            let color: Option<Rgb> = match msg.color {
+                .Some(c) => .Some(c)
+                .None => {
+                    if msg.author.is_empty() {
+                        .None
+                    } else {
+                        .Some(default_user_color(msg.author))
+                    }
+                }
+            }
+            let segments = msg.segments
+            let is_mention = msg.is_mention
+            if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+                let (tok_segs, tok_mention) = tokenize_message(msg.raw_text, norm, s.emotes, [], s.nick)
+                segments = tok_segs
+                if tok_mention {
+                    is_mention = true
+                }
+            }
+            queue_missing_emotes(mut s, segments, mut cmds)
+            let final_msg = ChatMessage {
+                id: msg.id,
+                channel: norm,
+                timestamp_ms: msg.timestamp_ms,
+                author: msg.author,
+                display_name: msg.display_name,
+                color,
+                badges: msg.badges,
+                raw_text: msg.raw_text,
+                segments,
+                kind: msg.kind,
+                deleted: msg.deleted,
+                is_mention,
+            }
+            push_message_to_tab(mut s, idx, move final_msg)
+        }
+        .GlobalEmotesLoaded { emotes } => {
+            s.emotes.set_global(emotes)
+        }
+        .ChannelEmotesLoaded { channel, emotes } => {
+            s.emotes.set_channel(channel, emotes)
+        }
+        .EmoteImageReady(decoded) => {
+            s.register_decoded_emote(decoded.id, decoded.width, decoded.height)
+        }
+        .EmoteImageFailed { id, error } => {
+            s.last_error = .Some(error.clone())
+            s.system_log.push("emote $id failed: $error")
+        }
+        .AuthUpdated(status) => {
+            match status {
+                .Authenticated { login, user_id: _ } => {
+                    s.authenticated = true
+                    s.nick = login.clone()
+                }
+                .Anonymous { nick } => {
+                    s.authenticated = false
+                    s.nick = nick.clone()
+                }
+                .DeviceCodePending { user_code: _, verification_uri: _, expires_in: _ } => {}
+                .Error(err) => {
+                    s.last_error = .Some(err.clone())
+                }
+            }
+            s.auth_status = move status
+        }
+        .SystemNotice { channel, text } => {
+            s.system_log.push(text.clone())
+            let target_idx: Option<u64> = match channel {
+                .Some(ch) => {
+                    let norm = normalize_channel(ch)
+                    if norm.is_empty() {
+                        .None
+                    } else {
+                        .Some(ensure_tab_no_steal(mut s, norm))
+                    }
+                }
+                .None => {
+                    if s.tabs.is_empty() {
+                        .None
+                    } else {
+                        .Some(s.active_idx)
+                    }
+                }
+            }
+            if target_idx is .Some(idx) {
+                let chan = s.tabs[idx].channel.clone()
+                let sys_msg = make_system_message(chan, text)
+                push_message_to_tab(mut s, idx, move sys_msg)
+            }
+        }
+    }
+    cmds
+}
+
+/// Processes a line of user input (either slash command or chat message) and returns commands.
+pub fn AppState.submit_input(mut s: AppState, text: str) -> Vec<BackendCmd> {
+    let cmds: Vec<BackendCmd> = []
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return cmds
+    }
+    if trimmed.byte(0) == '/' {
+        match parse_slash_command(trimmed) {
+            .Join(chan) => {
+                s.open_tab(chan)
+                cmds.push(.JoinChannel(chan))
+            }
+            .Part(opt_chan) => {
+                let target_idx: Option<u64> = match opt_chan {
+                    .Some(ch) => find_tab_idx(s.tabs, ch)
+                    .None => {
+                        if s.tabs.is_empty() { .None } else { .Some(s.active_idx) }
+                    }
+                }
+                if target_idx is .Some(idx) {
+                    if s.close_tab(idx) is .Some(removed) {
+                        cmds.push(.PartChannel(removed))
+                    }
+                } else {
+                    push_active_notice(mut s, "no matching channel to part")
+                }
+            }
+            .Tab(n) => {
+                if n == 0 || !s.switch_tab(n - 1) {
+                    push_active_notice(mut s, "tab $n out of range")
+                }
+            }
+            .Login => {
+                cmds.push(.StartDeviceLogin { client_id: s.config.twitch_client_id.clone() })
+            }
+            .Auth(token) => {
+                cmds.push(.LoginWithToken(token))
+            }
+            .Logout => {
+                cmds.push(.Logout)
+            }
+            .Clear => {
+                if !s.tabs.is_empty() && s.active_idx < s.tabs.len() {
+                    let idx = s.active_idx
+                    s.tabs[idx].messages.clear()
+                    s.tabs[idx].scroll_offset = 0
+                    s.tabs[idx].auto_scroll = true
+                }
+            }
+            .Demo => {
+                populate_demo(mut s)
+            }
+            .Kitty(mode) => {
+                s.config.kitty_mode = mode
+                push_active_notice(mut s, "kitty mode updated")
+            }
+            .Help => {
+                push_active_notice(
+                    mut s,
+                    "commands: /join #chan, /part [#chan], /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /help, /quit",
+                )
+            }
+            .Quit => {
+                cmds.push(.Shutdown)
+            }
+            .Unknown(msg) => {
+                push_active_notice(mut s, "unknown command: $msg")
+            }
+        }
+        return cmds
+    }
+
+    match s.active_channel() {
+        .Some(chan) => {
+            cmds.push(.SendMessage { channel: chan, text: trimmed })
+        }
+        .None => {
+            s.system_log.push("no active channel; use /join #channel")
+        }
+    }
+    cmds
+}
+
+priv fn new_tab(channel: str) -> TabState {
+    TabState {
+        channel: channel.clone(),
+        room_id: .None,
+        conn_state: .Disconnected,
+        messages: [],
+        scroll_offset: 0,
+        auto_scroll: true,
+        unread_count: 0,
+        mention_count: 0,
+        recent_users: [],
+    }
+}
+
+priv fn find_tab_idx(tabs: [TabState], norm_channel: str) -> Option<u64> {
+    for i in 0..tabs.len() {
+        if tabs[i].channel == norm_channel {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_tab_no_steal(mut s: AppState, channel: str) -> u64 {
+    let norm = normalize_channel(channel)
+    if find_tab_idx(s.tabs, norm) is .Some(idx) {
+        return idx
+    }
+    let idx = s.tabs.len()
+    s.tabs.push(new_tab(norm))
+    if idx == 0 {
+        s.active_idx = 0
+        clear_active_unread(mut s)
+    }
+    idx
+}
+
+priv fn clear_active_unread(mut s: AppState) {
+    if !s.tabs.is_empty() && s.active_idx < s.tabs.len() {
+        let idx = s.active_idx
+        s.tabs[idx].unread_count = 0
+        s.tabs[idx].mention_count = 0
+    }
+}
+
+priv fn max_scroll_for_len(len: u64) -> u64 {
+    if len == 0 { 0 } else { len - 1 }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn push_message_to_tab(mut s: AppState, idx: u64, move msg: ChatMessage) {
+    let author = msg.author.clone()
+    let is_mention = msg.is_mention
+    let is_chat = msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice
+
+    if !author.is_empty() && is_chat {
+        record_recent_user(mut s.tabs[idx].recent_users, author)
+    }
+
+    s.tabs[idx].messages.push(move msg)
+    let cap = s.config.max_scrollback
+    if cap > 0 && s.tabs[idx].messages.len() > cap {
+        let len = s.tabs[idx].messages.len()
+        let excess = len - cap
+        s.tabs[idx].messages = s.tabs[idx].messages.slice(excess, len)
+    }
+
+    let max_off = max_scroll_for_len(s.tabs[idx].messages.len())
+    if !s.tabs[idx].auto_scroll {
+        let next = saturating_add(s.tabs[idx].scroll_offset, 1)
+        s.tabs[idx].scroll_offset = if next > max_off { max_off } else { next }
+    } else {
+        s.tabs[idx].scroll_offset = 0
+    }
+
+    if idx != s.active_idx {
+        s.tabs[idx].unread_count += 1
+        if is_mention {
+            s.tabs[idx].mention_count += 1
+        }
+    } else {
+        s.tabs[idx].unread_count = 0
+        s.tabs[idx].mention_count = 0
+    }
+}
+
+priv fn record_recent_user(mut users: Vec<str>, user: str) {
+    for u in users {
+        if std.text.eq_fold(u, user) {
+            return
+        }
+    }
+    if users.len() >= 200 {
+        users = users.slice(1, users.len())
+    }
+    users.push(user.clone())
+}
+
+priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cmds: Vec<BackendCmd>) {
+    for seg in segments {
+        if seg is .Emote { id, code, provider, zero_width } {
+            if s.requested_emotes.insert(id.clone()) {
+                let entry = match s.emotes.lookup_by_id(id) {
+                    .Some(e) => e
+                    .None => {
+                        let url = match provider {
+                            .Twitch => "https://static-cdn.jtvnw.net/emoticons/v2/$id/default/dark/2.0"
+                            .SevenTvGlobal => "https://cdn.7tv.app/emote/$id/2x.webp"
+                            .SevenTvChannel => "https://cdn.7tv.app/emote/$id/2x.webp"
+                        }
+                        EmoteEntry {
+                            id: id.clone(),
+                            code: code.clone(),
+                            provider,
+                            zero_width,
+                            asset: EmoteAsset {
+                                url,
+                                width: 56,
+                                height: 56,
+                                animated: false,
+                                format: "webp",
+                            },
+                        }
+                    }
+                }
+                cmds.push(.FetchEmoteImage { emote: move entry })
+            }
+        }
+    }
+}
+
+priv fn make_system_message(channel: str, text: str) -> ChatMessage {
+    ChatMessage {
+        id: "",
+        channel: channel.clone(),
+        timestamp_ms: 0,
+        author: "system",
+        display_name: "system",
+        color: .Some(Rgb { r: 160, g: 160, b: 160 }),
+        badges: [],
+        raw_text: text.clone(),
+        segments: [.Text(text.clone())],
+        kind: .System,
+        deleted: false,
+        is_mention: false,
+    }
+}
+
+priv fn push_active_notice(mut s: AppState, text: str) {
+    s.system_log.push(text.clone())
+    if !s.tabs.is_empty() && s.active_idx < s.tabs.len() {
+        let idx = s.active_idx
+        let chan = s.tabs[idx].channel.clone()
+        let msg = make_system_message(chan, text)
+        push_message_to_tab(mut s, idx, move msg)
+    }
+}
+
+priv fn populate_demo(mut s: AppState) {
+    if s.tabs.is_empty() {
+        s.open_tab("bloodirino")
+    }
+    let idx = s.active_idx
+    let chan = s.tabs[idx].channel.clone()
+    let m1 = ChatMessage {
+        id: "demo-1",
+        channel: chan.clone(),
+        timestamp_ms: 1700000001000,
+        author: "alice",
+        display_name: "Alice",
+        color: .Some(default_user_color("alice")),
+        badges: [Badge { name: "moderator", version: "1" }],
+        raw_text: "welcome to #$chan!",
+        segments: [.Text("welcome to #$chan!")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let m2 = ChatMessage {
+        id: "demo-2",
+        channel: chan.clone(),
+        timestamp_ms: 1700000002000,
+        author: "bob",
+        display_name: "Bob",
+        color: .Some(default_user_color("bob")),
+        badges: [Badge { name: "subscriber", version: "12" }],
+        raw_text: "bloodirino demo mode active",
+        segments: [.Text("bloodirino demo mode active")],
+        kind: .Action,
+        deleted: false,
+        is_mention: false,
+    }
+    push_message_to_tab(mut s, idx, move m1)
+    push_message_to_tab(mut s, idx, move m2)
+}

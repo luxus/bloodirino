@@ -1,0 +1,107 @@
+namespace bloodirino_tool
+
+priv const ALLOWED_GIT_URL: str = "https://github.com/anomalyco/blood.git"
+
+priv const FORBIDDEN_PACKAGES: [str; 7] = [
+    "webview",
+    "webkit",
+    "electron",
+    "cef",
+    "tauri",
+    "wry",
+    "openssl",
+]
+
+/// Strips ANSI CSI escape sequences from `raw`.
+pub fn strip_ansi(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 27 && i + 1 < bytes.len() && bytes[i + 1] == '[' {
+            i += 2
+            while i < bytes.len() {
+                let c = bytes[i]
+                i += 1
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn extract_quoted_after(line: str, key: str) -> Option<view str> {
+    let pos = match (try line.find(key)) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    let after: view str = line[(pos + key.len())..line.len()]
+    let trimmed = after.trim_view()
+    if !trimmed.starts_with("\"") {
+        return .None
+    }
+    let rest: view str = trimmed[1..trimmed.len()]
+    let end = match (try rest.find("\"")) {
+        .Ok(e) => e
+        .Err(_) => return .None
+    }
+    .Some(rest[0..end])
+}
+
+priv fn is_forbidden_package(name: str) -> bool {
+    let low = ascii_lower(name)
+    for i in 0..FORBIDDEN_PACKAGES.len() {
+        if low.contains(FORBIDDEN_PACKAGES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a Blood `package.lock` file: non-empty dependency list, no forbidden
+/// WebView/Electron/CEF/OpenSSL packages, and only trusted `anomalyco/blood.git` sources.
+pub fn check_blood_lock_text(text: str) -> Result<Vec<str>, str> {
+    let lines = text.lines()
+    let seen_deps: u64 = 0
+    let problems: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = strip_ansi(lines[i]).trim()
+        if line == "" || line.starts_with("//") { continue }
+        if line.starts_with("name:") {
+            if extract_quoted_after(line, "name:") is .Some(name) {
+                seen_deps += 1
+                if is_forbidden_package(name) {
+                    problems.push("forbidden package in blood/package.lock: $name")
+                }
+            }
+        } else if line.starts_with("url:") {
+            if extract_quoted_after(line, "url:") is .Some(url) {
+                if url != ALLOWED_GIT_URL {
+                    problems.push("untrusted git dependency URL in blood/package.lock: $url")
+                }
+            }
+        }
+    }
+    if seen_deps == 0 {
+        return .Err("dep-budget check: blood/package.lock contains no locked dependencies")
+    }
+    .Ok(move problems)
+}
+
+/// Reads and validates a lockfile at `path` against the dependency budget.
+pub fn run_dep_budget_file(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return .Err("dep-budget check: failed to read lockfile: $path") }
+    check_blood_lock_text(text)
+}
+
+/// Validates `blood/package.lock` inside `repo_root` against the dependency budget.
+pub fn run_dep_budget_repo(repo_root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let lock_path = std.path.join(repo_root, "blood/package.lock")
+    run_dep_budget_file(lock_path)
+}

@@ -1,0 +1,291 @@
+namespace bloodirino_net
+
+priv fn sample_global_json() -> str {
+    """
+{
+  "id": "global",
+  "emotes": [
+    {
+      "id": "60ae958e229664e8667aea38",
+      "name": "KappaZW",
+      "flags": 1,
+      "data": {
+        "listed": true,
+        "animated": true,
+        "host": {
+          "url": "//cdn.7tv.app/emote/60ae958e229664e8667aea38",
+          "files": [
+            { "name": "1x.webp", "width": 32, "height": 32, "frame_count": 4, "format": "WEBP" },
+            { "name": "2x.png", "width": 64, "height": 64, "frame_count": 1, "format": "PNG" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "hidden01",
+      "name": "UnlistedEmote",
+      "flags": 0,
+      "data": {
+        "listed": false,
+        "host": {
+          "url": "//cdn.7tv.app/emote/hidden01",
+          "files": [
+            { "name": "1x.png", "width": 32, "height": 32, "format": "PNG" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "evil01",
+      "name": "BadHost",
+      "flags": 0,
+      "data": {
+        "listed": true,
+        "host": {
+          "url": "//evil.example/emote/evil01",
+          "files": [
+            { "name": "1x.png", "width": 32, "height": 32, "format": "PNG" }
+          ]
+        }
+      }
+    }
+  ]
+}
+"""
+}
+
+priv fn sample_user_json() -> str {
+    """
+{
+  "id": "12345",
+  "emote_set": {
+    "id": "set1",
+    "emotes": [
+      {
+        "id": "chan01",
+        "name": "POGGERS",
+        "flags": 0,
+        "data": {
+          "listed": true,
+          "animated": false,
+          "host": {
+            "url": "//cdn.7tv.app/emote/chan01",
+            "files": [
+              { "name": "1x.webp", "width": 32, "height": 32, "frame_count": 1, "format": "WEBP" },
+              { "name": "2x.webp", "width": 64, "height": 64, "frame_count": 1, "format": "WEBP" }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
+"""
+}
+
+test "seventv global and channel fetch via http stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v3/emote-sets/global", 200, sample_global_json())
+        http.ClientStubCtrl.on_get("/v3/users/twitch/998877", 200, sample_user_json())
+
+        let globals: Vec<bloodirino_core.EmoteEntry> = fetch_global_emotes()?
+        assert(globals.len() == 1)
+        assert(globals[0].code == "KappaZW")
+        assert(globals[0].provider == .SevenTvGlobal)
+        assert(globals[0].zero_width)
+        assert(globals[0].asset.url == "https://cdn.7tv.app/emote/60ae958e229664e8667aea38/2x.png")
+        assert(globals[0].asset.format == "png")
+
+        let chans: Vec<bloodirino_core.EmoteEntry> = fetch_channel_emotes("998877")?
+        assert(chans.len() == 1)
+        assert(chans[0].code == "POGGERS")
+        assert(chans[0].provider == .SevenTvChannel)
+        assert(!chans[0].zero_width)
+        assert(chans[0].asset.url == "https://cdn.7tv.app/emote/chan01/2x.webp")
+    }
+}
+
+test "seventv rejects non-cdn host and path traversal" {
+    let bad_host: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("//evil.example/emote/1", "1x.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_host.is_err())
+
+    let bad_scheme: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("http://cdn.7tv.app/emote/1", "1x.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_scheme.is_err())
+
+    let bad_file: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("//cdn.7tv.app/emote/1", "../secret.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_file.is_err())
+}
+
+test "twitch validate_token parses user and rejects 401" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/oauth2/validate",
+            200,
+            "{\"login\":\"streamer\",\"user_id\":\"777\",\"scopes\":[\"chat:read\",\"chat:edit\"]}",
+        )
+        let creds: bloodirino_core.AuthCredentials = validate_token("oauth:tok_abc")?
+        assert(creds.login == "streamer")
+        assert(creds.user_id == "777")
+        assert(creds.access_token == "tok_abc")
+        assert(creds.scopes == ["chat:read", "chat:edit"])
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/oauth2/validate", 401, "{\"status\":401,\"message\":\"invalid access token\"}")
+        let res: Result<bloodirino_core.AuthCredentials, NetError> = try {
+            .Ok(validate_token("bad_tok")?)
+        } catch {
+            err => .Err(err),
+        }
+        assert(res.is_err())
+    }
+}
+
+test "twitch device code flow handles pending authorized and expired" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/oauth2/device",
+            200,
+            "{\"device_code\":\"dev123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}",
+        )
+        let started: DeviceCodeResponse = start_device_flow("cid123")?
+        assert(started.device_code == "dev123")
+        assert(started.user_code == "ABCD-EFGH")
+        assert(started.expires_in == 1800)
+        assert(started.interval == 5)
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/oauth2/token",
+            400,
+            "{\"status\":400,\"message\":\"authorization_pending\"}",
+        )
+        let p: DevicePollResult = poll_device_token("cid123", "dev123")?
+        assert(p == .Pending)
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/oauth2/token",
+            200,
+            "{\"access_token\":\"newtok\",\"refresh_token\":\"reftok\",\"scope\":[\"chat:read\",\"chat:edit\"]}",
+        )
+        let a: DevicePollResult = poll_device_token("cid123", "dev123")?
+        assert(a == .Authorized {
+            access_token: "newtok",
+            refresh_token: .Some("reftok"),
+            scopes: ["chat:read", "chat:edit"],
+        })
+    }
+
+    let expired: DevicePollResult = parse_device_poll_response(400, "{\"message\":\"expired_token\"}")?
+    assert(expired == .Expired)
+    let denied: DevicePollResult = parse_device_poll_response(400, "{\"error\":\"access_denied\"}")?
+    assert(denied == .Denied)
+    let slow: DevicePollResult = parse_device_poll_response(400, "{\"message\":\"slow_down\"}")?
+    assert(slow == .SlowDown)
+}
+
+test "implicit url and anon nick formatting" {
+    let url: str = build_implicit_auth_url("my client", "http://localhost:8080/cb")
+    assert(url.contains("client_id=my%20client"))
+    assert(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcb"))
+    assert(url.contains("scope=chat%3Aread+chat%3Aedit"))
+    assert(generate_anon_nick(42) == "justinfan00042")
+    assert(generate_anon_nick(123456) == "justinfan23456")
+}
+
+priv fn make_animated_webp_with_chunk(chunk_fourcc: str, chunk_payload: [u8]) -> Vec<u8> {
+    let sub_pad: u64 = chunk_payload.len() & 1
+    let anmf_size: u32 = (16 + 8 + chunk_payload.len() + sub_pad).to_u32()
+    let vp8x_payload: [u8; 10] = [2, 0, 0, 0, 1, 0, 0, 1, 0, 0]
+    let riff_size: u32 = (4 + 8 + 10 + 8 + anmf_size.to_u64()).to_u32()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WEBP")
+    b.push_str("VP8X")
+    b.push_u32_le(10)
+    b.push_bytes(vp8x_payload)
+    b.push_str("ANMF")
+    b.push_u32_le(anmf_size)
+    // 16-byte ANMF header (x, y, w-1, h-1, duration, flags)
+    for _i in 0..16 {
+        b.push_byte(0)
+    }
+    b.push_str(chunk_fourcc)
+    b.push_u32_le(chunk_payload.len().to_u32())
+    b.push_bytes(chunk_payload)
+    if sub_pad == 1 {
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "extract_webp_first_frame unwraps ANMF VP8L and decodes via image.decode" {
+    let src_img: image.Image = image.Image {
+        w: 2,
+        h: 2,
+        pixels: [
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 0, 255,
+        ],
+    }
+    let static_webp: Vec<u8> = try { image.webp_encode(src_img)? } catch {
+        err => fail NetError.ImageDecode("webp_encode failed: $err"),
+    }
+    // Extract the raw VP8L chunk payload from the encoded static WebP (starts at offset 20).
+    assert(static_webp.len() > 20)
+    let vp8l_payload: Vec<u8> = static_webp.slice(20, static_webp.len())
+    let anim_webp: Vec<u8> = make_animated_webp_with_chunk("VP8L", vp8l_payload.view_of())
+
+    let .Some(extracted) = extract_webp_first_frame(anim_webp.view_of()) else {
+        fail NetError.ImageDecode("expected extracted WebP frame")
+    }
+    let decoded: bloodirino_core.DecodedEmote = decode_emote_bytes(anim_webp.view_of(), "em1", "Test")?
+    assert(decoded.width == 2)
+    assert(decoded.height == 2)
+    assert(decoded.rgba.len() == 16)
+    assert(extracted.len() > 20)
+
+    // Non-animated input returns None cleanly.
+    assert(extract_webp_first_frame(static_webp.view_of()).is_none())
+}
+
+test "irc ws multi-line framing and command formatting" {
+    let lines: Vec<str> = split_irc_lines("PING :tmi.twitch.tv\r\n:u!u@u.tmi.twitch.tv PRIVMSG #chan :hi\r\n\r\n")
+    assert(lines.len() == 2)
+    assert(lines[0] == "PING :tmi.twitch.tv")
+    assert(lines[1] == ":u!u@u.tmi.twitch.tv PRIVMSG #chan :hi")
+
+    assert(format_cap_req().contains("twitch.tv/tags"))
+    assert(format_pass("oauth:abc")? == "PASS oauth:abc")
+    assert(format_pass("abc")? == "PASS oauth:abc")
+    assert(format_nick("justinfan12345")? == "NICK justinfan12345")
+    assert(format_join("#Forsen")? == "JOIN #forsen")
+    assert(format_part("Forsen")? == "PART #forsen")
+    assert(format_privmsg("#Forsen", "Kappa")? == "PRIVMSG #forsen :Kappa")
+    assert(format_pong("tmi.twitch.tv")? == "PONG :tmi.twitch.tv")
+
+    let injected: Result<str, NetError> = try {
+        .Ok(format_privmsg("#chan", "hi\r\nQUIT")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(injected.is_err())
+}

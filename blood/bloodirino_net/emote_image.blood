@@ -1,0 +1,217 @@
+namespace bloodirino_net
+
+/// Maximum downloaded emote image size (2 MiB).
+pub const MAX_EMOTE_BYTES: u64 = 2097152
+
+/// Maximum decoded emote pixel count (`512 * 512`).
+pub const MAX_EMOTE_PIXELS: u64 = 262144
+
+/// Allowed Twitch badge/emote CDN host.
+pub const TWITCH_CDN_HOST: str = "static-cdn.jtvnw.net"
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn fourcc_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a
+        && bytes[off + 1] == b
+        && bytes[off + 2] == c
+        && bytes[off + 3] == d
+}
+
+priv fn wrap_webp_chunk(fourcc_start: u64, bytes: [u8], payload_start: u64, payload_len: u64) -> Vec<u8> {
+    let pad: u64 = payload_len & 1
+    let riff_size: u32 = (4 + 8 + payload_len + pad).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20 + payload_len + pad)
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WEBP")
+    out.push_bytes(bytes[fourcc_start..fourcc_start + 4])
+    out.push_u32_le(payload_len.to_u32())
+    out.push_bytes(bytes[payload_start..payload_start + payload_len])
+    if pad == 1 {
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Scans an animated RIFF/WEBP (`VP8X` + `ANMF`) container and wraps the first
+/// embedded `VP8 ` or `VP8L` chunk in a valid standalone `RIFF....WEBP` header.
+///
+/// Returns `.None` if `bytes` is not an animated WebP containing a valid first frame.
+pub fn extract_webp_first_frame(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 {
+        return .None
+    }
+    if !fourcc_eq(bytes, 0, 82, 73, 70, 70) || !fourcc_eq(bytes, 8, 87, 69, 66, 80) {
+        return .None
+    }
+    let riff_declared: u64 = read_u32_le(bytes, 4).to_u64() + 8
+    let limit: u64 = if riff_declared < bytes.len() { riff_declared } else { bytes.len() }
+    let pos: u64 = 12
+    loop {
+        if pos + 8 > limit {
+            return .None
+        }
+        let chunk_size: u64 = read_u32_le(bytes, pos + 4).to_u64()
+        let payload_start: u64 = pos + 8
+        if payload_start > limit || chunk_size > limit - payload_start {
+            return .None
+        }
+        let pad: u64 = chunk_size & 1
+        // Match "ANMF"
+        if fourcc_eq(bytes, pos, 65, 78, 77, 70) {
+            // ANMF header is 16 bytes before embedded sub-chunks.
+            if chunk_size < 16 {
+                return .None
+            }
+            let anmf_end: u64 = payload_start + chunk_size
+            let sub: u64 = payload_start + 16
+            loop {
+                if sub + 8 > anmf_end {
+                    return .None
+                }
+                let sub_size: u64 = read_u32_le(bytes, sub + 4).to_u64()
+                let sub_payload: u64 = sub + 8
+                if sub_payload > anmf_end || sub_size > anmf_end - sub_payload {
+                    return .None
+                }
+                // Match "VP8 " or "VP8L"
+                let is_vp8: bool = fourcc_eq(bytes, sub, 86, 80, 56, 32)
+                let is_vp8l: bool = fourcc_eq(bytes, sub, 86, 80, 56, 76)
+                if is_vp8 || is_vp8l {
+                    return .Some(wrap_webp_chunk(sub, bytes, sub_payload, sub_size))
+                }
+                let sub_pad: u64 = sub_size & 1
+                let next_sub: u64 = sub_payload + sub_size + sub_pad
+                if next_sub <= sub {
+                    return .None
+                }
+                sub = next_sub
+            }
+        }
+        let next_pos: u64 = payload_start + chunk_size + pad
+        if next_pos <= pos {
+            return .None
+        }
+        pos = next_pos
+    }
+}
+
+/// Decodes PNG, static WebP, animated WebP (first frame), or GIF bytes into RGBA8.
+pub fn decode_emote_bytes(
+    bytes: [u8],
+    id: str,
+    code: str,
+) -> bloodirino_core.DecodedEmote fails { NetError } {
+    if bytes.len() > MAX_EMOTE_BYTES {
+        fail .TooLarge
+    }
+    let caps: image.Caps = image.Caps {
+        max_pixels: MAX_EMOTE_PIXELS,
+        max_chunks: 1024,
+    }
+    let img: image.Image = match extract_webp_first_frame(bytes) {
+        .Some(frame) => try { image.decode(frame.view_of(), caps)? } catch {
+            err => fail .ImageDecode("failed decoding animated webp frame: $err"),
+        },
+        .None => try { image.decode(bytes, caps)? } catch {
+            err => fail .ImageDecode("failed decoding emote image: $err"),
+        },
+    }
+    bloodirino_core.DecodedEmote {
+        id: id.clone(),
+        code: code.clone(),
+        width: img.w,
+        height: img.h,
+        rgba: img.pixels,
+    }
+}
+
+/// Validates a cache filename component (ASCII alphanumeric, `-`, `_` only).
+pub fn sanitize_cache_component(s: str) -> str fails { NetError } {
+    if s.is_empty() {
+        fail .InvalidUrl("empty cache key component")
+    }
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        let ok: bool = (ch >= 65 && ch <= 90)
+            || (ch >= 97 && ch <= 122)
+            || (ch >= 48 && ch <= 57)
+            || ch == 45
+            || ch == 95
+        if !ok {
+            fail .InvalidUrl("invalid character in cache key component")
+        }
+    }
+    s.clone()
+}
+
+/// Computes `<cache_dir>/<id>.<format>` for an emote entry.
+pub fn emote_cache_path(cache_dir: str, emote: bloodirino_core.EmoteEntry) -> str fails { NetError } {
+    let safe_id: str = sanitize_cache_component(emote.id)?
+    let ext_raw: str = if emote.asset.format.is_empty() { "webp" } else { emote.asset.format }
+    let safe_ext: str = sanitize_cache_component(ext_raw)?
+    std.path.join(cache_dir, "$safe_id.$safe_ext")
+}
+
+priv fn validate_emote_download_url(emote: bloodirino_core.EmoteEntry) fails { NetError } {
+    match emote.provider {
+        .SevenTvGlobal | .SevenTvChannel => validate_https_host(emote.asset.url, SEVENTV_CDN_HOST)?,
+        .Twitch => validate_https_host(emote.asset.url, TWITCH_CDN_HOST)?,
+    }
+}
+
+/// Fetches, caches, and decodes an emote image inside an explicit `cache_dir`.
+pub fn fetch_emote_image_in(
+    cache_dir: str,
+    emote: bloodirino_core.EmoteEntry,
+) -> bloodirino_core.DecodedEmote needs { http.Client, std.sys.Fs } fails { NetError } {
+    validate_emote_download_url(emote)?
+    let path: str = emote_cache_path(cache_dir, emote)?
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed checking emote cache"),
+    }
+    if exists {
+        let cached: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded_nofollow(path, MAX_EMOTE_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io("failed reading cached emote"),
+        }
+        return decode_emote_bytes(cached.view_of(), emote.id, emote.code)?
+    }
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_EMOTE_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get(emote.asset.url, opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("emote image fetch failed with HTTP ${resp.status}")
+    }
+    if resp.body.len() > MAX_EMOTE_BYTES {
+        fail .TooLarge
+    }
+    let decoded: bloodirino_core.DecodedEmote = decode_emote_bytes(resp.body.view_of(), emote.id, emote.code)?
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed creating emote cache dir"),
+    }
+    try { std.sys.Fs.write_atomic(path, resp.body.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io("failed writing emote cache file"),
+    }
+    decoded
+}
+
+/// Fetches, caches (under XDG emote cache dir), and decodes an emote image.
+pub fn fetch_emote_image(
+    emote: bloodirino_core.EmoteEntry,
+) -> bloodirino_core.DecodedEmote needs { http.Client, std.sys.Env, std.sys.Fs } fails { NetError } {
+    let dir: str = bloodirino_platform.cache_dir()
+    fetch_emote_image_in(dir, emote)?
+}
