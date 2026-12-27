@@ -19,6 +19,9 @@ pub struct TabState {
     pub unread_count: u64
     pub mention_count: u64
     pub recent_users: Vec<str>
+    pub self_display_name: Option<str> = .None
+    pub self_color: Option<Rgb> = .None
+    pub self_badges: Vec<Badge> = []
 }
 
 /// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
@@ -271,6 +274,16 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
             s.tabs[idx].room_id = .Some(room_id.clone())
             cmds.push(.LoadChannelEmotes { channel: norm, room_id })
         }
+        .UserStateUpdated { channel, display_name, color, badges } => {
+            let idx = ensure_tab_no_steal(mut s, channel)
+            if display_name is .Some(dn) && !dn.is_empty() {
+                s.tabs[idx].self_display_name = .Some(dn)
+            }
+            if color is .Some(c) {
+                s.tabs[idx].self_color = .Some(c)
+            }
+            s.tabs[idx].self_badges = badges
+        }
         .MessageReceived(msg) => {
             let norm = normalize_channel(msg.channel)
             if norm.is_empty() {
@@ -376,9 +389,32 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
 
 /// Processes a line of user input (either slash command or chat message) and returns commands.
 pub fn AppState.submit_input(mut s: AppState, text: str) -> Vec<BackendCmd> {
+    s.submit_input_at(text, 0)
+}
+
+/// Processes a line of user input at `now_ms`, locally echoing authenticated messages (and `/me`
+/// actions) using cached `USERSTATE` identity because Twitch IRC does not echo your own `PRIVMSG`.
+pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<BackendCmd> {
     let cmds: Vec<BackendCmd> = []
     let trimmed = text.trim()
     if trimmed.is_empty() {
+        return cmds
+    }
+    if trimmed.starts_with("/me ") {
+        let action_body = trimmed[4..trimmed.len()].trim()
+        if !action_body.is_empty() {
+            match s.active_channel() {
+                .Some(chan) => {
+                    cmds.push(.SendMessage { channel: chan.clone(), text: trimmed })
+                    if s.authenticated {
+                        echo_local_message(mut s, chan, action_body, .Action, now_ms, mut cmds)
+                    }
+                }
+                .None => {
+                    s.system_log.push("no active channel; use /join #channel")
+                }
+            }
+        }
         return cmds
     }
     if trimmed.byte(0) == '/' {
@@ -449,13 +485,54 @@ pub fn AppState.submit_input(mut s: AppState, text: str) -> Vec<BackendCmd> {
 
     match s.active_channel() {
         .Some(chan) => {
-            cmds.push(.SendMessage { channel: chan, text: trimmed })
+            cmds.push(.SendMessage { channel: chan.clone(), text: trimmed.clone() })
+            if s.authenticated {
+                echo_local_message(mut s, chan, trimmed, .Chat, now_ms, mut cmds)
+            }
         }
         .None => {
             s.system_log.push("no active channel; use /join #channel")
         }
     }
     cmds
+}
+
+priv fn echo_local_message(
+    mut s: AppState,
+    channel: str,
+    body: str,
+    kind: MessageKind,
+    now_ms: u64,
+    mut cmds: Vec<BackendCmd>,
+) {
+    let idx = ensure_tab_no_steal(mut s, channel)
+    let norm = s.tabs[idx].channel.clone()
+    let display_name = match s.tabs[idx].self_display_name {
+        .Some(dn) => dn.clone()
+        .None => s.nick.clone()
+    }
+    let color: Option<Rgb> = match s.tabs[idx].self_color {
+        .Some(c) => .Some(c)
+        .None => .Some(default_user_color(s.nick))
+    }
+    let badges = s.tabs[idx].self_badges.clone()
+    let (segments, _) = tokenize_message(body, norm, s.emotes, [], "")
+    queue_missing_emotes(mut s, segments, mut cmds)
+    let msg = ChatMessage {
+        id: "local-echo",
+        channel: norm,
+        timestamp_ms: now_ms,
+        author: s.nick.clone(),
+        display_name,
+        color,
+        badges,
+        raw_text: body.clone(),
+        segments,
+        kind,
+        deleted: false,
+        is_mention: false,
+    }
+    push_message_to_tab(mut s, idx, move msg)
 }
 
 priv fn new_tab(channel: str) -> TabState {

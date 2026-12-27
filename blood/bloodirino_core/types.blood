@@ -176,6 +176,7 @@ pub enum BackendEvent {
     Disconnected { reason: str }
     ChannelJoined { channel: str }
     ChannelRoomId { channel: str, room_id: str }
+    UserStateUpdated { channel: str, display_name: Option<str>, color: Option<Rgb>, badges: Vec<Badge> }
     MessageReceived(ChatMessage)
     GlobalEmotesLoaded { emotes: Vec<EmoteEntry> }
     ChannelEmotesLoaded { channel: str, emotes: Vec<EmoteEntry> }

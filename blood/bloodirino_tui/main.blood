@@ -327,6 +327,7 @@ priv fn handle_live_key_event(
     mut state: TuiState,
     ev: terminal.Event,
     worker: WorkerHandle,
+    now_ms: u64,
     mut pending_kitty_mode: Option<bloodirino_core.KittyMode>,
 ) -> bool {
     match ev {
@@ -386,7 +387,7 @@ priv fn handle_live_key_event(
                         _ => {}
                     }
                 }
-                let cmds = app.submit_input(text)
+                let cmds = app.submit_input_at(text, now_ms)
                 forward_cmds(worker, move cmds)
                 return false
             }
@@ -695,7 +696,7 @@ priv fn run_live_tui_inner(
     eff_kitty: bloodirino_core.KittyMode,
     worker: WorkerHandle,
 ) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
     let h = tui.open_host(rcfg)
@@ -808,7 +809,9 @@ priv fn run_live_tui_inner(
                     }
                 } else {
                     let pending_mode: Option<bloodirino_core.KittyMode> = .None
-                    if handle_live_key_event(mut app, mut state, ev, worker, mut pending_mode) {
+                    let wall_ns = std.sys.Clock.wall().ns
+                    let now_ms: u64 = if wall_ns > 0 { (wall_ns / 1000000).to_u64() } else { 0 }
+                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, mut pending_mode) {
                         quit = true
                         break
                     }

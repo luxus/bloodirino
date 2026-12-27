@@ -102,6 +102,15 @@ priv fn handle_irc_line(
             }
             false
         }
+        .UserState { channel, display_name, color, badges } => {
+            emit_event(evt_tx, .UserStateUpdated {
+                channel: channel.clone(),
+                display_name: display_name.clone(),
+                color,
+                badges: badges.clone(),
+            })
+            false
+        }
         .Notice { channel, text, .. } => {
             let target: Option<str> = if channel.is_empty() { .None } else { .Some(channel.clone()) }
             emit_notice(evt_tx, move target, text.clone())
