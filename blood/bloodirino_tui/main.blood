@@ -503,6 +503,7 @@ priv fn sync_tui_snapshot(
             })
         }
     }
+    sync_decoded_badge_entries(app, kitty_cache, mut state)
 }
 
 priv fn handle_tab_completion(app: bloodirino_core.AppState, mut state: TuiState) -> bool {
@@ -970,6 +971,7 @@ priv fn run_live_tui_inner(
     single_pane: bool,
     rex_block: str,
     exe_path: str,
+    resume_cmd: str,
     kitty_flag: Option<str>,
     osc7577_token: Option<str>,
 ) -> u8
@@ -1014,10 +1016,10 @@ priv fn run_live_tui_inner(
     emit_status(.Working, .None, .Some("#$init_chan"), .Some("Connecting to #$init_chan"), mut osc_buf, mut h)
     let my_pid = std.os.current_pid()
     let reported_resume = false
-    if osc7577_token is .Some(rtok) && !exe_path.is_empty() && single_pane {
+    if osc7577_token is .Some(rtok) && !resume_cmd.is_empty() && single_pane {
         let now_ns = std.sys.Clock.wall().ns
         let unix_sec: u64 = if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 }
-        let argv = build_resume_argv(exe_path, init_chan, kitty_flag, !cfg.mention_sound)
+        let argv = build_resume_argv(resume_cmd, init_chan, kitty_flag, !cfg.mention_sound)
         osc_buf.clear()
         if bloodirino_kitty.encode_osc7577_resume(my_pid, unix_sec, argv.view_of(), .None, rtok, mut osc_buf) {
             let _ = h.write(osc_buf.view_of())
@@ -1295,6 +1297,16 @@ priv fn run_probe_live(
                                                 let _ = write_stdout("DECODE_FAIL Twitch Kappa: $err\n")
                                             }
                                         }
+                                        let g_badges = (try bloodirino_net.fetch_global_badges_live()).ok() ?? []
+                                        let c_badges = (try bloodirino_net.fetch_channel_badges_live(rid)).ok() ?? []
+                                        let _ = write_stdout("BADGES #$channel: global=${g_badges.len()} channel=${c_badges.len()}\n")
+                                        let probe_b: Option<bloodirino_core.BadgeEntry> = if !c_badges.is_empty() { .Some(c_badges[0].clone()) } else if !g_badges.is_empty() { .Some(g_badges[0].clone()) } else { .None }
+                                        if probe_b is .Some(be) {
+                                            match (try bloodirino_net.fetch_emote_image_live(bloodirino_core.badge_to_emote_entry(be))) {
+                                                .Ok(dec) => { let _ = write_stdout("DECODED_BADGE ${be.set_id}/${be.version} ${dec.width}x${dec.height}\n") }
+                                                .Err(err) => { let _ = write_stdout("DECODE_BADGE_FAIL ${be.set_id}/${be.version}: $err\n") }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1442,6 +1454,7 @@ pub fn main() -> u8 {
             rex_rename_current_block(rex_block, cfg.channels[0])
         }
 
+        let resume_cmd = resume_command_name(exe_path)
         let initial_channels = cfg.channels.clone()
         let pair = create_worker_pair()
         let StubWorkerPair { handle, cmd_rx, evt_tx } = move pair
@@ -1454,7 +1467,7 @@ pub fn main() -> u8 {
                 }
 
                 provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-                    exit_code = run_live_tui_inner(cfg, eff_kitty, handle, use_single_pane, rex_block, exe_path, kitty_flag, osc7577_token)
+                    exit_code = run_live_tui_inner(cfg, eff_kitty, handle, use_single_pane, rex_block, exe_path, resume_cmd, kitty_flag, osc7577_token)
                 }
 
                 let _ = send_cmd(handle, .Shutdown)

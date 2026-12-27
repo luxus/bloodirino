@@ -257,36 +257,196 @@ pub fn format_timestamp_hhmm(ts_ms: u64) -> str {
     "${hh / 10}${hh % 10}:${mm / 10}${mm % 10}"
 }
 
-/// Returns compact Twitch badge shorthand (`[B]`, `[M]`, `[V]`, `[S]`, etc.).
+priv fn is_short_digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 3 {
+        return false
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_digits(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return 0
+        }
+        n = n * 10 + (ch - 48).to_u64()
+    }
+    n
+}
+
+priv fn fallback_badge_tag(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for i in 0..name.len() {
+        if count >= 2 {
+            break
+        }
+        let ch = name.byte(i)
+        if ch >= 97 && ch <= 122 {
+            std.text.push_char(mut out, std.text.Char((ch - 32).to_u32()))
+            count += 1
+        } else if (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) {
+            std.text.push_char(mut out, std.text.Char(ch.to_u32()))
+            count += 1
+        }
+    }
+    if out.is_empty() { "[*]" } else { "[$out]" }
+}
+
+/// Returns compact colored fallback shorthand for every standard Twitch badge (`[B]`, `[M]`,
+/// `[V]`, `[S12]`, `[F]`, `[✓]`, `[Pr]`, `[Tb]`, `[♦]`, `[G]`, etc.).
 pub fn badge_label(b: bloodirino_core.Badge) -> str {
     if b.name == "broadcaster" {
         "[B]"
     } else if b.name == "moderator" {
         "[M]"
+    } else if b.name == "lead_moderator" {
+        "[LM]"
     } else if b.name == "vip" {
         "[V]"
     } else if b.name == "subscriber" {
-        "[S]"
+        if b.version != "0" && b.version != "1" && is_short_digits(b.version) {
+            "[S${b.version}]"
+        } else {
+            "[S]"
+        }
+    } else if b.name == "founder" {
+        "[F]"
     } else if b.name == "partner" {
-        "[P]"
-    } else if b.name == "staff" || b.name == "admin" {
-        "[!]"
+        "[✓]"
+    } else if b.name == "staff" {
+        "[ST]"
+    } else if b.name == "admin" {
+        "[AD]"
+    } else if b.name == "global_mod" {
+        "[GM]"
+    } else if b.name == "premium" {
+        "[Pr]"
+    } else if b.name == "turbo" {
+        "[Tb]"
+    } else if b.name == "bits" {
+        "[♦]"
+    } else if b.name == "bits-leader" {
+        "[♦#]"
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        "[G]"
+    } else if b.name == "hype-train" {
+        "[HT]"
+    } else if b.name == "artist-badge" {
+        "[Ar]"
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") { "[P1]" } else { "[P2]" }
+    } else if b.name == "ambassador" {
+        "[Am]"
+    } else if b.name == "dj" {
+        "[DJ]"
+    } else if b.name == "bot-badge" {
+        "[BOT]"
+    } else if b.name == "no_audio" {
+        "[NA]"
+    } else if b.name == "no_video" {
+        "[NV]"
+    } else if b.name == "glhf-pledge" {
+        "[GL]"
     } else {
-        "[*]"
+        fallback_badge_tag(b.name)
     }
 }
 
 priv fn badge_color(b: bloodirino_core.Badge) -> tui.Color {
     if b.name == "broadcaster" {
         tui.Color.rgb(233, 25, 22)
-    } else if b.name == "moderator" {
+    } else if b.name == "moderator" || b.name == "lead_moderator" || b.name == "global_mod" {
         tui.Color.rgb(0, 173, 3)
     } else if b.name == "vip" {
         tui.Color.rgb(224, 5, 185)
-    } else if b.name == "subscriber" {
+    } else if b.name == "subscriber" || b.name == "partner" {
         tui.Color.rgb(145, 70, 255)
+    } else if b.name == "founder" || b.name == "staff" {
+        tui.Color.rgb(169, 112, 255)
+    } else if b.name == "admin" {
+        tui.Color.rgb(250, 172, 40)
+    } else if b.name == "premium" {
+        tui.Color.rgb(0, 160, 214)
+    } else if b.name == "turbo" {
+        tui.Color.rgb(100, 65, 165)
+    } else if b.name == "bits" {
+        let amt = parse_u64_digits(b.version)
+        if amt >= 100000 {
+            tui.Color.rgb(245, 183, 0)
+        } else if amt >= 10000 {
+            tui.Color.rgb(239, 68, 68)
+        } else if amt >= 5000 {
+            tui.Color.rgb(59, 130, 246)
+        } else if amt >= 1000 {
+            tui.Color.rgb(20, 184, 166)
+        } else {
+            tui.Color.rgb(168, 85, 247)
+        }
+    } else if b.name == "bits-leader" {
+        tui.Color.rgb(245, 183, 0)
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        tui.Color.rgb(59, 130, 246)
+    } else if b.name == "hype-train" {
+        tui.Color.rgb(192, 132, 252)
+    } else if b.name == "artist-badge" {
+        tui.Color.rgb(56, 189, 248)
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") {
+            tui.Color.rgb(56, 122, 255)
+        } else {
+            tui.Color.rgb(245, 0, 155)
+        }
+    } else if b.name == "ambassador" {
+        tui.Color.rgb(0, 209, 178)
+    } else if b.name == "dj" {
+        tui.Color.rgb(236, 72, 153)
+    } else if b.name == "bot-badge" || b.name == "no_audio" || b.name == "no_video" {
+        tui.Color.rgb(148, 163, 184)
+    } else if b.name == "glhf-pledge" {
+        tui.Color.rgb(34, 197, 94)
     } else {
         tui.Color.rgb(173, 173, 184)
+    }
+}
+
+/// Registers decoded Twitch badge PNGs referenced by visible tabs into `state.emotes` under
+/// `"badge:<channel>:<set_id>/<version>"` so `wrap_message_lines` renders Kitty badge icons.
+pub fn sync_decoded_badge_entries(
+    app: bloodirino_core.AppState,
+    kitty_cache: bloodirino_kitty.KittyImageCache,
+    mut state: TuiState,
+) {
+    for ti in 0..app.tabs.len() {
+        let t = app.tabs[ti]
+        for mi in 0..t.messages.len() {
+            let m = t.messages[mi]
+            for bi in 0..m.badges.len() {
+                let b = m.badges[bi]
+                if app.badges.resolve(t.channel, b.name, b.version) is .Some(be) {
+                    if app.decoded_emotes.get_view(be.image_id) is .Some(sz) {
+                        let kid = kitty_cache.lookup(be.image_id) ?? 0
+                        let key = "badge:${t.channel}:${b.name}/${b.version}"
+                        state.emotes.insert(key, TuiEmoteInfo {
+                            id: be.image_id.clone(),
+                            code: be.title.clone(),
+                            width: sz.width,
+                            height: sz.height,
+                            decoded: true,
+                            kitty_id: kid,
+                        })
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -408,7 +568,45 @@ pub fn wrap_message_lines(
 
     for i in 0..msg.badges.len() {
         let b = msg.badges[i]
-        push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false)
+        let ckey = "badge:${msg.channel}:${b.name}/${b.version}"
+        let gkey = "badge:${b.name}/${b.version}"
+        let binfo_opt: Option<view TuiEmoteInfo> = match emotes.get_view(ckey) {
+            .Some(v) => .Some(v)
+            .None => emotes.get_view(gkey)
+        }
+        if binfo_opt is .Some(binfo) && binfo.decoded && binfo.kitty_id > 0 && (kitty_mode == .Direct || kitty_mode == .Unicode) {
+            let col_off = cur.col_width.to_u16()
+            if kitty_mode == .Unicode {
+                let placeholder = bloodirino_kitty.encode_unicode_placeholder(binfo.kitty_id, 0, 2)
+                cur.col_width += 2
+                cur.spans.push(StyledSpan {
+                    text: placeholder,
+                    fg: tui.Color.default(),
+                    bg: mention_bg,
+                    bold: false,
+                    dim: false,
+                    italic: false,
+                })
+            } else {
+                cur.col_width += 2
+                cur.spans.push(StyledSpan {
+                    text: "  ",
+                    fg: tui.Color.default(),
+                    bg: mention_bg,
+                    bold: false,
+                    dim: false,
+                    italic: false,
+                })
+                cur.emotes.push(WrappedEmote {
+                    emote_id: binfo.id.clone(),
+                    kitty_id: binfo.kitty_id,
+                    col_offset: col_off,
+                    cols: 2,
+                })
+            }
+        } else {
+            push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false)
+        }
     }
     if !msg.badges.is_empty() {
         push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false)

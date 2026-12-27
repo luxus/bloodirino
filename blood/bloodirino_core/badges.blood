@@ -1,0 +1,89 @@
+namespace bloodirino_core
+
+/// Global and per-channel Twitch chat badge registry (channel badges override global badges).
+pub struct BadgeRegistry {
+    pub global: Map<str, BadgeEntry>
+    pub channel: Map<str, Map<str, BadgeEntry>>
+    pub by_image_id: Map<str, BadgeEntry>
+}
+
+/// Creates an empty `BadgeRegistry`.
+pub fn BadgeRegistry.new() -> BadgeRegistry {
+    BadgeRegistry {
+        global: Map.new(),
+        channel: Map.new(),
+        by_image_id: Map.new(),
+    }
+}
+
+priv fn badge_key(name: str, version: str) -> str {
+    "$name/$version"
+}
+
+/// Replaces the global Twitch badge table.
+pub fn BadgeRegistry.set_global(mut r: BadgeRegistry, entries: [BadgeEntry]) {
+    r.global.clear()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = badge_key(e.set_id, e.version)
+        r.by_image_id.insert(e.image_id.clone(), e.clone())
+        r.global.insert(key, e.clone())
+    }
+}
+
+/// Replaces the Twitch badge table for a single normalized channel.
+pub fn BadgeRegistry.set_channel(mut r: BadgeRegistry, channel: str, entries: [BadgeEntry]) {
+    let norm = normalize_channel(channel)
+    if norm.is_empty() {
+        return
+    }
+    let map: Map<str, BadgeEntry> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = badge_key(e.set_id, e.version)
+        r.by_image_id.insert(e.image_id.clone(), e.clone())
+        map.insert(key, e.clone())
+    }
+    r.channel.insert(norm, move map)
+}
+
+/// Resolves a badge by `(channel, set_id, version)`, preferring channel overrides over global.
+pub fn BadgeRegistry.resolve(r: BadgeRegistry, channel: str, name: str, version: str) -> Option<BadgeEntry> {
+    let key = badge_key(name, version)
+    let norm = normalize_channel(channel)
+    if !norm.is_empty() {
+        if r.channel.get_view(norm) is .Some(cmap) {
+            if cmap.get_cloned(key) is .Some(e) {
+                return .Some(e)
+            }
+        }
+    }
+    r.global.get_cloned(key)
+}
+
+/// Looks up badge metadata by its unique CDN `image_id`.
+pub fn BadgeRegistry.lookup_by_image_id(r: BadgeRegistry, image_id: str) -> Option<BadgeEntry> {
+    r.by_image_id.get_cloned(image_id)
+}
+
+/// Returns the total number of distinct badge assets tracked.
+pub fn BadgeRegistry.badge_count(r: BadgeRegistry) -> u64 {
+    r.by_image_id.len()
+}
+
+/// Wraps a `BadgeEntry` as an `EmoteEntry` so the existing image fetcher/cache/decoder handles it.
+pub fn badge_to_emote_entry(b: BadgeEntry) -> EmoteEntry {
+    EmoteEntry {
+        id: b.image_id.clone(),
+        code: "${b.set_id}/${b.version}",
+        provider: .TwitchBadge,
+        zero_width: false,
+        asset: EmoteAsset {
+            url: b.url.clone(),
+            width: 36,
+            height: 36,
+            animated: false,
+            format: "png",
+        },
+    }
+}

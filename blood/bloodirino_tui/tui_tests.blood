@@ -253,3 +253,57 @@ test "worker stub channel pair sends and drains events" {
         }
     }
 }
+
+test "badge_label formats all standard Twitch badges and unknown fallback" {
+    assert badge_label(bloodirino_core.Badge { name: "broadcaster", version: "1" }) == "[B]"
+    assert badge_label(bloodirino_core.Badge { name: "moderator", version: "1" }) == "[M]"
+    assert badge_label(bloodirino_core.Badge { name: "lead_moderator", version: "1" }) == "[LM]"
+    assert badge_label(bloodirino_core.Badge { name: "vip", version: "1" }) == "[V]"
+    assert badge_label(bloodirino_core.Badge { name: "subscriber", version: "0" }) == "[S]"
+    assert badge_label(bloodirino_core.Badge { name: "subscriber", version: "12" }) == "[S12]"
+    assert badge_label(bloodirino_core.Badge { name: "founder", version: "0" }) == "[F]"
+    assert badge_label(bloodirino_core.Badge { name: "partner", version: "1" }) == "[✓]"
+    assert badge_label(bloodirino_core.Badge { name: "premium", version: "1" }) == "[Pr]"
+    assert badge_label(bloodirino_core.Badge { name: "turbo", version: "1" }) == "[Tb]"
+    assert badge_label(bloodirino_core.Badge { name: "bits", version: "1000" }) == "[♦]"
+    assert badge_label(bloodirino_core.Badge { name: "sub-gifter", version: "10" }) == "[G]"
+    assert badge_label(bloodirino_core.Badge { name: "hype-train", version: "1" }) == "[HT]"
+    assert badge_label(bloodirino_core.Badge { name: "artist-badge", version: "1" }) == "[Ar]"
+    assert badge_label(bloodirino_core.Badge { name: "predictions", version: "blue-1" }) == "[P1]"
+    assert badge_label(bloodirino_core.Badge { name: "predictions", version: "pink-2" }) == "[P2]"
+    assert badge_label(bloodirino_core.Badge { name: "custom-event", version: "1" }) == "[CU]"
+}
+
+test "wrap_message_lines renders decoded Kitty badge icons before username" {
+    let emotes: Map<str, TuiEmoteInfo> = Map.new()
+    emotes.insert("badge:xqc:vip/1", TuiEmoteInfo {
+        id: "badge_vip_uuid",
+        code: "VIP",
+        width: 36,
+        height: 36,
+        decoded: true,
+        kitty_id: 42,
+    })
+    let msg = bloodirino_core.ChatMessage {
+        id: "bm1",
+        channel: "xqc",
+        timestamp_ms: 0,
+        author: "alice",
+        display_name: "alice",
+        color: .None,
+        badges: [bloodirino_core.Badge { name: "vip", version: "1" }],
+        raw_text: "hi",
+        segments: [.Text("hi")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let lines = wrap_message_lines(msg, 80, emotes, .Direct)
+    assert lines.len() == 1
+    assert lines[0].emotes.len() == 1
+    assert lines[0].emotes[0].emote_id == "badge_vip_uuid"
+    assert lines[0].emotes[0].kitty_id == 42
+    assert lines[0].emotes[0].cols == 2
+    // "00:00 " = 6 cols right before badge icon
+    assert lines[0].emotes[0].col_offset == 6
+}

@@ -435,3 +435,77 @@ test "UserStateUpdated and submit_input_at locally echo authenticated messages a
     assert state.tabs[0].messages[1].kind == .Action
     assert state.tabs[0].messages[1].raw_text == "waves"
 }
+
+test "BadgeRegistry channel precedence and AppState badge fetch dedup" {
+    let state = AppState.new(sample_config(["#xqc"], 20))
+    let g_badges: Vec<BadgeEntry> = [
+        BadgeEntry {
+            set_id: "moderator",
+            version: "1",
+            title: "Moderator",
+            image_id: "badge_mod_global",
+            url: "https://static-cdn.jtvnw.net/badges/v1/mod/2",
+        },
+        BadgeEntry {
+            set_id: "subscriber",
+            version: "12",
+            title: "Global 12m",
+            image_id: "badge_sub_global",
+            url: "https://static-cdn.jtvnw.net/badges/v1/subg/2",
+        },
+    ]
+    let _ = state.apply_event(.GlobalBadgesLoaded { badges: g_badges })
+    assert state.badges.badge_count() == 2
+
+    let c_badges: Vec<BadgeEntry> = [
+        BadgeEntry {
+            set_id: "subscriber",
+            version: "12",
+            title: "xQc 12m",
+            image_id: "badge_sub_xqc",
+            url: "https://static-cdn.jtvnw.net/badges/v1/subx/2",
+        },
+    ]
+    let _ = state.apply_event(.ChannelBadgesLoaded { channel: "xqc", badges: c_badges })
+
+    // Channel badge overrides global badge for subscriber/12, moderator/1 falls back to global.
+    assert state.badges.resolve("xqc", "subscriber", "12") is .Some(sb) && sb.image_id == "badge_sub_xqc"
+    assert state.badges.resolve("xqc", "moderator", "1") is .Some(mb) && mb.image_id == "badge_mod_global"
+
+    let m = ChatMessage {
+        id: "bm1",
+        channel: "xqc",
+        timestamp_ms: 1,
+        author: "mod",
+        display_name: "mod",
+        color: .None,
+        badges: [Badge { name: "moderator", version: "1" }, Badge { name: "subscriber", version: "12" }],
+        raw_text: "hello",
+        segments: [.Text("hello")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let cmds = state.apply_event(move BackendEvent.MessageReceived(m))
+    assert cmds.len() == 2
+    assert cmds[0] is .FetchEmoteImage { emote } && emote.provider == .TwitchBadge && emote.id == "badge_mod_global"
+    assert cmds[1] is .FetchEmoteImage { emote } && emote.provider == .TwitchBadge && emote.id == "badge_sub_xqc"
+
+    // Repeating same badges must be deduplicated.
+    let m2 = ChatMessage {
+        id: "bm2",
+        channel: "xqc",
+        timestamp_ms: 2,
+        author: "mod",
+        display_name: "mod",
+        color: .None,
+        badges: [Badge { name: "moderator", version: "1" }, Badge { name: "subscriber", version: "12" }],
+        raw_text: "again",
+        segments: [.Text("again")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let cmds2 = state.apply_event(move BackendEvent.MessageReceived(m2))
+    assert cmds2.len() == 0
+}

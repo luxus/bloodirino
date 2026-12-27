@@ -289,3 +289,22 @@ pub fn open_browser_url(url: str, in_rex: bool) -> bool needs { std.sys.Process 
     let xdg_res: Option<std.sys.Output> = try std.sys.Process.run(xdg)
     xdg_res.is_some()
 }
+
+/// Returns `"bloodirino"` when that binary exists on `$PATH` (so OSC 7577 matches the
+/// `resume.trust.bloodirino` rule), otherwise falls back to `exe_path`.
+pub fn resume_command_name(exe_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let dirs = path_env.split(":")
+        for i in 0..dirs.len() {
+            let dir = dirs[i]
+            if dir.is_empty() {
+                continue
+            }
+            let cand = std.path.join(dir, "bloodirino")
+            if (try std.sys.Fs.exists(cand)) is .Ok(true) {
+                return "bloodirino"
+            }
+        }
+    }
+    exe_path.clone()
+}

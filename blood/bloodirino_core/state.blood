@@ -34,6 +34,7 @@ pub struct AppState {
     pub authenticated: bool
     pub auth_status: AuthStatus
     pub emotes: EmoteRegistry
+    pub badges: BadgeRegistry
     pub decoded_emotes: Map<str, DecodedEmoteSize>
     pub requested_emotes: Set<str>
     pub system_log: Vec<str>
@@ -59,6 +60,7 @@ pub fn AppState.new(cfg: AppConfig) -> AppState {
         authenticated: false,
         auth_status: .Anonymous { nick: "justinfan0" },
         emotes: EmoteRegistry.new(),
+        badges: BadgeRegistry.new(),
         decoded_emotes: Map.new(),
         requested_emotes: Set.new(),
         system_log: [],
@@ -311,6 +313,7 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 }
             }
             queue_missing_emotes(mut s, segments, mut cmds)
+            queue_missing_badges(mut s, norm, msg.badges.view_of(), mut cmds)
             if is_mention && s.config.mention_sound {
                 cmds.push(.PlayMentionSound)
             }
@@ -336,6 +339,16 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
         }
         .ChannelEmotesLoaded { channel, emotes } => {
             s.emotes.set_channel(channel, emotes)
+        }
+        .GlobalBadgesLoaded { badges } => {
+            s.badges.set_global(badges.view_of())
+            queue_tab_badges(mut s, 0, s.tabs.len(), mut cmds)
+        }
+        .ChannelBadgesLoaded { channel, badges } => {
+            s.badges.set_channel(channel, badges.view_of())
+            if find_tab_idx(s.tabs, normalize_channel(channel)) is .Some(idx) {
+                queue_tab_badges(mut s, idx, idx + 1, mut cmds)
+            }
         }
         .EmoteImageReady(decoded) => {
             s.register_decoded_emote(decoded.id, decoded.width, decoded.height)
@@ -538,6 +551,7 @@ priv fn echo_local_message(
     let badges = s.tabs[idx].self_badges.clone()
     let (segments, _) = tokenize_message(body, norm, s.emotes, [], "")
     queue_missing_emotes(mut s, segments, mut cmds)
+    queue_missing_badges(mut s, norm, badges.view_of(), mut cmds)
     let msg = ChatMessage {
         id: "local-echo",
         channel: norm,
@@ -672,6 +686,7 @@ priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cm
                             .SevenTvGlobal | .SevenTvChannel => ("https://cdn.7tv.app/emote/$id/2x.webp", "webp")
                             .BttvGlobal | .BttvChannel => ("https://cdn.betterttv.net/emote/$id/2x.png", "png")
                             .FfzGlobal | .FfzChannel => ("https://cdn.frankerfacez.com/emote/$id/2", "png")
+                            .TwitchBadge => ("", "png")
                         }
                         EmoteEntry {
                             id: id.clone(),
@@ -690,6 +705,30 @@ priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cm
                 }
                 cmds.push(.FetchEmoteImage { emote: move entry })
             }
+        }
+    }
+}
+
+priv fn queue_missing_badges(mut s: AppState, channel: str, badges: [Badge], mut cmds: Vec<BackendCmd>) {
+    for i in 0..badges.len() {
+        let b = badges[i]
+        if s.badges.resolve(channel, b.name, b.version) is .Some(be) {
+            if !s.decoded_emotes.contains(be.image_id) && s.requested_emotes.insert(be.image_id.clone()) {
+                cmds.push(.FetchEmoteImage { emote: badge_to_emote_entry(be) })
+            }
+        }
+    }
+}
+
+priv fn queue_tab_badges(mut s: AppState, start_idx: u64, end_idx: u64, mut cmds: Vec<BackendCmd>) {
+    for ti in start_idx..end_idx {
+        let chan = s.tabs[ti].channel.clone()
+        let self_b = s.tabs[ti].self_badges.clone()
+        queue_missing_badges(mut s, chan, self_b.view_of(), mut cmds)
+        let msgs = s.tabs[ti].messages.len()
+        for mi in 0..msgs {
+            let mb = s.tabs[ti].messages[mi].badges.clone()
+            queue_missing_badges(mut s, chan, mb.view_of(), mut cmds)
         }
     }
 }

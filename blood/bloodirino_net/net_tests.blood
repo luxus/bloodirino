@@ -437,3 +437,61 @@ test "ffz global and channel fetch via http stub" {
         assert(chans[0].asset.url == "https://cdn.frankerfacez.com/emote/246878/2")
     }
 }
+
+test "parse_twitch_badges_json handles IVR array, Helix data object, host allowlist, and cache path" {
+    let ivr_json = """
+    [
+      {
+        "set_id": "moderator",
+        "versions": [
+          {
+            "id": "1",
+            "title": "Moderator",
+            "image_url_1x": "https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/1",
+            "image_url_2x": "https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/2"
+          }
+        ]
+      },
+      {
+        "set_id": "evil",
+        "versions": [
+          {
+            "id": "1",
+            "title": "Evil",
+            "image_url_2x": "https://evil.example/badges/v1/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/2"
+          }
+        ]
+      }
+    ]
+    """
+    let parsed = parse_twitch_badges_json(ivr_json)?
+    assert(parsed.len() == 1)
+    assert(parsed[0].set_id == "moderator")
+    assert(parsed[0].version == "1")
+    assert(parsed[0].image_id == "badge_3267646d-33f0-4b17-b3df-f923a41db1d0")
+
+    let helix_json = """
+    {
+      "data": [
+        {
+          "set_id": "vip",
+          "versions": [
+            {
+              "id": "1",
+              "title": "VIP",
+              "image_url_2x": "https://static-cdn.jtvnw.net/badges/v1/b817aba4-fad8-49e2-b88a-7cc744dfa6ec/2"
+            }
+          ]
+        }
+      ]
+    }
+    """
+    let hparsed = parse_twitch_badges_json(helix_json)?
+    assert(hparsed.len() == 1)
+    assert(hparsed[0].set_id == "vip")
+    assert(hparsed[0].image_id == "badge_b817aba4-fad8-49e2-b88a-7cc744dfa6ec")
+
+    let em = bloodirino_core.badge_to_emote_entry(hparsed[0])
+    let cp = emote_cache_path("/tmp/cache", em)?
+    assert(cp == "/tmp/cache/badge_badge_b817aba4-fad8-49e2-b88a-7cc744dfa6ec.png")
+}

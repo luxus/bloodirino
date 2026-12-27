@@ -237,7 +237,14 @@ pub fn run_backend_worker(
         if !glob_all.is_empty() {
             emit_event(evt_tx, .GlobalEmotesLoaded { emotes: glob_all })
         }
-        emit_notice(evt_tx, .None, "Global emotes: 7TV=$g_7tv BTTV=$g_bttv FFZ=$g_ffz")
+        let g_badges: u64 = 0
+        if (try fetch_global_badges()) is .Ok(gb) {
+            g_badges = gb.len()
+            if !gb.is_empty() {
+                emit_event(evt_tx, .GlobalBadgesLoaded { badges: gb })
+            }
+        }
+        emit_notice(evt_tx, .None, "Global emotes: 7TV=$g_7tv BTTV=$g_bttv FFZ=$g_ffz Badges=$g_badges")
 
         let irc_opt: Option<TwitchIrcTls> = .None
         let joined_on_conn: Set<str> = Set.new()
@@ -371,7 +378,14 @@ pub fn run_backend_worker(
                         if !chan_all.is_empty() {
                             emit_event(evt_tx, .ChannelEmotesLoaded { channel: channel.clone(), emotes: chan_all })
                         }
-                        emit_notice(evt_tx, .Some(channel), "Channel emotes: 7TV=$c_7tv BTTV=$c_bttv FFZ=$c_ffz")
+                        let c_badges: u64 = 0
+                        if (try fetch_channel_badges(room_id)) is .Ok(cb) {
+                            c_badges = cb.len()
+                            if !cb.is_empty() {
+                                emit_event(evt_tx, .ChannelBadgesLoaded { channel: channel.clone(), badges: cb })
+                            }
+                        }
+                        emit_notice(evt_tx, .Some(channel), "Channel emotes: 7TV=$c_7tv BTTV=$c_bttv FFZ=$c_ffz Badges=$c_badges")
                     }
                     .FetchEmoteImage { emote } => {
                         let eid = emote.id.clone()

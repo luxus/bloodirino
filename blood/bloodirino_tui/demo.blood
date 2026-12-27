@@ -127,6 +127,47 @@ priv fn make_widepeepohappy_emote() -> bloodirino_core.DecodedEmote {
     }
 }
 
+priv fn make_demo_badge_broadcaster() -> bloodirino_core.DecodedEmote {
+    let w: u32 = 32
+    let h: u32 = 32
+    let rgba = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    fill_rect(mut rgba, w, 2, 2, 28, 28, 233, 25, 22, 255)
+    fill_rect(mut rgba, w, 7, 11, 13, 10, 255, 255, 255, 255)
+    fill_rect(mut rgba, w, 20, 13, 5, 6, 255, 255, 255, 255)
+    bloodirino_core.DecodedEmote { id: "demo_badge_broadcaster", code: "broadcaster/1", width: w, height: h, rgba }
+}
+
+priv fn make_demo_badge_mod() -> bloodirino_core.DecodedEmote {
+    let w: u32 = 32
+    let h: u32 = 32
+    let rgba = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    fill_rect(mut rgba, w, 2, 2, 28, 28, 0, 173, 3, 255)
+    fill_rect(mut rgba, w, 14, 7, 4, 14, 255, 255, 255, 255)
+    fill_rect(mut rgba, w, 9, 17, 14, 3, 255, 255, 255, 255)
+    fill_rect(mut rgba, w, 14, 20, 4, 5, 255, 255, 255, 255)
+    bloodirino_core.DecodedEmote { id: "demo_badge_mod", code: "moderator/1", width: w, height: h, rgba }
+}
+
+priv fn make_demo_badge_vip() -> bloodirino_core.DecodedEmote {
+    let w: u32 = 32
+    let h: u32 = 32
+    let rgba = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    fill_rect(mut rgba, w, 2, 2, 28, 28, 224, 5, 185, 255)
+    fill_rect(mut rgba, w, 12, 8, 8, 16, 255, 255, 255, 255)
+    fill_rect(mut rgba, w, 8, 12, 16, 8, 255, 255, 255, 255)
+    bloodirino_core.DecodedEmote { id: "demo_badge_vip", code: "vip/1", width: w, height: h, rgba }
+}
+
+priv fn make_demo_badge_sub() -> bloodirino_core.DecodedEmote {
+    let w: u32 = 32
+    let h: u32 = 32
+    let rgba = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    fill_rect(mut rgba, w, 2, 2, 28, 28, 145, 70, 255, 255)
+    fill_rect(mut rgba, w, 13, 7, 6, 18, 255, 224, 102, 255)
+    fill_rect(mut rgba, w, 7, 13, 18, 6, 255, 224, 102, 255)
+    bloodirino_core.DecodedEmote { id: "demo_badge_sub", code: "subscriber/24", width: w, height: h, rgba }
+}
+
 /// Generates all 5 built-in pixel-art 7TV demo emotes.
 pub fn generate_demo_emotes() -> Vec<bloodirino_core.DecodedEmote> {
     [
@@ -190,6 +231,30 @@ pub fn build_demo_state(
         })
     }
     state.emote_count = emotes.len()
+    let demo_badges: Vec<bloodirino_core.DecodedEmote> = [
+        make_demo_badge_broadcaster(),
+        make_demo_badge_mod(),
+        make_demo_badge_vip(),
+        make_demo_badge_sub(),
+    ]
+    for i in 0..demo_badges.len() {
+        let b = demo_badges[i]
+        let (kid, _) = cache.insert(b.id)
+        let info = TuiEmoteInfo {
+            id: b.id.clone(),
+            code: b.code.clone(),
+            width: b.width,
+            height: b.height,
+            decoded: true,
+            kitty_id: kid,
+        }
+        state.emotes.insert(b.id.clone(), info.clone())
+        state.emotes.insert("badge:bloodirino:${b.code}", info.clone())
+        if b.code == "subscriber/24" {
+            state.emotes.insert("badge:forsen:subscriber/12", info)
+        }
+        emotes.push(b.clone())
+    }
     state.auth_status = .Authenticated { login: "blood_viewer", user_id: "1337" }
 
     let t0 = state.ensure_tab("bloodirino", .Joined)

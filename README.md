@@ -10,9 +10,12 @@ credential storage.
 - **Pure-Blood core & TUI:** built on Blood's `pkg/tui`, `pkg/terminal`,
   `pkg/http`, `pkg/image`, and `pkg/verify` — no Rust, no Cargo, no WebView or
   Electron.
-- **Kitty Graphics Protocol emotes:** `Auto`, `Direct`, `Unicode`, and `Off`
-  modes (`bloodirino_kitty`) so terminals with Kitty graphics render inline
-  emotes and other terminals degrade cleanly to text.
+- **Kitty Graphics Protocol emotes & badges:** `Auto`, `Direct`, `Unicode`, and
+  `Off` modes (`bloodirino_kitty`) render inline 7TV/BTTV/FFZ/Twitch emotes and
+  full global/channel Twitch chat badge icons (broadcaster, mod, VIP, subscriber,
+  founder, partner, Prime, Turbo, bits, sub-gifter, hype train, artist, predictions,
+  and more), degrading cleanly to colored shorthand tags (`[B]`, `[M]`, `[V]`,
+  `[S12]`, `[Pr]`, `[♦]`, etc.) when graphics are unavailable.
 - **7TV & Twitch support:** anonymous read-only IRC by default, optional
   authenticated Twitch chat via OAuth Device Code flow or pasted token, with
   credentials stored atomically as `0600` files inside a `0700` directory.
@@ -118,7 +121,10 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
   `argv`, SHA-256 `mac` with `$OSC7577_TOKEN`) and clears on clean exit.
 - **Lua config snippet:** copy [contrib/rex/bloodirino.lua](contrib/rex/bloodirino.lua)
   into `~/.config/rex/init.lua` for the `resume.trust.bloodirino` rule and custom
-  `bloodirino.open` / `bloodirino.split` / `bloodirino.grid` actions.
+  actions bound to:
+  - `Alt+Shift+T` (`bloodirino_open`) — open a channel in a new Rex tab
+  - `Alt+Shift+S` (`bloodirino_split`) — split a channel beside the focused pane
+  - `Alt+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
 
 ### Mention sound
 

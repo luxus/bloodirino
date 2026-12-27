@@ -18,6 +18,17 @@ pub enum EmoteProvider {
     FfzGlobal
     FfzChannel
     Twitch
+    TwitchBadge
+}
+
+/// Catalog metadata for a downloadable Twitch chat badge icon.
+@derive(Eq, Show)
+pub struct BadgeEntry {
+    pub set_id: str
+    pub version: str
+    pub title: str
+    pub image_id: str
+    pub url: str
 }
 
 /// Native Twitch emote ID and inclusive Unicode scalar range from the `emotes` tag.
@@ -182,6 +193,8 @@ pub enum BackendEvent {
     MessageReceived(ChatMessage)
     GlobalEmotesLoaded { emotes: Vec<EmoteEntry> }
     ChannelEmotesLoaded { channel: str, emotes: Vec<EmoteEntry> }
+    GlobalBadgesLoaded { badges: Vec<BadgeEntry> }
+    ChannelBadgesLoaded { channel: str, badges: Vec<BadgeEntry> }
     EmoteImageReady(DecodedEmote)
     EmoteImageFailed { id: str, error: str }
     AuthUpdated(AuthStatus)

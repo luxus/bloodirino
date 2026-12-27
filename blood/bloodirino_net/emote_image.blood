@@ -157,6 +157,7 @@ priv fn provider_cache_prefix(provider: bloodirino_core.EmoteProvider) -> str {
         .BttvGlobal | .BttvChannel => "bttv"
         .FfzGlobal | .FfzChannel => "ffz"
         .Twitch => "tw"
+        .TwitchBadge => "badge"
     }
 }
 
@@ -174,7 +175,7 @@ priv fn validate_emote_download_url(emote: bloodirino_core.EmoteEntry) fails { N
         .SevenTvGlobal | .SevenTvChannel => validate_https_host(emote.asset.url, SEVENTV_CDN_HOST)?,
         .BttvGlobal | .BttvChannel => validate_https_host(emote.asset.url, BTTV_CDN_HOST)?,
         .FfzGlobal | .FfzChannel => validate_https_host(emote.asset.url, FFZ_CDN_HOST)?,
-        .Twitch => validate_https_host(emote.asset.url, TWITCH_CDN_HOST)?,
+        .Twitch | .TwitchBadge => validate_https_host(emote.asset.url, TWITCH_CDN_HOST)?,
     }
 }
 

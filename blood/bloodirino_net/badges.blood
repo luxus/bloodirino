@@ -1,0 +1,159 @@
+namespace bloodirino_net
+
+/// Maximum JSON payload accepted from Twitch badge catalog endpoints (2 MiB).
+pub const MAX_BADGE_JSON_BYTES: u64 = 2097152
+
+priv fn extract_badge_image_id(url: str) -> Option<str> {
+    if (try validate_https_host(url, TWITCH_CDN_HOST)) is .Err(_) {
+        return .None
+    }
+    let marker = "/badges/v1/"
+    if try { std.text.split_once(url, marker)? } is .Ok(parts) {
+        let rest = parts.after
+        let uuid_raw = if try { std.text.split_once(rest, "/")? } is .Ok(p) {
+            p.before
+        } else {
+            rest
+        }
+        if (try sanitize_cache_component(uuid_raw)) is .Ok(safe) {
+            return .Some("badge_$safe")
+        }
+    }
+    .None
+}
+
+priv fn pick_badge_url(ver_obj: view std.json.Value) -> Option<str> {
+    let keys: [str; 3] = ["image_url_2x", "image_url_1x", "image_url_4x"]
+    for i in 0..keys.len() {
+        if ver_obj.get_view(keys[i]) is .Some(uv) {
+            if uv.as_str() is .Some(s) && !s.is_empty() {
+                if (try validate_https_host(s, TWITCH_CDN_HOST)) is .Ok(_) {
+                    return .Some(s.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_badge_sets_array(arr: view std.json.Value) -> Vec<bloodirino_core.BadgeEntry> {
+    let out: Vec<bloodirino_core.BadgeEntry> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0..arr.len() {
+        let .Some(set_obj) = arr.at_view(i) else { continue }
+        let .Some(set_v) = set_obj.get_view("set_id") else { continue }
+        let .Some(set_id) = set_v.as_str() else { continue }
+        if set_id.is_empty() {
+            continue
+        }
+        let .Some(vers) = set_obj.get_view("versions") else { continue }
+        if !vers.is_array() {
+            continue
+        }
+        for j in 0..vers.len() {
+            let .Some(ver_obj) = vers.at_view(j) else { continue }
+            let .Some(id_v) = ver_obj.get_view("id") else { continue }
+            let .Some(version) = id_v.as_str() else { continue }
+            if version.is_empty() {
+                continue
+            }
+            let .Some(url) = pick_badge_url(ver_obj) else { continue }
+            let .Some(image_id) = extract_badge_image_id(url) else { continue }
+            let title = match ver_obj.get_view("title") {
+                .Some(tv) => tv.as_str() ?? set_id
+                .None => set_id
+            }
+            out.push(bloodirino_core.BadgeEntry {
+                set_id: set_id.clone(),
+                version: version.clone(),
+                title: title.clone(),
+                image_id,
+                url,
+            })
+        }
+    }
+    out
+}
+
+/// Parses Twitch badge catalogs in either IVR top-level array format (`api.ivr.fi/v2/twitch/badges/*`)
+/// or official Helix `{ "data": [...] }` format.
+pub fn parse_twitch_badges_json(json_str: str) -> Vec<bloodirino_core.BadgeEntry> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid Twitch badges JSON"),
+    }
+    if v.is_array() {
+        return parse_badge_sets_array(v)
+    }
+    if v.is_object() {
+        if v.get_view("data") is .Some(arr) {
+            return parse_badge_sets_array(arr)
+        }
+    }
+    fail .Parse("Twitch badges JSON must be an array or an object with data array")
+}
+
+/// Fetches global Twitch chat badges from `https://api.ivr.fi/v2/twitch/badges/global`.
+pub fn fetch_global_badges() -> Vec<bloodirino_core.BadgeEntry> needs { http.Client } fails { NetError } {
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_BADGE_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.ivr.fi/v2/twitch/badges/global", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("global badges fetch failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("global badges response is not valid UTF-8"),
+    }
+    parse_twitch_badges_json(body)?
+}
+
+/// Fetches channel-specific Twitch chat badges for a numeric Twitch room ID.
+pub fn fetch_channel_badges(twitch_room_id: str) -> Vec<bloodirino_core.BadgeEntry> needs { http.Client } fails { NetError } {
+    if !is_ascii_digits(twitch_room_id) {
+        fail .InvalidUrl("twitch_room_id must be numeric")
+    }
+    let opts: http.RequestOptions = http.RequestOptions {
+        max_response_bytes: .Some(MAX_BADGE_JSON_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.get("https://api.ivr.fi/v2/twitch/badges/channel?id=$twitch_room_id", opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status == 404 {
+        return []
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Http("channel badges fetch failed with HTTP ${resp.status}")
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("channel badges response is not valid UTF-8"),
+    }
+    parse_twitch_badges_json(body)?
+}
+
+/// Fetches global Twitch chat badges using live HTTPS.
+pub fn fetch_global_badges_live() -> Vec<bloodirino_core.BadgeEntry>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_global_badges()?
+    }
+}
+
+/// Fetches channel Twitch chat badges using live HTTPS.
+pub fn fetch_channel_badges_live(
+    twitch_room_id: str,
+) -> Vec<bloodirino_core.BadgeEntry>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_channel_badges(twitch_room_id)?
+    }
+}
