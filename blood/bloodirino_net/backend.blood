@@ -42,36 +42,37 @@ priv fn emit_notice(evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>, move ch
     emit_event(evt_tx, .SystemNotice { channel, text })
 }
 
-priv fn connect_twitch_ws(
+priv fn connect_twitch_irc(
     nick: str,
     token: Option<str>,
     channels: [str],
-) -> Option<TwitchIrcWs>
+    mut joined_on_conn: Set<str>,
+) -> Result<TwitchIrcTls, NetError>
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    provide { http.DnsLookup } {
-        let ws_opt: Option<TwitchIrcWs> = match (try TwitchIrcWs.connect_twitch(nick, token, 10000)) {
-            .Ok(w) => .Some(w)
-            .Err(_) => .None
-        }
-        match move ws_opt {
-            .Some(w) => {
-                for i in 0..channels.len() {
-                    if (try w.join(channels[i], 5000)) is .Err(_) {
-                        w.close(1000)
-                        return .None
-                    }
-                }
-                .Some(w)
-            }
-            .None => .None
-        }
+    joined_on_conn.clear()
+    let irc_res: Result<TwitchIrcTls, NetError> = try {
+        TwitchIrcTls.connect_twitch(nick, token, 10000)?
     }
+    let irc = match move irc_res {
+        .Ok(w) => w
+        .Err(err) => return .Err(err)
+    }
+    for i in 0..channels.len() {
+        let ch = bloodirino_core.normalize_channel(channels[i])
+        if ch.is_empty() { continue }
+        if (try irc.join(ch)) is .Err(err) {
+            irc.close()
+            return .Err(err)
+        }
+        let _ = joined_on_conn.insert(ch)
+    }
+    .Ok(irc)
 }
 
-priv fn close_ws_opt(move ws_opt: Option<TwitchIrcWs>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    match move ws_opt {
-        .Some(w) => w.close(1000)
+priv fn close_irc_opt(move irc_opt: Option<TwitchIrcTls>)
+    needs { std.sys.Net, std.sys.Poll } {
+    match move irc_opt {
+        .Some(irc) => irc.close()
         .None => {}
     }
 }
@@ -79,12 +80,16 @@ priv fn close_ws_opt(move ws_opt: Option<TwitchIrcWs>)
 priv fn handle_irc_line(
     line: str,
     evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
-    mut ws: TwitchIrcWs,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    mut irc: TwitchIrcTls,
+) -> bool needs { std.sys.Net } {
     let .Some(cmd) = bloodirino_core.parse_irc_command(line) else { return false }
     match cmd {
+        .Welcome { nick } => {
+            emit_notice(evt_tx, .None, "Twitch IRC ready (welcome as $nick)")
+            false
+        }
         .Ping { payload } => {
-            (try ws.send_pong(payload, 5000)).is_err()
+            (try irc.send_pong(payload)).is_err()
         }
         .Reconnect => true
         .Join { channel, .. } => {
@@ -97,7 +102,12 @@ priv fn handle_irc_line(
             }
             false
         }
-        .PrivMsg { .. } | .Notice { .. } | .UserNotice { .. } => {
+        .Notice { channel, text, .. } => {
+            let target: Option<str> = if channel.is_empty() { .None } else { .Some(channel.clone()) }
+            emit_notice(evt_tx, move target, text.clone())
+            false
+        }
+        .PrivMsg { .. } | .UserNotice { .. } => {
             if bloodirino_core.irc_command_to_chat_message(move cmd) is .Some(msg) {
                 emit_event(evt_tx, .MessageReceived(msg))
             }
@@ -107,7 +117,7 @@ priv fn handle_irc_line(
     }
 }
 
-/// Runs the long-lived Twitch WSS IRC + 7TV v3 + emote decoder + OAuth backend worker loop.
+/// Runs the long-lived Twitch TLS 1.2 IRC + 7TV v3 + emote decoder + OAuth backend worker loop.
 ///
 /// Designed to run inside `std.tasks.fork` on `PoolTasks` so both `bloodirino_tui` and a future
 /// `bloodirino_gui` can reuse this exact worker over `BackendCmd`/`BackendEvent` channels.
@@ -122,8 +132,17 @@ pub fn run_backend_worker(
         let anon_nick = generate_anon_nick(now_seed)
         let auth: Option<bloodirino_core.AuthCredentials> = initial_auth.clone()
         let nick = match auth {
-            .Some(c) => c.login.clone()
-            .None => anon_nick.clone()
+            .Some(c) => {
+                emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                    login: c.login.clone(),
+                    user_id: c.user_id.clone(),
+                }))
+                c.login.clone()
+            }
+            .None => {
+                emit_event(evt_tx, .AuthUpdated(.Anonymous { nick: anon_nick.clone() }))
+                anon_nick.clone()
+            }
         }
         let channels: Vec<str> = []
         for i in 0..initial_channels.len() {
@@ -140,7 +159,8 @@ pub fn run_backend_worker(
             }
         }
 
-        let ws_opt: Option<TwitchIrcWs> = .None
+        let irc_opt: Option<TwitchIrcTls> = .None
+        let joined_on_conn: Set<str> = Set.new()
         let want_connect = true
         let running = true
         let backoff_ms: u64 = 1000
@@ -160,19 +180,24 @@ pub fn run_backend_worker(
                     }
                     .JoinChannel(ch) => {
                         let norm = bloodirino_core.normalize_channel(ch)
+                        if norm.is_empty() { continue }
                         let found = false
                         for j in 0..channels.len() {
                             if channels[j] == norm { found = true }
                         }
                         if !found { channels.push(norm.clone()) }
-                        match move ws_opt {
-                            .Some(w) => {
-                                if (try w.join(norm, 5000)) is .Err(err) {
-                                    emit_notice(evt_tx, .Some(norm), "Join failed: $err")
+                        match move irc_opt {
+                            .Some(irc) => {
+                                if !joined_on_conn.contains(norm) {
+                                    if (try irc.join(norm)) is .Err(err) {
+                                        emit_notice(evt_tx, .Some(norm.clone()), "Join failed: $err")
+                                    } else {
+                                        let _ = joined_on_conn.insert(norm)
+                                    }
                                 }
-                                ws_opt = .Some(w)
+                                irc_opt = .Some(irc)
                             }
-                            .None => { ws_opt = .None }
+                            .None => { irc_opt = .None }
                         }
                     }
                     .PartChannel(ch) => {
@@ -182,29 +207,30 @@ pub fn run_backend_worker(
                             if channels[j] != norm { kept.push(channels[j].clone()) }
                         }
                         channels = kept
-                        match move ws_opt {
-                            .Some(w) => {
-                                if (try w.part(norm, 5000)) is .Err(err) {
+                        let _ = joined_on_conn.remove(norm)
+                        match move irc_opt {
+                            .Some(irc) => {
+                                if (try irc.part(norm)) is .Err(err) {
                                     emit_notice(evt_tx, .Some(norm), "Part failed: $err")
                                 }
-                                ws_opt = .Some(w)
+                                irc_opt = .Some(irc)
                             }
-                            .None => { ws_opt = .None }
+                            .None => { irc_opt = .None }
                         }
                     }
                     .SendMessage { channel, text } => {
                         if auth is .None {
                             emit_notice(evt_tx, .Some(channel), "Anonymous mode: run /login or bloodirino auth to send messages.")
                         } else {
-                            match move ws_opt {
-                                .Some(w) => {
-                                    if (try w.send_privmsg(channel, text, 5000)) is .Err(err) {
+                            match move irc_opt {
+                                .Some(irc) => {
+                                    if (try irc.send_privmsg(channel, text)) is .Err(err) {
                                         emit_notice(evt_tx, .Some(channel), "Send failed: $err")
                                     }
-                                    ws_opt = .Some(w)
+                                    irc_opt = .Some(irc)
                                 }
                                 .None => {
-                                    ws_opt = .None
+                                    irc_opt = .None
                                     emit_notice(evt_tx, .Some(channel), "Not connected to Twitch IRC.")
                                 }
                             }
@@ -239,8 +265,9 @@ pub fn run_backend_worker(
                                     user_id: creds.user_id.clone(),
                                 }))
                                 auth = .Some(creds)
-                                close_ws_opt(move ws_opt)
-                                ws_opt = .None
+                                close_irc_opt(move irc_opt)
+                                irc_opt = .None
+                                joined_on_conn.clear()
                                 want_connect = true
                             }
                             .Err(err) => {
@@ -253,8 +280,9 @@ pub fn run_backend_worker(
                         nick = anon_nick.clone()
                         has_pending_device = false
                         emit_event(evt_tx, .AuthUpdated(.Anonymous { nick: nick.clone() }))
-                        close_ws_opt(move ws_opt)
-                        ws_opt = .None
+                        close_irc_opt(move irc_opt)
+                        irc_opt = .None
+                        joined_on_conn.clear()
                         want_connect = true
                     }
                     .LoadChannelEmotes { channel, room_id } => {
@@ -262,7 +290,9 @@ pub fn run_backend_worker(
                             .Ok(emotes) => {
                                 emit_event(evt_tx, .ChannelEmotesLoaded { channel, emotes })
                             }
-                            .Err(_) => {}
+                            .Err(err) => {
+                                emit_notice(evt_tx, .Some(channel), "7TV channel emotes unavailable: $err")
+                            }
                         }
                     }
                     .FetchEmoteImage { emote } => {
@@ -312,8 +342,9 @@ pub fn run_backend_worker(
                                         user_id: creds.user_id.clone(),
                                     }))
                                     auth = .Some(creds)
-                                    close_ws_opt(move ws_opt)
-                                    ws_opt = .None
+                                    close_irc_opt(move irc_opt)
+                                    irc_opt = .None
+                                    joined_on_conn.clear()
                                     want_connect = true
                                 }
                                 .Err(err) => {
@@ -329,22 +360,24 @@ pub fn run_backend_worker(
                 }
             }
 
-            if want_connect && ws_opt is .None {
+            if want_connect && irc_opt is .None {
                 want_connect = false
                 let tok_opt: Option<str> = match auth {
                     .Some(c) => .Some(c.access_token.clone())
                     .None => .None
                 }
                 let is_authed = tok_opt.is_some()
-                match connect_twitch_ws(nick, tok_opt, channels.view_of()) {
-                    .Some(w) => {
-                        close_ws_opt(move ws_opt)
-                        ws_opt = .Some(w)
+                match connect_twitch_irc(nick, tok_opt, channels.view_of(), mut joined_on_conn) {
+                    .Ok(irc) => {
+                        close_irc_opt(move irc_opt)
+                        irc_opt = .Some(irc)
                         backoff_ms = 1000
                         emit_event(evt_tx, .Connected { nick: nick.clone(), authenticated: is_authed })
+                        emit_notice(evt_tx, .None, "Connected to Twitch IRC (TLS 1.2) as $nick")
                     }
-                    .None => {
-                        emit_event(evt_tx, .Disconnected { reason: "Failed to connect to Twitch IRC; retrying" })
+                    .Err(err) => {
+                        emit_event(evt_tx, .Disconnected { reason: "Twitch IRC connect failed: $err" })
+                        emit_notice(evt_tx, .None, "Twitch IRC connect failed: $err (retrying in ${backoff_ms / 1000}s)")
                         if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
                             running = false
                         } else {
@@ -358,24 +391,26 @@ pub fn run_backend_worker(
             if !running { continue }
 
             let reconnect_now = false
-            match move ws_opt {
-                .Some(w) => {
-                    match (try w.poll_lines(50)) {
+            let disconnect_reason: str = "Twitch IRC disconnected; reconnecting"
+            match move irc_opt {
+                .Some(irc) => {
+                    match (try irc.poll_lines(50)) {
                         .Ok(lines) => {
                             for li in 0..lines.len() {
-                                if handle_irc_line(lines[li], evt_tx, mut w) {
+                                if handle_irc_line(lines[li], evt_tx, mut irc) {
                                     reconnect_now = true
                                 }
                             }
                         }
-                        .Err(_) => {
+                        .Err(err) => {
+                            disconnect_reason = "Twitch IRC error: $err"
                             reconnect_now = true
                         }
                     }
-                    ws_opt = .Some(w)
+                    irc_opt = .Some(irc)
                 }
                 .None => {
-                    ws_opt = .None
+                    irc_opt = .None
                     if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) {
                         running = false
                     }
@@ -383,9 +418,11 @@ pub fn run_backend_worker(
             }
 
             if reconnect_now {
-                close_ws_opt(move ws_opt)
-                ws_opt = .None
-                emit_event(evt_tx, .Disconnected { reason: "Twitch IRC disconnected; reconnecting" })
+                close_irc_opt(move irc_opt)
+                irc_opt = .None
+                joined_on_conn.clear()
+                emit_event(evt_tx, .Disconnected { reason: disconnect_reason.clone() })
+                emit_notice(evt_tx, .None, "$disconnect_reason (retrying in ${backoff_ms / 1000}s)")
                 if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
                     running = false
                 } else {
@@ -395,6 +432,6 @@ pub fn run_backend_worker(
             }
         }
 
-        close_ws_opt(move ws_opt)
+        close_irc_opt(move irc_opt)
     }
 }

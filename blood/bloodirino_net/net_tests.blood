@@ -289,3 +289,54 @@ test "irc ws multi-line framing and command formatting" {
     }
     assert(injected.is_err())
 }
+
+test "tls12 prf sha256 is deterministic and respects length" {
+    let secret: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let seed: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]
+    let a = tls12_prf(false, secret, "master secret", seed, 48)
+    let b = tls12_prf(false, secret, "master secret", seed, 48)
+    let c = tls12_prf(false, secret, "key expansion", seed, 48)
+    assert(a.len() == 48)
+    assert(a == b)
+    assert(a != c)
+    let s384 = tls12_prf(true, secret, "master secret", seed, 48)
+    assert(s384.len() == 48)
+    assert(s384 != a)
+}
+
+test "tls12 aead seal and open round-trip" {
+    let key: [u8; 16] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]
+    let iv: [u8; 4] = [0xA1, 0xB2, 0xC3, 0xD4]
+    let msg = std.bytes.of_str("PRIVMSG #xqc :hello\r\n")
+    let frag = std.bytes.Bytes.new()
+    tls12_aead_seal(key, iv, 7, 23, msg.view_of(), mut frag)?
+    let plain = std.bytes.Bytes.new()
+    tls12_aead_open(key, iv, 7, 23, frag.view_of(), mut plain)?
+    assert(plain.view_of() == msg.view_of())
+
+    // Wrong sequence number must fail GCM authentication.
+    let bad = std.bytes.Bytes.new()
+    let bad_res: Result<(), NetError> = try {
+        tls12_aead_open(key, iv, 8, 23, frag.view_of(), mut bad)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert(bad_res.is_err())
+}
+
+test "irc tls drain_complete_lines reassembles split frames" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("PING :tmi.tw")
+    let l1 = drain_complete_lines(mut buf)
+    assert(l1.is_empty())
+    buf.push_str("itch.tv\r\n:u!u@u.tmi.twitch.tv PRIVMSG #xqc :Pog\r\npartial")
+    let l2 = drain_complete_lines(mut buf)
+    assert(l2.len() == 2)
+    assert(l2[0] == "PING :tmi.twitch.tv")
+    assert(l2[1] == ":u!u@u.tmi.twitch.tv PRIVMSG #xqc :Pog")
+    buf.push_str(" line\r\n")
+    let l3 = drain_complete_lines(mut buf)
+    assert(l3.len() == 1)
+    assert(l3[0] == "partial line")
+}

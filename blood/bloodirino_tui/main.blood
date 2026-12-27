@@ -6,6 +6,7 @@ pub struct CliArgs {
     pub show_help: bool
     pub demo: bool
     pub dump_demo_frame: bool
+    pub probe_live: Option<str>
     pub channels: Vec<str>
     pub kitty_mode: bloodirino_core.KittyMode
     pub auth_cmd: bool
@@ -21,6 +22,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
         show_help: false,
         demo: false,
         dump_demo_frame: false,
+        probe_live: .None,
         channels: [],
         kitty_mode: .Auto,
         auth_cmd: false,
@@ -39,6 +41,13 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             out.demo = true
         } else if arg == "--dump-demo-frame" {
             out.dump_demo_frame = true
+        } else if arg == "--probe-live" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --probe-live")
+                return out
+            }
+            i += 1
+            out.probe_live = .Some(bloodirino_core.normalize_channel(args[i]))
         } else if arg == "--channels" {
             if i + 1 >= args.len() {
                 out.error = .Some("missing value for --channels")
@@ -110,6 +119,7 @@ pub fn usage_text() -> str {
       --help, -h                Show this help and exit
       --demo                    Launch with 3 demo tabs and pixel-art 7TV emotes
       --dump-demo-frame         Print deterministic demo frame + Kitty escapes and exit
+      --probe-live CHANNEL      Connect over TLS 1.2 IRC, print up to 5 events, and exit
       --channels a,b            Initial Twitch channels to open
       --kitty=auto|direct|unicode|off
                                 Kitty Graphics Protocol mode (default: auto)
@@ -824,6 +834,88 @@ priv fn run_live_tui_inner(
     0
 }
 
+priv fn run_probe_live(
+    channel: str,
+    initial_auth: Option<bloodirino_core.AuthCredentials>,
+) -> u8
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let nick = match initial_auth {
+        .Some(c) => c.login.clone()
+        .None => bloodirino_net.generate_anon_nick(std.sys.Clock.now())
+    }
+    let tok: Option<str> = match initial_auth {
+        .Some(c) => .Some(c.access_token.clone())
+        .None => .None
+    }
+    let irc_res: Result<bloodirino_net.TwitchIrcTls, bloodirino_net.NetError> = try {
+        bloodirino_net.TwitchIrcTls.connect_twitch(nick, tok, 10000)?
+    }
+    let irc = match move irc_res {
+        .Ok(w) => w
+        .Err(err) => {
+            std.sys.Stdio.eprintln("probe failed: $err")
+            return 1
+        }
+    }
+    let _ = write_stdout("connected: irc.chat.twitch.tv:6697 (TLS 1.2) as $nick\n")
+    if (try irc.join(channel)) is .Err(err) {
+        std.sys.Stdio.eprintln("join failed: $err")
+        irc.close()
+        return 1
+    }
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    let seen: u64 = 0
+    let chat_seen: u64 = 0
+    while seen < 12 && chat_seen < 5 && std.sys.Clock.now() < deadline {
+        match (try irc.poll_lines(500)) {
+            .Ok(lines) => {
+                for i in 0..lines.len() {
+                    let line = lines[i]
+                    if bloodirino_core.parse_irc_command(line) is .Some(cmd) {
+                        match cmd {
+                            .Ping { payload } => {
+                                if (try irc.send_pong(payload)) is .Err(err) {
+                                    std.sys.Stdio.eprintln("pong failed: $err")
+                                    irc.close()
+                                    return 1
+                                }
+                            }
+                            .RoomState { room_id, .. } => {
+                                if room_id is .Some(rid) {
+                                    let _ = write_stdout("ROOMSTATE #$channel room-id=$rid\n")
+                                    seen += 1
+                                }
+                            }
+                            .Notice { text, .. } => {
+                                let _ = write_stdout("NOTICE #$channel: $text\n")
+                                seen += 1
+                            }
+                            .Welcome { nick: wn } => {
+                                let _ = write_stdout("WELCOME $wn\n")
+                                seen += 1
+                            }
+                            .PrivMsg { display_name, text, .. } => {
+                                let _ = write_stdout("PRIVMSG #$channel <$display_name> $text\n")
+                                seen += 1
+                                chat_seen += 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("poll failed: $err")
+                irc.close()
+                return 1
+            }
+        }
+    }
+    irc.close()
+    let _ = write_stdout("probe summary: events=$seen chat_messages=$chat_seen\n")
+    if seen > 0 { 0 } else { 1 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodirino_platform.PrivateFsSys } {
         let args = std.os.args()
@@ -887,6 +979,10 @@ pub fn main() -> u8 {
                 .Err(_) => .None
             }
         }
+        if cli.probe_live is .Some(pch) {
+            return run_probe_live(pch, initial_auth)
+        }
+
         let initial_channels = cfg.channels.clone()
         let pair = create_worker_pair()
         let StubWorkerPair { handle, cmd_rx, evt_tx } = move pair
