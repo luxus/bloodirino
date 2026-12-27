@@ -1,0 +1,31 @@
+Package {
+    name: "bloodirino_net"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env]
+    deps: [
+        Dep {
+            name: "bloodirino_core"
+            caps: []
+        }
+        Dep {
+            name: "bloodirino_platform"
+            caps: [.Fs, .Env]
+        }
+        Dep {
+            name: "http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+                path: "pkg/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "image"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+                path: "pkg/image"
+            }
+        }
+    ]
+}

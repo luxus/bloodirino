@@ -1,0 +1,173 @@
+namespace bloodirino_core
+
+/// 24-bit RGB color used for Twitch usernames, badges, and UI accents.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Source provider of a chat emote.
+@derive(Copy, Eq, Show)
+pub enum EmoteProvider {
+    SevenTvGlobal
+    SevenTvChannel
+    Twitch
+}
+
+/// Downloadable image metadata for an emote asset.
+@derive(Eq, Show)
+pub struct EmoteAsset {
+    pub url: str
+    pub width: u32
+    pub height: u32
+    pub animated: bool
+    pub format: str
+}
+
+/// Catalog metadata for a single emote entry.
+@derive(Eq, Show)
+pub struct EmoteEntry {
+    pub id: str
+    pub code: str
+    pub provider: EmoteProvider
+    pub zero_width: bool
+    pub asset: EmoteAsset
+}
+
+/// Decoded RGBA8 pixel buffer ready for Kitty Graphics transmission or future GPU upload.
+@derive(Eq)
+pub struct DecodedEmote {
+    pub id: str
+    pub code: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Twitch chat badge identifier and version string (for example `moderator`/`1`).
+@derive(Eq, Show)
+pub struct Badge {
+    pub name: str
+    pub version: str
+}
+
+/// Classification of a normalized chat line.
+@derive(Copy, Eq, Show)
+pub enum MessageKind {
+    Chat
+    Action
+    System
+    Notice
+    UserNotice
+}
+
+/// One tokenized segment inside a rendered chat message.
+@derive(Eq, Show)
+pub enum MessageSegment {
+    Text(str)
+    Emote { id: str, code: str, provider: EmoteProvider, zero_width: bool }
+    Mention(str)
+}
+
+/// Normalized chat message shared across TUI and future GUI frontends.
+@derive(Eq)
+pub struct ChatMessage {
+    pub id: str
+    pub channel: str
+    pub timestamp_ms: u64
+    pub author: str
+    pub display_name: str
+    pub color: Option<Rgb>
+    pub badges: Vec<Badge>
+    pub raw_text: str
+    pub segments: Vec<MessageSegment>
+    pub kind: MessageKind
+    pub deleted: bool
+    pub is_mention: bool
+}
+
+/// Connection authentication mode.
+@derive(Copy, Eq, Show)
+pub enum AuthMode {
+    Anonymous
+    Authenticated
+}
+
+/// Persisted Twitch OAuth credentials stored with private `0600` file permissions.
+@derive(Eq)
+pub struct AuthCredentials {
+    pub login: str
+    pub user_id: str
+    pub access_token: str
+    pub scopes: Vec<str>
+}
+
+/// Current authentication state reported to frontends.
+@derive(Eq, Show)
+pub enum AuthStatus {
+    Anonymous { nick: str }
+    DeviceCodePending { user_code: str, verification_uri: str, expires_in: u64 }
+    Authenticated { login: str, user_id: str }
+    Error(str)
+}
+
+/// Per-channel IRC connection lifecycle state.
+@derive(Copy, Eq, Show)
+pub enum ChannelConnState {
+    Disconnected
+    Connecting
+    Joined
+    Reconnecting
+}
+
+/// Kitty Graphics Protocol rendering mode.
+@derive(Copy, Eq, Show)
+pub enum KittyMode {
+    Auto
+    Direct
+    Unicode
+    Off
+}
+
+/// User configuration persisted in `config.json`.
+@derive(Eq, Show)
+pub struct AppConfig {
+    pub channels: Vec<str>
+    pub kitty_mode: KittyMode
+    pub emote_scale: u8
+    pub twitch_client_id: str
+    pub max_scrollback: u64
+}
+
+/// Commands emitted from UI-agnostic state to the background network worker.
+@derive(Eq)
+pub enum BackendCmd {
+    Connect
+    JoinChannel(str)
+    PartChannel(str)
+    SendMessage { channel: str, text: str }
+    StartDeviceLogin { client_id: str }
+    LoginWithToken(str)
+    Logout
+    FetchEmoteImage { emote: EmoteEntry }
+    LoadChannelEmotes { channel: str, room_id: str }
+    Shutdown
+}
+
+/// Events emitted from the background network worker back to any frontend (`tui` or future `ui`).
+@derive(Eq)
+pub enum BackendEvent {
+    Connected { nick: str, authenticated: bool }
+    Disconnected { reason: str }
+    ChannelJoined { channel: str }
+    ChannelRoomId { channel: str, room_id: str }
+    MessageReceived(ChatMessage)
+    GlobalEmotesLoaded { emotes: Vec<EmoteEntry> }
+    ChannelEmotesLoaded { channel: str, emotes: Vec<EmoteEntry> }
+    EmoteImageReady(DecodedEmote)
+    EmoteImageFailed { id: str, error: str }
+    AuthUpdated(AuthStatus)
+    SystemNotice { channel: Option<str>, text: str }
+}

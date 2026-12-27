@@ -1,0 +1,5 @@
+namespace bloodirino_kitty
+
+pub fn kitty_placeholder() -> bloodirino_core.KittyMode {
+    .Off
+}

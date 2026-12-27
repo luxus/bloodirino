@@ -1,0 +1,10 @@
+Package {
+    name: "bloodirino_kitty"
+    caps: []
+    deps: [
+        Dep {
+            name: "bloodirino_core"
+            caps: []
+        }
+    ]
+}

@@ -1,0 +1,5 @@
+namespace bloodirino_net
+
+pub fn net_placeholder() -> str {
+    "irc-ws.chat.twitch.tv"
+}

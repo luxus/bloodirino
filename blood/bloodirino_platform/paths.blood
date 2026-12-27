@@ -1,0 +1,11 @@
+namespace bloodirino_platform
+
+pub fn default_config() -> bloodirino_core.AppConfig {
+    bloodirino_core.AppConfig {
+        channels: ["bloodirino"],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 1000,
+    }
+}
