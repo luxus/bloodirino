@@ -22,6 +22,7 @@ pub struct TabState {
     pub self_display_name: Option<str> = .None
     pub self_color: Option<Rgb> = .None
     pub self_badges: Vec<Badge> = []
+    pub reply_target: Option<ReplyInfo> = .None
 }
 
 /// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
@@ -423,7 +424,7 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                 .Some(chan) => {
                     cmds.push(.SendMessage { channel: chan.clone(), text: trimmed })
                     if s.authenticated {
-                        echo_local_message(mut s, chan, action_body, .Action, now_ms, mut cmds)
+                        echo_local_message(mut s, chan, action_body, .Action, now_ms, .None, mut cmds)
                     }
                 }
                 .None => {
@@ -495,6 +496,25 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                     push_active_notice(mut s, "playing test mention chime")
                 }
             }
+            .ReplySelect(user_opt) => {
+                if !s.set_reply_for_user(user_opt) {
+                    let who = match user_opt {
+                        .Some(u) => " from @$u"
+                        .None => ""
+                    }
+                    push_active_notice(mut s, "no recent message$who to reply to")
+                }
+            }
+            .ReplySend { user, text: reply_body } => {
+                if s.set_reply_for_user(.Some(user.clone())) {
+                    send_with_active_reply(mut s, reply_body, now_ms, mut cmds)
+                } else {
+                    push_active_notice(mut s, "no recent message from @$user to reply to")
+                }
+            }
+            .CancelReply => {
+                s.clear_reply_target()
+            }
             .Split { channel, direction } => {
                 s.open_tab(channel)
                 cmds.push(.JoinChannel(channel))
@@ -503,7 +523,7 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
             .Help => {
                 push_active_notice(
                     mut s,
-                    "commands: /join #chan, /part [#chan], /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /help, /quit",
+                    "commands: /join #chan, /part [#chan], /r [@user] [msg], /cancel, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
                 )
             }
             .Quit => {
@@ -516,18 +536,191 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
         return cmds
     }
 
+    send_with_active_reply(mut s, trimmed, now_ms, mut cmds)
+    cmds
+}
+
+priv fn send_with_active_reply(mut s: AppState, body: str, now_ms: u64, mut cmds: Vec<BackendCmd>) {
     match s.active_channel() {
         .Some(chan) => {
-            cmds.push(.SendMessage { channel: chan.clone(), text: trimmed.clone() })
-            if s.authenticated {
-                echo_local_message(mut s, chan, trimmed, .Chat, now_ms, mut cmds)
+            let idx = s.active_idx
+            let target_opt = s.tabs[idx].reply_target.clone()
+            s.tabs[idx].reply_target = .None
+            match target_opt {
+                .Some(target) => {
+                    cmds.push(.SendReply {
+                        channel: chan.clone(),
+                        parent_msg_id: target.parent_msg_id.clone(),
+                        text: body.clone(),
+                    })
+                    if s.authenticated {
+                        echo_local_message(mut s, chan, body, .Chat, now_ms, .Some(target), mut cmds)
+                    }
+                }
+                .None => {
+                    cmds.push(.SendMessage { channel: chan.clone(), text: body.clone() })
+                    if s.authenticated {
+                        echo_local_message(mut s, chan, body, .Chat, now_ms, .None, mut cmds)
+                    }
+                }
             }
         }
         .None => {
             s.system_log.push("no active channel; use /join #channel")
         }
     }
-    cmds
+}
+
+priv fn reply_info_from_msg(m: ChatMessage) -> Option<ReplyInfo> {
+    if m.id.is_empty() || (m.kind != .Chat && m.kind != .Action && m.kind != .UserNotice) {
+        return .None
+    }
+    let pdn = if !m.display_name.is_empty() { m.display_name.clone() } else { m.author.clone() }
+    let (thread_id, thread_login) = match m.reply {
+        .Some(prev) => {
+            if !prev.thread_parent_msg_id.is_empty() {
+                (prev.thread_parent_msg_id.clone(), prev.thread_parent_user_login.clone())
+            } else {
+                (prev.parent_msg_id.clone(), prev.parent_user_login.clone())
+            }
+        }
+        .None => ("", "")
+    }
+    .Some(ReplyInfo {
+        parent_msg_id: m.id.clone(),
+        parent_user_login: m.author.clone(),
+        parent_display_name: pdn,
+        parent_body: m.raw_text.clone(),
+        thread_parent_msg_id: thread_id,
+        thread_parent_user_login: thread_login,
+    })
+}
+
+/// Selects message `msg_idx` in the active tab as the native Twitch reply target.
+pub fn AppState.set_reply_by_msg_index(mut s: AppState, msg_idx: u64) -> bool {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return false
+    }
+    let idx = s.active_idx
+    if msg_idx >= s.tabs[idx].messages.len() {
+        return false
+    }
+    if reply_info_from_msg(s.tabs[idx].messages[msg_idx]) is .Some(info) {
+        s.tabs[idx].reply_target = .Some(info)
+        return true
+    }
+    false
+}
+
+/// Selects the newest reply-eligible message in the active tab, optionally filtered by username.
+pub fn AppState.set_reply_for_user(mut s: AppState, user_opt: Option<str>) -> bool {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return false
+    }
+    let idx = s.active_idx
+    let n = s.tabs[idx].messages.len()
+    if n == 0 {
+        return false
+    }
+    if user_opt is .Some(target_user) {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let m = s.tabs[idx].messages[i]
+            if std.text.eq_fold(m.author, target_user) || std.text.eq_fold(m.display_name, target_user) {
+                if reply_info_from_msg(m) is .Some(info) {
+                    s.tabs[idx].reply_target = .Some(info)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Prefer newest mention from another user, then newest message from another user, then any.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let m = s.tabs[idx].messages[i]
+        if m.is_mention && !std.text.eq_fold(m.author, s.nick) {
+            if reply_info_from_msg(m) is .Some(info) {
+                s.tabs[idx].reply_target = .Some(info)
+                return true
+            }
+        }
+    }
+    let j = n
+    while j > 0 {
+        j -= 1
+        let m = s.tabs[idx].messages[j]
+        if !std.text.eq_fold(m.author, s.nick) {
+            if reply_info_from_msg(m) is .Some(info) {
+                s.tabs[idx].reply_target = .Some(info)
+                return true
+            }
+        }
+    }
+    let k = n
+    while k > 0 {
+        k -= 1
+        if reply_info_from_msg(s.tabs[idx].messages[k]) is .Some(info) {
+            s.tabs[idx].reply_target = .Some(info)
+            return true
+        }
+    }
+    false
+}
+
+/// Cycles the active tab's reply target to an older or newer eligible message.
+pub fn AppState.cycle_reply_target(mut s: AppState, older: bool) -> bool {
+    if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
+        return false
+    }
+    let idx = s.active_idx
+    let n = s.tabs[idx].messages.len()
+    if n == 0 {
+        return false
+    }
+    let cur_id = match s.tabs[idx].reply_target {
+        .Some(rt) => rt.parent_msg_id.clone()
+        .None => return s.set_reply_for_user(.None),
+    }
+    let cur_idx_opt: Option<u64> = .None
+    for i in 0..n {
+        if s.tabs[idx].messages[i].id == cur_id {
+            cur_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(cur_idx) = cur_idx_opt else {
+        return s.set_reply_for_user(.None)
+    }
+    if older {
+        let p = cur_idx
+        while p > 0 {
+            p -= 1
+            if reply_info_from_msg(s.tabs[idx].messages[p]) is .Some(info) {
+                s.tabs[idx].reply_target = .Some(info)
+                return true
+            }
+        }
+    } else {
+        let p = cur_idx + 1
+        while p < n {
+            if reply_info_from_msg(s.tabs[idx].messages[p]) is .Some(info) {
+                s.tabs[idx].reply_target = .Some(info)
+                return true
+            }
+            p += 1
+        }
+    }
+    false
+}
+
+/// Clears the active tab's native Twitch reply target.
+pub fn AppState.clear_reply_target(mut s: AppState) {
+    if !s.tabs.is_empty() && s.active_idx < s.tabs.len() {
+        s.tabs[s.active_idx].reply_target = .None
+    }
 }
 
 priv fn echo_local_message(
@@ -536,6 +729,7 @@ priv fn echo_local_message(
     body: str,
     kind: MessageKind,
     now_ms: u64,
+    reply: Option<ReplyInfo>,
     mut cmds: Vec<BackendCmd>,
 ) {
     let idx = ensure_tab_no_steal(mut s, channel)
@@ -565,6 +759,7 @@ priv fn echo_local_message(
         kind,
         deleted: false,
         is_mention: false,
+        reply: reply.clone(),
     }
     push_message_to_tab(mut s, idx, move msg)
 }

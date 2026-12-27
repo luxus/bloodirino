@@ -6,6 +6,8 @@ pub enum UiMsg {
     SelectTab(u64)
     JoinPrompt
     ToggleScroll
+    ReplyToMessage(u64)
+    CancelReply
     Noop
 }
 
@@ -29,6 +31,7 @@ pub struct TuiChannelTab {
     pub unread: u64
     pub mentions: u64
     pub scroll_offset: u64
+    pub reply_target: Option<bloodirino_core.ReplyInfo> = .None
 }
 
 /// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
@@ -83,6 +86,8 @@ pub struct WrappedLine {
     priv spans: Vec<StyledSpan>
     priv emotes: Vec<WrappedEmote>
     pub col_width: u64
+    pub msg_index: Option<u64> = .None
+    pub is_reply_selected: bool = false
 }
 
 /// Creates an empty `TuiState` with anonymous auth status and the requested effective Kitty mode.
@@ -468,6 +473,31 @@ priv fn display_col_len(s: str) -> u64 {
     std.text.char_count(s)
 }
 
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let total = std.text.char_count(s)
+    if total <= max_chars {
+        return s.clone()
+    }
+    let keep = if max_chars > 1 { max_chars - 1 } else { 1 }
+    let out = ""
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < s.len() && count < keep {
+        let dec = std.text.decode_char(s, pos)
+        std.text.push_char(mut out, dec.c)
+        pos += dec.len
+        count += 1
+    }
+    if max_chars > 1 {
+        "$out…"
+    } else {
+        out
+    }
+}
+
 priv fn author_color(color: Option<bloodirino_core.Rgb>) -> tui.Color {
     match color {
         .Some(c) => tui.Color.rgb(c.r, c.g, c.b)
@@ -544,6 +574,30 @@ pub fn wrap_message_lines(
 ) -> Vec<WrappedLine> {
     let eff_max = if max_cols < 16 { 16 } else { max_cols }
     let lines: Vec<WrappedLine> = []
+
+    if msg.reply is .Some(rep) && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+        let rep_line = new_wrapped_line()
+        let rep_fg = tui.Color.rgb(155, 145, 195)
+        let rep_user_raw = if !rep.parent_display_name.is_empty() { rep.parent_display_name } else { rep.parent_user_login }
+        let rep_user = sanitize_control_chars(rep_user_raw)
+        let prefix = "  ↳ Replying to @$rep_user"
+        let clean_body = sanitize_control_chars(rep.parent_body)
+        let header = if clean_body.is_empty() {
+            truncate_chars(prefix, eff_max)
+        } else {
+            let prefix_len = display_col_len(prefix)
+            if eff_max > prefix_len + 4 {
+                let avail = eff_max - prefix_len - 2
+                let preview = truncate_chars(clean_body, avail)
+                "$prefix: $preview"
+            } else {
+                truncate_chars(prefix, eff_max)
+            }
+        }
+        push_span(mut rep_line, header, rep_fg, tui.Color.default(), false, true, true)
+        lines.push(move rep_line)
+    }
+
     let cur = new_wrapped_line()
 
     let ts_fg = tui.Color.rgb(120, 120, 134)
@@ -764,20 +818,37 @@ pub fn render_tui(
     let has_active = state.active_tab < state.tabs.len()
     let scroll_off = if has_active { state.tabs[state.active_tab].scroll_offset } else { 0 }
     let show_banner = scroll_off > 0
+    let active_reply_opt: Option<bloodirino_core.ReplyInfo> = if has_active {
+        state.tabs[state.active_tab].reply_target.clone()
+    } else {
+        .None
+    }
+    let show_reply = active_reply_opt.is_some()
+    let active_reply_id = match active_reply_opt {
+        .Some(rt) => rt.parent_msg_id.clone()
+        .None => ""
+    }
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
     let chat_top_row: u64 = 1 + tab_rows
-    let chrome_rows: u64 = tab_rows + (if show_banner { 3 } else { 2 })
+    let chrome_rows: u64 = tab_rows + 2 + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
+    let reply_sel_bg = tui.Color.rgb(40, 34, 60)
 
     // Pre-wrap messages for the active tab to compute exact row coordinates deterministically.
     let all_lines: Vec<WrappedLine> = []
     if has_active {
         let msgs = state.tabs[state.active_tab].messages
         for i in 0..msgs.len() {
-            let wrapped = wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode)
+            let m = msgs[i]
+            let is_sel = !active_reply_id.is_empty() && m.id == active_reply_id
+            let clickable = !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice)
+            let wrapped = wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
             for j in 0..wrapped.len() {
-                all_lines.push(wrapped[j].clone())
+                let wl = wrapped[j].clone()
+                wl.msg_index = if clickable { .Some(i) } else { .None }
+                wl.is_reply_selected = is_sel
+                all_lines.push(move wl)
             }
         }
     }
@@ -874,17 +945,32 @@ pub fn render_tui(
                 })
             }
         }
-        v.rich(tui.TextOptions { background: chat_bg }) { mut v =>
+        let line_bg = if line.is_reply_selected { reply_sel_bg } else { chat_bg }
+        let row_g = v.open_row_keyed("chat_line_$k", tui.Box {
+            background: line_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+        })
+        v.rich(tui.TextOptions { background: line_bg }) { mut v =>
             for s_idx in 0..line.spans.len() {
                 let sp = line.spans[s_idx]
+                let span_bg = if line.is_reply_selected && sp.bg == tui.Color.default() {
+                    reply_sel_bg
+                } else {
+                    sp.bg
+                }
                 v.span(sp.text, tui.Style {
                     foreground: sp.fg,
-                    background: sp.bg,
+                    background: span_bg,
                     bold: sp.bold,
                     dim: sp.dim,
                     italic: sp.italic,
                 })
             }
+        }
+        v.end(move row_g)
+        if line.msg_index is .Some(midx) {
+            v.on_click(UiMsg.ReplyToMessage(midx))
         }
     }
     if visible_count == 0 {
@@ -911,6 +997,45 @@ pub fn render_tui(
         })
         v.end(move banner_g)
         v.on_click(UiMsg.ToggleScroll)
+    }
+
+    // 3b. Optional Active Reply Compose Bar
+    if active_reply_opt is .Some(rt) {
+        let reply_bar_bg = tui.Color.rgb(42, 34, 64)
+        let rbar_g = v.open_row_keyed("reply_banner", tui.Box {
+            background: reply_bar_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            justify: .SpaceBetween,
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        let ruser_raw = if !rt.parent_display_name.is_empty() { rt.parent_display_name } else { rt.parent_user_login }
+        let ruser = sanitize_control_chars(ruser_raw)
+        let rprefix = "↳ Replying to @$ruser"
+        let rbody = sanitize_control_chars(rt.parent_body)
+        let max_left = if cols.to_u64() > 20 { cols.to_u64() - 18 } else { 16 }
+        let rlabel = if rbody.is_empty() {
+            truncate_chars(rprefix, max_left)
+        } else {
+            let plen = display_col_len(rprefix)
+            if max_left > plen + 4 {
+                let pview = truncate_chars(rbody, max_left - plen - 2)
+                "$rprefix: $pview"
+            } else {
+                truncate_chars(rprefix, max_left)
+            }
+        }
+        v.text(rlabel, tui.TextOptions {
+            foreground: tui.Color.rgb(215, 200, 255),
+            background: reply_bar_bg,
+            italic: true,
+        })
+        v.text("[Esc to cancel]", tui.TextOptions {
+            foreground: tui.Color.rgb(180, 165, 220),
+            background: reply_bar_bg,
+        })
+        v.end(move rbar_g)
+        v.on_click(UiMsg.CancelReply)
     }
 
     // 4. Input Bar
@@ -968,9 +1093,9 @@ pub fn render_tui(
         v.span("snd:$snd_str", tui.Style { foreground: tui.Color.rgb(190, 140, 255), background: footer_bg })
     }
     let hints = if state.single_pane {
-        "/split /join Ctrl+Q"
+        "/split /join Ctrl+R"
     } else {
-        "Alt+1..9  Tab  PgUp/Dn  Ctrl+Q"
+        "Alt+1..9  Ctrl+R  Ctrl+Q"
     }
     v.text(hints, tui.TextOptions {
         foreground: tui.Color.rgb(140, 140, 155),

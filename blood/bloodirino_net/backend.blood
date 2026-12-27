@@ -324,6 +324,24 @@ pub fn run_backend_worker(
                             }
                         }
                     }
+                    .SendReply { channel, parent_msg_id, text } => {
+                        if auth is .None {
+                            emit_notice(evt_tx, .Some(channel), "Anonymous mode: run /login or bloodirino auth to send replies.")
+                        } else {
+                            match move irc_opt {
+                                .Some(irc) => {
+                                    if (try irc.send_reply_privmsg(channel, parent_msg_id, text)) is .Err(err) {
+                                        emit_notice(evt_tx, .Some(channel), "Reply failed: $err")
+                                    }
+                                    irc_opt = .Some(irc)
+                                }
+                                .None => {
+                                    irc_opt = .None
+                                    emit_notice(evt_tx, .Some(channel), "Not connected to Twitch IRC.")
+                                }
+                            }
+                        }
+                    }
                     .StartDeviceLogin { client_id } => {
                         match (try start_device_flow(client_id)) {
                             .Ok(resp) => {

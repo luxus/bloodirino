@@ -312,22 +312,32 @@ pub fn build_demo_state(
         false,
     ))
 
-    state.push_message(t0, demo_msg(
-        "m3",
-        "bloodirino",
-        base_ts + 180000,
-        "vip_bob",
-        bloodirino_core.Rgb { r: 255, g: 120, b: 195 },
-        move [bloodirino_core.Badge { name: "vip", version: "1" }],
-        move [
+    state.push_message(t0, bloodirino_core.ChatMessage {
+        id: "m3",
+        channel: "bloodirino",
+        timestamp_ms: base_ts + 180000,
+        author: "vip_bob",
+        display_name: "vip_bob",
+        color: .Some(bloodirino_core.Rgb { r: 255, g: 120, b: 195 }),
+        badges: [bloodirino_core.Badge { name: "vip", version: "1" }],
+        raw_text: "@blood_viewer look at this wide emote: WIDEPEEPOHAPPY OMEGALUL",
+        segments: [
             .Mention("blood_viewer"),
             .Text(" look at this wide emote: "),
             demo_emote_seg("demo_widepeepo", "WIDEPEEPOHAPPY"),
             .Text(" "),
             demo_emote_seg("demo_omegalul", "OMEGALUL"),
         ],
-        true,
-    ))
+        kind: .Chat,
+        deleted: false,
+        is_mention: true,
+        reply: .Some(bloodirino_core.ReplyInfo {
+            parent_msg_id: "m1",
+            parent_user_login: "blooddev",
+            parent_display_name: "BloodDev",
+            parent_body: "Welcome to Bloodirino in pure Blood PogU zero GC, full Kitty graphics!",
+        }),
+    })
 
     state.push_message(t1, demo_msg(
         "f1",

@@ -14,6 +14,9 @@ pub enum SlashCommand {
     Demo
     Kitty(KittyMode)
     Sound(str)
+    ReplySelect(Option<str>)
+    ReplySend { user: str, text: str }
+    CancelReply
     Help
     Quit
     Unknown(str)
@@ -121,6 +124,31 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
             return .Kitty(.Off)
         }
         return .Unknown("usage: /kitty <auto|direct|unicode|off>")
+    }
+    if cmd == "r" || cmd == "reply" {
+        if rest.is_empty() {
+            return .ReplySelect(.None)
+        }
+        if try { std.text.split_once(rest, " ")? } is .Ok(pair) {
+            let raw_u = pair.before.trim()
+            let user = if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u }
+            let body = pair.after.trim()
+            if user.is_empty() {
+                return .Unknown("usage: /$cmd [@user] [message]")
+            }
+            if body.is_empty() {
+                return .ReplySelect(.Some(user))
+            }
+            return .ReplySend { user, text: body }
+        }
+        let user = if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest }
+        if user.is_empty() {
+            return .ReplySelect(.None)
+        }
+        return .ReplySelect(.Some(user))
+    }
+    if cmd == "cancel" {
+        return .CancelReply
     }
     if cmd == "help" {
         return .Help

@@ -495,3 +495,12 @@ test "parse_twitch_badges_json handles IVR array, Helix data object, host allowl
     let cp = emote_cache_path("/tmp/cache", em)?
     assert(cp == "/tmp/cache/badge_badge_b817aba4-fad8-49e2-b88a-7cc744dfa6ec.png")
 }
+
+test "format_reply_privmsg formats IRCv3 tag and rejects unsafe parent ids" {
+    let ok = format_reply_privmsg("#xQc", "abc-123-def", "hello chat")?
+    assert(ok == "@reply-parent-msg-id=abc-123-def PRIVMSG #xqc :hello chat")
+    assert((try format_reply_privmsg("#xqc", "", "hi")) is .Err(_))
+    assert((try format_reply_privmsg("#xqc", "bad;tag", "hi")) is .Err(_))
+    assert((try format_reply_privmsg("#xqc", "bad id", "hi")) is .Err(_))
+    assert((try format_reply_privmsg("#xqc", "bad\nid", "hi")) is .Err(_))
+}

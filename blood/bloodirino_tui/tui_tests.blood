@@ -307,3 +307,59 @@ test "wrap_message_lines renders decoded Kitty badge icons before username" {
     // "00:00 " = 6 cols right before badge icon
     assert lines[0].emotes[0].col_offset == 6
 }
+
+test "wrap_message_lines and render_tui display native reply headers and compose bar" {
+    let emotes: Map<str, TuiEmoteInfo> = Map.new()
+    emotes.insert("e1", TuiEmoteInfo {
+        id: "e1",
+        code: "KEKW",
+        width: 32,
+        height: 32,
+        decoded: true,
+        kitty_id: 9,
+    })
+    let msg = bloodirino_core.ChatMessage {
+        id: "r1",
+        channel: "xqc",
+        timestamp_ms: 0,
+        author: "bob",
+        display_name: "bob",
+        color: .None,
+        badges: [],
+        raw_text: "hi KEKW",
+        segments: [
+            .Text("hi "),
+            .Emote { id: "e1", code: "KEKW", provider: .SevenTvGlobal, zero_width: false },
+        ],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        reply: .Some(bloodirino_core.ReplyInfo {
+            parent_msg_id: "p1",
+            parent_user_login: "alice",
+            parent_display_name: "Alice",
+            parent_body: "original message",
+        }),
+    }
+    let lines = wrap_message_lines(msg, 80, emotes, .Direct)
+    assert lines.len() == 2
+    assert lines[0].emotes.is_empty()
+    assert lines[1].emotes.len() == 1
+    // "00:00 bob: hi " = 6 + 5 + 3 = 14 cols
+    assert lines[1].emotes[0].col_offset == 14
+
+    let (state, _, _) = build_demo_state(.Direct)
+    state.tabs[0].reply_target = .Some(bloodirino_core.ReplyInfo {
+        parent_msg_id: "m1",
+        parent_user_login: "blooddev",
+        parent_display_name: "BloodDev",
+        parent_body: "Welcome to Bloodirino",
+    })
+    let app = tui.TestApp.new<UiMsg>(100, 20)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 20, mut v)
+    }
+    let text = app.text()
+    assert text.contains("↳ Replying to @BloodDev")
+    assert text.contains("[Esc to cancel]")
+}

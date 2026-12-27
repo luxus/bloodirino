@@ -99,7 +99,7 @@ test "parse_irc_line handles PRIVMSG with tags and ACTION" {
         return
     }
     match msg.command {
-        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action } => {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, .. } => {
             assert id == "abc-123"
             assert channel == "bloodirino"
             assert user == "alice"
@@ -508,4 +508,84 @@ test "BadgeRegistry channel precedence and AppState badge fetch dedup" {
     }
     let cmds2 = state.apply_event(move BackendEvent.MessageReceived(m2))
     assert cmds2.len() == 0
+}
+
+test "native Twitch replies parse, format, cycle, send, and locally echo" {
+    let raw = "@id=rep-9;reply-parent-msg-id=orig-1;reply-parent-user-login=alice;reply-parent-display-name=Alice\\sDev;reply-parent-msg-body=hello\\sworld;reply-thread-parent-msg-id=root-0;reply-thread-parent-user-login=bob;display-name=Carol :carol!carol@carol.tmi.twitch.tv PRIVMSG #xqc :@Alice nice play\r\n"
+    let .Some(cmd) = parse_irc_command(raw) else {
+        assert false
+        return
+    }
+    let .Some(cm) = irc_command_to_chat_message(move cmd) else {
+        assert false
+        return
+    }
+    assert cm.reply is .Some(r)
+        && r.parent_msg_id == "orig-1"
+        && r.parent_user_login == "alice"
+        && r.parent_display_name == "Alice Dev"
+        && r.parent_body == "hello world"
+        && r.thread_parent_msg_id == "root-0"
+        && r.thread_parent_user_login == "bob"
+
+    let wire = format_reply_privmsg("#xQc", "orig-1;bad\r\n id", "hi\r\nthere")
+    assert wire == "@reply-parent-msg-id=orig-1badid PRIVMSG #xqc :hithere\r\n"
+
+    assert parse_slash_command("/r") == .ReplySelect(.None)
+    assert parse_slash_command("/r @Alice") == .ReplySelect(.Some("Alice"))
+    assert parse_slash_command("/r @Alice nice play") == .ReplySend { user: "Alice", text: "nice play" }
+    assert parse_slash_command("/reply bob gg") == .ReplySend { user: "bob", text: "gg" }
+    assert parse_slash_command("/cancel") == .CancelReply
+
+    let state = AppState.new(sample_config(["#xqc"], 20))
+    let _ = state.apply_event(.AuthUpdated(.Authenticated { login: "luxusai", user_id: "123" }))
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "m1",
+        channel: "xqc",
+        timestamp_ms: 100,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "first",
+        segments: [.Text("first")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }))
+    let _ = state.apply_event(.MessageReceived(ChatMessage {
+        id: "m2",
+        channel: "xqc",
+        timestamp_ms: 200,
+        author: "bob",
+        display_name: "Bob",
+        color: .None,
+        badges: [],
+        raw_text: "@luxusai hey",
+        segments: [.Text("@luxusai hey")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: true,
+    }))
+
+    assert state.set_reply_for_user(.None)
+    assert state.tabs[0].reply_target is .Some(rt1) && rt1.parent_msg_id == "m2"
+    assert state.cycle_reply_target(true)
+    assert state.tabs[0].reply_target is .Some(rt2) && rt2.parent_msg_id == "m1"
+    assert state.cycle_reply_target(false)
+    assert state.tabs[0].reply_target is .Some(rt3) && rt3.parent_msg_id == "m2"
+
+    let out_cmds = state.submit_input_at("hey back!", 300)
+    assert out_cmds.len() == 1
+    assert out_cmds[0] is .SendReply { channel, parent_msg_id, text }
+        && channel == "xqc"
+        && parent_msg_id == "m2"
+        && text == "hey back!"
+    assert state.tabs[0].reply_target.is_none()
+    assert state.tabs[0].messages[2].reply is .Some(er) && er.parent_msg_id == "m2"
+
+    let quick_cmds = state.submit_input_at("/r @alice yo", 400)
+    assert quick_cmds.len() == 1
+    assert quick_cmds[0] is .SendReply { parent_msg_id, text, .. } && parent_msg_id == "m1" && text == "yo"
+    assert state.tabs[0].reply_target.is_none()
 }

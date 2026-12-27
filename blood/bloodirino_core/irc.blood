@@ -26,6 +26,7 @@ pub enum IrcCommand {
         timestamp_ms: u64
         text: str
         is_action: bool
+        reply: Option<ReplyInfo>
     }
     Notice {
         id: str
@@ -343,6 +344,27 @@ pub fn format_part(channel: str) -> str {
     "PART #$chan\r\n"
 }
 
+/// Removes `\r`, `\n`, `\0`, ASCII whitespace, and `;` for single IRCv3 tag values.
+pub fn sanitize_irc_tag_value(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' || ch == ';' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
 /// Formats `PRIVMSG #<channel> :<text>` wire line. Returns `""` if channel normalizes to empty.
 pub fn format_privmsg(channel: str, text: str) -> str {
     let chan = normalize_channel(channel)
@@ -351,6 +373,21 @@ pub fn format_privmsg(channel: str, text: str) -> str {
     }
     let safe = sanitize_irc_field(text)
     "PRIVMSG #$chan :$safe\r\n"
+}
+
+/// Formats `@reply-parent-msg-id=<id> PRIVMSG #<channel> :<text>` wire line.
+/// Falls back to plain `format_privmsg` when `parent_msg_id` sanitizes to empty.
+pub fn format_reply_privmsg(channel: str, parent_msg_id: str, text: str) -> str {
+    let safe_id = sanitize_irc_tag_value(parent_msg_id)
+    if safe_id.is_empty() {
+        return format_privmsg(channel, text)
+    }
+    let chan = normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    let safe = sanitize_irc_field(text)
+    "@reply-parent-msg-id=$safe_id PRIVMSG #$chan :$safe\r\n"
 }
 
 /// Formats `PONG :<payload>` wire line with injection sanitization.
@@ -430,7 +467,7 @@ pub fn parse_irc_command(line: str) -> Option<IrcCommand> {
 /// Converts a `PrivMsg` or `UserNotice` command into a normalized `ChatMessage`.
 pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> {
     match move cmd {
-        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action } => {
+        .PrivMsg { id, channel, user, display_name, color, badges, emotes, timestamp_ms, text, is_action, reply } => {
             let kind = if is_action { MessageKind.Action } else { MessageKind.Chat }
             .Some(ChatMessage {
                 id,
@@ -446,6 +483,7 @@ pub fn irc_command_to_chat_message(move cmd: IrcCommand) -> Option<ChatMessage> 
                 deleted: false,
                 is_mention: false,
                 twitch_emotes: emotes,
+                reply,
             })
         }
         .UserNotice { id, channel, user, display_name, color, badges, emotes, timestamp_ms, system_msg, text } => {
@@ -531,6 +569,27 @@ priv fn decode_irc_command(
         let timestamp_ms = parse_tag_u64(tags, "tmi-sent-ts")
         let id = tag_or_empty(tags, "id")
         let (text, is_action) = parse_action_text(trail)
+        let reply: Option<ReplyInfo> = match tag_non_empty(tags, "reply-parent-msg-id") {
+            .Some(parent_msg_id) => {
+                let parent_user_login = tag_or_empty(tags, "reply-parent-user-login")
+                let parent_display_name = match tag_non_empty(tags, "reply-parent-display-name") {
+                    .Some(pdn) => pdn
+                    .None => parent_user_login.clone()
+                }
+                let parent_body = tag_or_empty(tags, "reply-parent-msg-body")
+                let thread_parent_msg_id = tag_or_empty(tags, "reply-thread-parent-msg-id")
+                let thread_parent_user_login = tag_or_empty(tags, "reply-thread-parent-user-login")
+                .Some(ReplyInfo {
+                    parent_msg_id,
+                    parent_user_login,
+                    parent_display_name,
+                    parent_body,
+                    thread_parent_msg_id,
+                    thread_parent_user_login,
+                })
+            }
+            .None => .None
+        }
         return .PrivMsg {
             id,
             channel: normalize_channel(first_param),
@@ -542,6 +601,7 @@ priv fn decode_irc_command(
             timestamp_ms,
             text,
             is_action,
+            reply,
         }
     }
     if cmd == "NOTICE" {

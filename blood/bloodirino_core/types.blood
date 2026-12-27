@@ -94,6 +94,17 @@ pub enum MessageSegment {
     Mention(str)
 }
 
+/// Twitch IRCv3 native reply metadata (`reply-parent-*` / `reply-thread-parent-*`).
+@derive(Eq, Show)
+pub struct ReplyInfo {
+    pub parent_msg_id: str
+    pub parent_user_login: str
+    pub parent_display_name: str
+    pub parent_body: str
+    pub thread_parent_msg_id: str = ""
+    pub thread_parent_user_login: str = ""
+}
+
 /// Normalized chat message shared across TUI and future GUI frontends.
 @derive(Eq)
 pub struct ChatMessage {
@@ -110,6 +121,7 @@ pub struct ChatMessage {
     pub deleted: bool
     pub is_mention: bool
     pub twitch_emotes: Vec<TwitchEmoteRange> = []
+    pub reply: Option<ReplyInfo> = .None
 }
 
 /// Connection authentication mode.
@@ -173,6 +185,7 @@ pub enum BackendCmd {
     JoinChannel(str)
     PartChannel(str)
     SendMessage { channel: str, text: str }
+    SendReply { channel: str, parent_msg_id: str, text: str }
     StartDeviceLogin { client_id: str }
     LoginWithToken(str)
     Logout

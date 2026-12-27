@@ -155,6 +155,8 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 | Send message / command | `Enter` |
 | Jump to tab 1–9 | `Alt+1..9` |
 | Cycle channel tab | `Tab` |
+| Reply to latest / cycle reply target | `Ctrl+R` / `Alt+Up` / `Alt+Down` (or click a message) |
+| Cancel active reply | `Esc` (or `/cancel`) |
 | Scroll chat history | `PgUp` / `PgDn` (`End` to resume auto-scroll) |
 | Quit | `Ctrl+Q` / `/quit` |
 
@@ -162,6 +164,8 @@ Slash commands:
 
 - `/join #chan` — join a Twitch channel tab
 - `/part [#chan]` — leave the current or named channel tab
+- `/r [@user] [message]` (or `/reply`) — select a reply target or send a one-shot native Twitch reply
+- `/cancel` — cancel the active reply target
 - `/tab <n>` — switch to tab number `<n>`
 - `/login` — start Twitch OAuth Device Code flow
 - `/auth <token>` — sign in with an existing OAuth token

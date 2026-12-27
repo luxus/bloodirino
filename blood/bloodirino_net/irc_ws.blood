@@ -97,6 +97,22 @@ pub fn format_privmsg(channel: str, text: str) -> str fails { NetError } {
     "PRIVMSG $ch :$text"
 }
 
+/// Formats an IRCv3 native reply `@reply-parent-msg-id=<id> PRIVMSG` line.
+pub fn format_reply_privmsg(channel: str, parent_msg_id: str, text: str) -> str fails { NetError } {
+    let ch: str = normalize_channel(channel)?
+    reject_crlf(text, "message")?
+    if parent_msg_id.is_empty() {
+        fail .WebSocket("empty reply-parent-msg-id")
+    }
+    for i in 0..parent_msg_id.len() {
+        let b = parent_msg_id.byte(i)
+        if b == 0 || b == 13 || b == 10 || b == 32 || b == 9 || b == 59 {
+            fail .WebSocket("invalid character in reply-parent-msg-id")
+        }
+    }
+    "@reply-parent-msg-id=$parent_msg_id PRIVMSG $ch :$text"
+}
+
 /// Formats an IRC `PONG` reply line.
 pub fn format_pong(payload: str) -> str fails { NetError } {
     reject_crlf(payload, "pong payload")?

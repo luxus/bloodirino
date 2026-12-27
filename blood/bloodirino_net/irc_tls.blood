@@ -112,6 +112,16 @@ pub fn TwitchIrcTls.send_privmsg(
     irc.send_raw(format_privmsg(channel, text)?)?
 }
 
+/// Sends a native Twitch reply (`@reply-parent-msg-id=<id> PRIVMSG`) to a channel.
+pub fn TwitchIrcTls.send_reply_privmsg(
+    mut irc: TwitchIrcTls,
+    channel: str,
+    parent_msg_id: str,
+    text: str,
+) needs { std.sys.Net } fails { NetError } {
+    irc.send_raw(format_reply_privmsg(channel, parent_msg_id, text)?)?
+}
+
 /// Replies to a Twitch IRC `PING` with `PONG`.
 pub fn TwitchIrcTls.send_pong(mut irc: TwitchIrcTls, payload: str) needs { std.sys.Net } fails { NetError } {
     irc.send_raw(format_pong(payload)?)?
