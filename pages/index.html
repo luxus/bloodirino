@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bloodirino — Twitch OAuth Helper</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #121216;
+      --card: #1b1b22;
+      --border: #2c2c38;
+      --accent: #9146ff;
+      --accent-hover: #a970ff;
+      --text: #efeff5;
+      --muted: #a0a0b5;
+      --ok: #38c976;
+      --err: #ff6b6b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.55 system-ui, -apple-system, sans-serif;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    main {
+      width: 100%;
+      max-width: 640px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+    h1 span { color: var(--accent-hover); }
+    .sub { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+    .pill {
+      display: inline-block;
+      background: rgba(56, 201, 118, 0.12);
+      color: var(--ok);
+      border: 1px solid rgba(56, 201, 118, 0.35);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+      margin-bottom: 18px;
+    }
+    label { display: block; font-weight: 600; font-size: 13px; margin: 14px 0 6px; }
+    input[type="text"] {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #121218;
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    .scopes { display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0 20px; }
+    .scopes label { display: flex; align-items: center; gap: 6px; font-weight: 500; margin: 0; }
+    button, .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button:hover, .btn:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: #282834;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    button.secondary:hover { background: #333344; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    details {
+      margin-top: 18px;
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    summary { cursor: pointer; color: var(--text); font-weight: 600; }
+    pre, code { font-family: var(--mono); font-size: 12.5px; }
+    pre {
+      background: #0f0f14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 8px 0;
+    }
+    .status-ok { color: var(--ok); }
+    .status-err { color: var(--err); }
+    .hidden { display: none; }
+    footer { margin-top: 20px; font-size: 12px; color: var(--muted); }
+    footer a { color: var(--accent-hover); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1><span>Bloodirino</span> Twitch OAuth</h1>
+    <p class="sub">Browser-only token helper for the Bloodirino Twitch chat client.</p>
+    <div class="pill">100% client-side — your token never leaves this browser</div>
+
+    <section id="login-view">
+      <label for="client-id">Twitch Application Client ID</label>
+      <input id="client-id" type="text" placeholder="e.g. abcd1234efgh5678ijkl9012mnop34" autocomplete="off" spellcheck="false">
+
+      <label>Scopes</label>
+      <div class="scopes">
+        <label><input type="checkbox" id="scope-read" checked> chat:read</label>
+        <label><input type="checkbox" id="scope-edit" checked> chat:edit</label>
+      </div>
+
+      <button id="connect-btn" type="button">Connect with Twitch</button>
+      <p id="login-error" class="status-err hidden"></p>
+
+      <details>
+        <summary>How to get a free Twitch Client ID (30 seconds)</summary>
+        <ol>
+          <li>Open <a href="https://dev.twitch.tv/console/apps/create" target="_blank" rel="noreferrer">dev.twitch.tv/console/apps/create</a>.</li>
+          <li>Set <strong>Name</strong> to anything (e.g. <code>bloodirino-local</code>) and <strong>Category</strong> to <code>Chat Bot</code>.</li>
+          <li>Add this exact <strong>OAuth Redirect URL</strong>:
+            <pre id="redirect-preview"></pre>
+          </li>
+          <li>Copy the generated <strong>Client ID</strong> and paste it above.</li>
+        </ol>
+      </details>
+    </section>
+
+    <section id="result-view" class="hidden">
+      <p id="validate-status" class="sub">Validating token with Twitch…</p>
+
+      <div id="callback-box" class="hidden">
+        <button id="send-local-btn" type="button">Send Token to Bloodirino CLI</button>
+        <p id="local-status" class="sub"></p>
+      </div>
+
+      <label>Run in your terminal</label>
+      <pre id="cli-cmd"></pre>
+      <div class="row">
+        <button id="copy-cmd-btn" type="button" class="secondary">Copy command</button>
+        <button id="copy-token-btn" type="button" class="secondary">Copy raw token</button>
+        <button id="copy-json-btn" type="button" class="secondary">Copy auth.json</button>
+        <button id="reset-btn" type="button" class="secondary">Start over</button>
+      </div>
+
+      <label>auth.json (save with chmod 0600)</label>
+      <pre id="json-preview"></pre>
+    </section>
+
+    <footer>
+      Source on <a href="https://github.com/luxus/bloodirino" target="_blank" rel="noreferrer">GitHub (luxus/bloodirino)</a>.
+      Uses Twitch Implicit Grant (<code>response_type=token</code>) and validates directly against <code>id.twitch.tv/oauth2/validate</code>.
+    </footer>
+  </main>
+
+  <script>
+    (() => {
+      const redirectUri = window.location.origin + window.location.pathname;
+      const clientInput = document.getElementById("client-id");
+      const redirectPreview = document.getElementById("redirect-preview");
+      const loginView = document.getElementById("login-view");
+      const resultView = document.getElementById("result-view");
+      const loginErr = document.getElementById("login-error");
+      const validateStatus = document.getElementById("validate-status");
+      const cliCmd = document.getElementById("cli-cmd");
+      const jsonPreview = document.getElementById("json-preview");
+      const callbackBox = document.getElementById("callback-box");
+      const sendLocalBtn = document.getElementById("send-local-btn");
+      const localStatus = document.getElementById("local-status");
+
+      redirectPreview.textContent = redirectUri;
+
+      const query = new URLSearchParams(window.location.search);
+      const qClientId = query.get("client_id");
+      const qState = query.get("state") || "";
+      if (qState) {
+        sessionStorage.setItem("bloodirino_oauth_state", qState);
+      }
+
+      const savedId = qClientId || localStorage.getItem("bloodirino_client_id") || "";
+      clientInput.value = savedId;
+
+      function parseHash() {
+        const raw = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
+        return new URLSearchParams(raw);
+      }
+
+      async function copyText(text, btn) {
+        try {
+          await navigator.clipboard.writeText(text);
+          const prev = btn.textContent;
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+        } catch {
+          window.prompt("Copy value:", text);
+        }
+      }
+
+      document.getElementById("connect-btn").addEventListener("click", () => {
+        const cid = clientInput.value.trim();
+        if (!cid) {
+          loginErr.textContent = "Please enter your Twitch Client ID.";
+          loginErr.classList.remove("hidden");
+          return;
+        }
+        loginErr.classList.add("hidden");
+        localStorage.setItem("bloodirino_client_id", cid);
+        const scopes = [];
+        if (document.getElementById("scope-read").checked) scopes.push("chat:read");
+        if (document.getElementById("scope-edit").checked) scopes.push("chat:edit");
+        const stateVal = qState || sessionStorage.getItem("bloodirino_oauth_state") || "";
+        const params = new URLSearchParams({
+          response_type: "token",
+          client_id: cid,
+          redirect_uri: redirectUri,
+          scope: scopes.join(" "),
+          force_verify: "true",
+        });
+        if (stateVal) params.set("state", stateVal);
+        window.location.href = "https://id.twitch.tv/oauth2/authorize?" + params.toString();
+      });
+
+      const hash = parseHash();
+      const accessToken = hash.get("access_token");
+      const hashError = hash.get("error_description") || hash.get("error");
+
+      if (hashError) {
+        loginErr.textContent = "Twitch OAuth error: " + hashError;
+        loginErr.classList.remove("hidden");
+        history.replaceState(null, "", redirectUri);
+      } else if (accessToken) {
+        // Immediately strip the token from the address bar and browser history entry.
+        const returnedState = hash.get("state") || sessionStorage.getItem("bloodirino_oauth_state") || "";
+        history.replaceState(null, "", redirectUri);
+
+        loginView.classList.add("hidden");
+        resultView.classList.remove("hidden");
+
+        const cmdText = `bloodirino auth --token ${accessToken}`;
+        cliCmd.textContent = cmdText;
+
+        let authObj = {
+          login: "",
+          user_id: "",
+          access_token: accessToken,
+          scopes: ["chat:read", "chat:edit"],
+        };
+        jsonPreview.textContent = JSON.stringify(authObj, null, 2);
+
+        document.getElementById("copy-cmd-btn").addEventListener("click", (e) => copyText(cmdText, e.target));
+        document.getElementById("copy-token-btn").addEventListener("click", (e) => copyText(accessToken, e.target));
+        document.getElementById("copy-json-btn").addEventListener("click", (e) => copyText(jsonPreview.textContent, e.target));
+        document.getElementById("reset-btn").addEventListener("click", () => {
+          sessionStorage.removeItem("bloodirino_oauth_state");
+          window.location.href = redirectUri;
+        });
+
+        const localMatch = /^local:(\d{2,5})$/.exec(returnedState);
+        if (localMatch) {
+          const port = Number(localMatch[1]);
+          if (port >= 1 && port <= 65535) {
+            callbackBox.classList.remove("hidden");
+            sendLocalBtn.addEventListener("click", async () => {
+              localStatus.textContent = "Sending token to localhost:" + port + "…";
+              try {
+                const res = await fetch(`http://127.0.0.1:${port}/callback`, {
+                  method: "POST",
+                  headers: { "Content-Type": "text/plain" },
+                  body: `token=${accessToken}`,
+                });
+                if (res.ok) {
+                  localStatus.textContent = "Saved in Bloodirino! You can close this tab.";
+                  localStatus.className = "sub status-ok";
+                  sessionStorage.removeItem("bloodirino_oauth_state");
+                } else {
+                  localStatus.textContent = "Callback returned HTTP " + res.status + ". Copy the command below instead.";
+                  localStatus.className = "sub status-err";
+                }
+              } catch {
+                localStatus.textContent = "Could not reach localhost:" + port + " (copy the command below instead).";
+                localStatus.className = "sub status-err";
+              }
+            });
+          }
+        }
+
+        fetch("https://id.twitch.tv/oauth2/validate", {
+          headers: { Authorization: "OAuth " + accessToken },
+        })
+          .then((r) => r.json().then((data) => ({ ok: r.ok, data })))
+          .then(({ ok, data }) => {
+            if (!ok) {
+              validateStatus.textContent = "Validation failed: " + (data.message || "invalid token");
+              validateStatus.className = "sub status-err";
+              return;
+            }
+            authObj = {
+              login: data.login || "",
+              user_id: String(data.user_id || ""),
+              access_token: accessToken,
+              scopes: Array.isArray(data.scopes) ? data.scopes : [],
+            };
+            jsonPreview.textContent = JSON.stringify(authObj, null, 2);
+            const hrs = data.expires_in ? Math.round(data.expires_in / 3600) : "?";
+            validateStatus.textContent = `Validated as @${authObj.login} (id=${authObj.user_id}, expires in ~${hrs}h)`;
+            validateStatus.className = "sub status-ok";
+          })
+          .catch(() => {
+            validateStatus.textContent = "Could not validate token automatically — command below is ready to use.";
+          });
+      }
+    })();
+  </script>
+</body>
+</html>

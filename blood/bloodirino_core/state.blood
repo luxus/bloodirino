@@ -311,6 +311,9 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 }
             }
             queue_missing_emotes(mut s, segments, mut cmds)
+            if is_mention && s.config.mention_sound {
+                cmds.push(.PlayMentionSound)
+            }
             let final_msg = ChatMessage {
                 id: msg.id,
                 channel: norm,
@@ -466,6 +469,23 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
             .Kitty(mode) => {
                 s.config.kitty_mode = mode
                 push_active_notice(mut s, "kitty mode updated")
+            }
+            .Sound(mode) => {
+                if mode == "on" {
+                    s.config.mention_sound = true
+                    push_active_notice(mut s, "mention sound enabled")
+                } else if mode == "off" {
+                    s.config.mention_sound = false
+                    push_active_notice(mut s, "mention sound disabled")
+                } else {
+                    cmds.push(.PlayMentionSound)
+                    push_active_notice(mut s, "playing test mention chime")
+                }
+            }
+            .Split { channel, direction } => {
+                s.open_tab(channel)
+                cmds.push(.JoinChannel(channel))
+                push_active_notice(mut s, "split ($direction) opened as tab outside Rex")
             }
             .Help => {
                 push_active_notice(

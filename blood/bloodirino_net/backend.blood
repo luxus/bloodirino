@@ -188,6 +188,18 @@ pub fn fetch_emote_image_live(
     }
 }
 
+priv fn try_play_wav(wav_path: str) needs { std.sys.Process } {
+    let players: [str; 4] = ["pw-play", "paplay", "aplay", "afplay"]
+    for i in 0..players.len() {
+        let cmd = std.sys.command(players[i])
+        cmd.args = [wav_path.clone()]
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res.is_some() {
+            return
+        }
+    }
+}
+
 /// Runs the long-lived Twitch TLS 1.2 IRC + 7TV v3 + emote decoder + OAuth backend worker loop.
 ///
 /// Designed to run inside `std.tasks.fork` on `PoolTasks` so both `bloodirino_tui` and a future
@@ -197,7 +209,7 @@ pub fn run_backend_worker(
     evt_tx: std.sync.Sink<bloodirino_core.BackendEvent>,
     initial_auth: Option<bloodirino_core.AuthCredentials>,
     initial_channels: Vec<str>,
-) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     provide { http.DnsLookup, http.Client.Live } {
         let now_seed: u64 = std.sys.Clock.now()
         let anon_nick = generate_anon_nick(now_seed)
@@ -237,6 +249,7 @@ pub fn run_backend_worker(
         let pending_device_code: str = ""
         let pending_next_ms: u64 = 0
         let has_pending_device = false
+        let last_sound_ms: u64 = 0
 
         while running {
             cmds.clear()
@@ -368,6 +381,15 @@ pub fn run_backend_worker(
                             }
                             .Err(err) => {
                                 emit_event(evt_tx, .EmoteImageFailed { id: eid, error: "$err" })
+                            }
+                        }
+                    }
+                    .PlayMentionSound => {
+                        let now_ms = std.sys.Clock.now() / 1000000
+                        if last_sound_ms == 0 || now_ms >= last_sound_ms + 1500 {
+                            last_sound_ms = now_ms
+                            if (try bloodirino_platform.ensure_mention_wav_cached()) is .Ok(wav_path) {
+                                try_play_wav(wav_path)
                             }
                         }
                     }

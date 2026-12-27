@@ -88,3 +88,20 @@ test "env overrides read and apply cleanly" {
         assert(merged.channels == ["alpha", "beta", "gamma"])
     }
 }
+
+test "generate_mention_wav produces valid RIFF WAVE PCM and caches" {
+    let wav = generate_mention_wav()
+    assert(wav.len() > 44)
+    assert(wav[0] == 82 && wav[1] == 73 && wav[2] == 70 && wav[3] == 70) // RIFF
+    assert(wav[8] == 87 && wav[9] == 65 && wav[10] == 86 && wav[11] == 69) // WAVE
+    assert(wav[12] == 102 && wav[13] == 109 && wav[14] == 116 && wav[15] == 32) // fmt
+    assert(wav[36] == 100 && wav[37] == 97 && wav[38] == 116 && wav[39] == 97) // data
+
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("bloodirino-snd")?
+        defer tmp.close_quiet()
+        let path = ensure_mention_wav_cached_in(tmp.path())?
+        assert(path.ends_with("mention.wav"))
+        assert(std.sys.Fs.exists(path)?)
+    }
+}

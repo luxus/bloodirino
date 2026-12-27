@@ -299,9 +299,16 @@ test "AppState multi-tab unread mention scroll and dedup invariants" {
     let _ = state.apply_event(move BackendEvent.GlobalEmotesLoaded { emotes: g })
     assert state.emote_count() == 1
 
-    // Incoming message on inactive tab #beta increments unread & mention
+    // Incoming mention on inactive tab #beta increments unread & mention and triggers image fetch + mention sound
     let cmds = state.apply_event(move BackendEvent.MessageReceived(make_chat_msg("m1", "beta", "alice", "catJAM hi", true)))
-    assert cmds.len() == 1
+    assert cmds.len() == 2
+    let saw_sound = false
+    for ci in 0..cmds.len() {
+        if cmds[ci] is .PlayMentionSound {
+            saw_sound = true
+        }
+    }
+    assert saw_sound
     assert state.tabs[1].unread_count == 1
     assert state.tabs[1].mention_count == 1
 

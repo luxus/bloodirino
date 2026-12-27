@@ -164,6 +164,77 @@ test "parse_cli_args handles flags and auth subcommand" {
 
     let a4 = parse_cli_args(["--kitty=bogus"])
     assert a4.error.is_some()
+
+    let a5 = parse_cli_args(["--pane", "--no-sound", "--kitty", "direct", "--layout=grid"])
+    assert a5.pane
+    assert a5.no_sound
+    assert a5.kitty_mode == .Direct
+    assert a5.layout == .Grid
+    assert a5.layout_explicit
+
+    let a6 = parse_cli_args(["rex", "layout", "splits", "#xqc", "CuteDog_"])
+    assert a6.rex_layout_cmd
+    assert a6.layout == .Splits
+    assert a6.channels == ["xqc", "cutedog_"]
+
+    let a7 = parse_cli_args(["auth", "--web", "--client-id", "cid123"])
+    assert a7.auth_cmd
+    assert a7.auth_web
+    assert a7.auth_client_id == .Some("cid123")
+}
+
+test "render_tui single_pane hides internal tab bar and aligns Kitty row to 1" {
+    let (state, _, _) = build_demo_state(.Direct)
+    let app = tui.TestApp.new<UiMsg>(100, 20)
+    let multi_placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        multi_placements = render_tui(state, 100, 20, mut v)
+    }
+
+    state.single_pane = true
+    state.mention_sound = false
+    let single_placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        single_placements = render_tui(state, 100, 20, mut v)
+    }
+    let text = app.text()
+    assert !text.contains("[+ /join]")
+    assert text.contains("snd:off")
+    assert text.contains("/split")
+    assert !single_placements.is_empty()
+    assert single_placements.len() == multi_placements.len()
+    for i in 0..single_placements.len() {
+        assert single_placements[i].row_1based + 1 == multi_placements[i].row_1based
+    }
+
+    // Tab 1 (#forsen) starts with a chat message containing an emote, so it renders at row 1.
+    state.select_tab(1)
+    let forsen_placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        forsen_placements = render_tui(state, 100, 20, mut v)
+    }
+    let saw_top_row = false
+    for i in 0..forsen_placements.len() {
+        if forsen_placements[i].row_1based == 1 {
+            saw_top_row = true
+        }
+    }
+    assert saw_top_row
+}
+
+test "build_rex_layout_json emits valid atomic session.new_window payloads" {
+    let j_splits = build_rex_layout_json("Bloodirino", "/usr/bin/bloodirino", ["xqc", "cutedog_"], .Splits, .Some("direct"), false)
+    assert j_splits.contains("\"window_label\":\"Bloodirino\"")
+    assert j_splits.contains("\"direction\":\"horizontal\"")
+    assert j_splits.contains("com.superlogical.terminal.shell")
+    assert j_splits.contains("\"--pane\"")
+    assert j_splits.contains("\"#xqc\"")
+    assert j_splits.contains("\"#cutedog_\"")
+
+    let j_grid = build_rex_layout_json("Grid", "/usr/bin/bloodirino", ["a", "b", "c", "d"], .Grid, .None, true)
+    assert j_grid.contains("\"direction\":\"vertical\"")
+    assert j_grid.contains("\"direction\":\"horizontal\"")
+    assert j_grid.contains("\"--no-sound\"")
 }
 
 test "worker stub channel pair sends and drains events" {

@@ -193,3 +193,51 @@ test "encode_place_direct allocates zero times with reused buffer" {
     place_direct_into_prealloc(mut out)
     assert out.len() > 0
 }
+
+test "encode_osc7501 encodes states, kinds, and strips control chars" {
+    let out = std.bytes.Bytes.new()
+    encode_osc7501(.Blocked, .Question, "bloodirino", .Some("#xqc\n"), .Some("@alice:\tping\x1b"), mut out)
+    let text = must_utf8(out)
+    assert text.starts_with("\x1b]7501;state=blocked:kind=question:app=bloodirino:title=")
+    assert text.contains(":msg=")
+    assert text.ends_with("\x1b\\")
+
+    out.clear()
+    encode_osc7501(.Clear, .None, "bloodirino", .None, .None, mut out)
+    assert must_utf8(out) == "\x1b]7501;state=clear\x1b\\"
+
+    out.clear()
+    encode_osc7501(.Idle, .None, "bloodirino", .None, .Some("Watching #xqc"), mut out)
+    let idle_txt = must_utf8(out)
+    assert idle_txt.starts_with("\x1b]7501;state=idle:app=bloodirino:msg=")
+    assert idle_txt.ends_with("\x1b\\")
+}
+
+test "encode_osc7577 matches official spec test vectors" {
+    let tok = "dummy-token-replace-me"
+
+    let out1 = std.bytes.Bytes.new()
+    let ok1 = encode_osc7577_resume(
+        74877,
+        1795543200,
+        ["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"],
+        .None,
+        tok,
+        mut out1,
+    )
+    assert ok1
+    assert must_utf8(out1) == "\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\"
+
+    let out2 = std.bytes.Bytes.new()
+    assert encode_osc7577_clear(74877, 1795543200, tok, mut out2)
+    assert must_utf8(out2) == "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+
+    let out3 = std.bytes.Bytes.new()
+    assert encode_osc7577_resume(74877, 1795543200, ["lazygit"], .Some("/home/user/src/project"), tok, mut out3)
+    assert must_utf8(out3) == "\x1b]7577;pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\"
+
+    // Relative path must be refused
+    let out4 = std.bytes.Bytes.new()
+    assert !encode_osc7577_resume(74877, 1795543200, ["./run.sh"], .None, tok, mut out4)
+    assert out4.len() == 0
+}

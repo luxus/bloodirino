@@ -152,6 +152,7 @@ pub struct AppConfig {
     pub emote_scale: u8
     pub twitch_client_id: str
     pub max_scrollback: u64
+    pub mention_sound: bool = true
 }
 
 /// Commands emitted from UI-agnostic state to the background network worker.
@@ -166,6 +167,7 @@ pub enum BackendCmd {
     Logout
     FetchEmoteImage { emote: EmoteEntry }
     LoadChannelEmotes { channel: str, room_id: str }
+    PlayMentionSound
     Shutdown
 }
 

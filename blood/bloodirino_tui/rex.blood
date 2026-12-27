@@ -1,0 +1,291 @@
+namespace bloodirino_tui
+
+/// Layout arrangements supported when opening multiple Twitch channels inside Rex.
+@derive(Copy, Eq, Show)
+pub enum RexLayoutKind {
+    Tabs
+    Splits
+    VSplits
+    Grid
+}
+
+/// Parses a CLI `--layout=` value (`tabs`, `splits`, `vsplits`, `grid`).
+pub fn parse_rex_layout(s: str) -> Option<RexLayoutKind> {
+    let low = bloodirino_core.ascii_lower_str(s.trim())
+    if low == "tabs" {
+        .Some(.Tabs)
+    } else if low == "splits" || low == "hsplit" || low == "horizontal" {
+        .Some(.Splits)
+    } else if low == "vsplits" || low == "vsplit" || low == "vertical" {
+        .Some(.VSplits)
+    } else if low == "grid" {
+        .Some(.Grid)
+    } else {
+        .None
+    }
+}
+
+priv fn push_json_str(mut w: std.json.Writer, s: str) {
+    w.str(s)
+}
+
+priv fn write_leaf_node(
+    mut w: std.json.Writer,
+    exe_path: str,
+    channel: str,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) {
+    let norm = bloodirino_core.normalize_channel(channel)
+    w.begin_object()
+    w.key("block")
+    w.begin_object()
+    w.field_str("flavor", "com.superlogical.terminal.shell")
+    w.field_str("label", "#$norm")
+    w.key("options")
+    w.begin_object()
+    w.key("command")
+    w.begin_array()
+    push_json_str(mut w, exe_path)
+    push_json_str(mut w, "--pane")
+    push_json_str(mut w, "--channels")
+    push_json_str(mut w, norm)
+    if kitty_flag is .Some(kf) {
+        push_json_str(mut w, "--kitty")
+        push_json_str(mut w, kf)
+    }
+    if no_sound {
+        push_json_str(mut w, "--no-sound")
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_linear_split(
+    mut w: std.json.Writer,
+    direction: str,
+    exe_path: str,
+    channels: [str],
+    start: u64,
+    count: u64,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) {
+    if count <= 1 {
+        write_leaf_node(mut w, exe_path, channels[start], kitty_flag, no_sound)
+        return
+    }
+    let ratio: f64 = 1.0 / count.to_f64()
+    w.begin_object()
+    w.key("split")
+    w.begin_object()
+    w.field_str("direction", direction)
+    w.field_f64("ratio", ratio)
+    w.key("before")
+    write_leaf_node(mut w, exe_path, channels[start], kitty_flag, no_sound)
+    w.key("after")
+    write_linear_split(mut w, direction, exe_path, channels, start + 1, count - 1, kitty_flag, no_sound)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_grid_node(
+    mut w: std.json.Writer,
+    exe_path: str,
+    channels: [str],
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) {
+    let n = channels.len()
+    if n <= 2 {
+        write_linear_split(mut w, "horizontal", exe_path, channels, 0, n, kitty_flag, no_sound)
+        return
+    }
+    let top_n = (n + 1) / 2
+    let bot_n = n - top_n
+    w.begin_object()
+    w.key("split")
+    w.begin_object()
+    w.field_str("direction", "vertical")
+    w.field_f64("ratio", 0.5)
+    w.key("before")
+    write_linear_split(mut w, "horizontal", exe_path, channels, 0, top_n, kitty_flag, no_sound)
+    w.key("after")
+    write_linear_split(mut w, "horizontal", exe_path, channels, top_n, bot_n, kitty_flag, no_sound)
+    w.end_object()
+    w.end_object()
+}
+
+/// Builds the exact JSON payload for `rex api call -s <target> session.new_window`.
+pub fn build_rex_layout_json(
+    window_label: str,
+    exe_path: str,
+    channels: [str],
+    layout: RexLayoutKind,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("window_label", window_label)
+    w.field_bool("focus", true)
+    w.key("layout")
+    if channels.is_empty() {
+        write_leaf_node(mut w, exe_path, "bloodirino", kitty_flag, no_sound)
+    } else {
+        match layout {
+            .Tabs => write_leaf_node(mut w, exe_path, channels[0], kitty_flag, no_sound)
+            .Splits => write_linear_split(mut w, "horizontal", exe_path, channels, 0, channels.len(), kitty_flag, no_sound)
+            .VSplits => write_linear_split(mut w, "vertical", exe_path, channels, 0, channels.len(), kitty_flag, no_sound)
+            .Grid => write_grid_node(mut w, exe_path, channels, kitty_flag, no_sound)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Shared launch flags passed to child `bloodirino --pane` Rex tabs and splits.
+pub struct RexSpawnOpts {
+    pub exe_path: str,
+    pub kitty_flag: Option<str>,
+    pub no_sound: bool,
+}
+
+/// Opens a new Rex window (tab) running a single-pane `bloodirino` instance for `channel`.
+pub fn rex_open_tab(
+    opts: RexSpawnOpts,
+    channel: str,
+    focus: bool,
+) -> bool needs { std.sys.Process } {
+    let norm = bloodirino_core.normalize_channel(channel)
+    if norm.is_empty() {
+        return false
+    }
+    let cmd = std.sys.command("rex")
+    let args: Vec<str> = ["window", "new", "#$norm"]
+    if !focus {
+        args.push("--focus=false")
+    }
+    args.push("--")
+    args.push(opts.exe_path.clone())
+    args.push("--pane")
+    args.push("--channels")
+    args.push(norm)
+    if opts.kitty_flag is .Some(kf) {
+        args.push("--kitty")
+        args.push(kf.clone())
+    }
+    if opts.no_sound {
+        args.push("--no-sound")
+    }
+    cmd.args = args
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+/// Opens a new Rex split pane beside `rex_block` running a single-pane `bloodirino` for `channel`.
+pub fn rex_open_split(
+    opts: RexSpawnOpts,
+    rex_block: str,
+    channel: str,
+    direction: str,
+) -> bool needs { std.sys.Process } {
+    let norm = bloodirino_core.normalize_channel(channel)
+    if norm.is_empty() {
+        return false
+    }
+    let cmd = std.sys.command("rex")
+    let args: Vec<str> = [
+        "split",
+        "-b",
+        rex_block.clone(),
+        "--split=$direction",
+        "--label",
+        "#$norm",
+        "--",
+        opts.exe_path.clone(),
+        "--pane",
+        "--channels",
+        norm,
+    ]
+    if opts.kitty_flag is .Some(kf) {
+        args.push("--kitty")
+        args.push(kf.clone())
+    }
+    if opts.no_sound {
+        args.push("--no-sound")
+    }
+    cmd.args = args
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+/// Best-effort rename of the current Rex block to `#<channel>`.
+pub fn rex_rename_current_block(rex_block: str, channel: str) needs { std.sys.Process } {
+    let norm = bloodirino_core.normalize_channel(channel)
+    if rex_block.is_empty() || norm.is_empty() {
+        return
+    }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["block", "rename", "-b", rex_block.clone(), "#$norm"]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        return
+    }
+}
+
+/// Opens multiple Twitch channels using Rex tabs or an atomic Rex `session.new_window` layout.
+pub fn rex_launch_layout(
+    rex_block: str,
+    exe_path: str,
+    channels: [str],
+    layout: RexLayoutKind,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) -> bool needs { std.sys.Process } {
+    if channels.is_empty() {
+        return false
+    }
+    if layout == .Tabs {
+        let all_ok = true
+        let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound }
+        for i in 0..channels.len() {
+            let focus = i == 0
+            if !rex_open_tab(opts, channels[i], focus) {
+                all_ok = false
+            }
+        }
+        return all_ok
+    }
+    let label = if channels.len() == 1 {
+        "#${bloodirino_core.normalize_channel(channels[0])}"
+    } else {
+        "Bloodirino (${channels.len()})"
+    }
+    let payload = build_rex_layout_json(label, exe_path, channels, layout, kitty_flag, no_sound)
+    let cmd = std.sys.command("rex")
+    cmd.args = ["api", "call", "-s", rex_block.clone(), "session.new_window", payload]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+/// Opens `url` in the user's browser using `rex open` inside Rex, or `xdg-open` otherwise.
+pub fn open_browser_url(url: str, in_rex: bool) -> bool needs { std.sys.Process } {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false
+    }
+    if in_rex {
+        let cmd = std.sys.command("rex")
+        cmd.args = ["open", url.clone()]
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res.is_some() {
+            return true
+        }
+    }
+    let xdg = std.sys.command("xdg-open")
+    xdg.args = [url.clone()]
+    let xdg_res: Option<std.sys.Output> = try std.sys.Process.run(xdg)
+    xdg_res.is_some()
+}

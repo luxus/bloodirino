@@ -5,6 +5,7 @@ namespace bloodirino_core
 pub enum SlashCommand {
     Join(str)
     Part(Option<str>)
+    Split { channel: str, direction: str }
     Tab(u64)
     Login
     Auth(str)
@@ -12,6 +13,7 @@ pub enum SlashCommand {
     Clear
     Demo
     Kitty(KittyMode)
+    Sound(str)
     Help
     Quit
     Unknown(str)
@@ -40,6 +42,34 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
             return .Unknown("usage: /join #channel")
         }
         return .Join(chan)
+    }
+    if cmd == "split" || cmd == "vsplit" || cmd == "hsplit" {
+        let default_dir = if cmd == "hsplit" { "below" } else { "right" }
+        let ch_raw = rest.clone()
+        let dir = default_dir
+        if cmd == "split" {
+            if try { std.text.split_once(rest, " ")? } is .Ok(pair) {
+                ch_raw = pair.before.trim()
+                let d_s = ascii_lower_str(pair.after.trim())
+                if d_s == "right" || d_s == "left" || d_s == "above" || d_s == "below" {
+                    dir = d_s
+                } else {
+                    return .Unknown("usage: /split #channel [right|left|above|below]")
+                }
+            }
+        }
+        let chan = normalize_channel(ch_raw)
+        if chan.is_empty() {
+            return .Unknown("usage: /$cmd #channel")
+        }
+        return .Split { channel: chan, direction: dir }
+    }
+    if cmd == "sound" {
+        let mode_s = ascii_lower_str(rest)
+        if mode_s == "on" || mode_s == "off" || mode_s == "test" {
+            return .Sound(mode_s)
+        }
+        return .Unknown("usage: /sound <on|off|test>")
     }
     if cmd == "part" {
         if rest.is_empty() {

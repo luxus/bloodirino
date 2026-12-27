@@ -9,7 +9,14 @@ pub struct CliArgs {
     pub probe_live: Option<str>
     pub channels: Vec<str>
     pub kitty_mode: bloodirino_core.KittyMode
+    pub pane: bool
+    pub internal_tabs: bool
+    pub layout: RexLayoutKind
+    pub layout_explicit: bool
+    pub no_sound: bool
+    pub rex_layout_cmd: bool
     pub auth_cmd: bool
+    pub auth_web: bool
     pub auth_token: Option<str>
     pub auth_device: bool
     pub auth_client_id: Option<str>
@@ -25,7 +32,14 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
         probe_live: .None,
         channels: [],
         kitty_mode: .Auto,
+        pane: false,
+        internal_tabs: false,
+        layout: .Tabs,
+        layout_explicit: false,
+        no_sound: false,
+        rex_layout_cmd: false,
         auth_cmd: false,
+        auth_web: false,
         auth_token: .None,
         auth_device: false,
         auth_client_id: .None,
@@ -41,6 +55,12 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             out.demo = true
         } else if arg == "--dump-demo-frame" {
             out.dump_demo_frame = true
+        } else if arg == "--pane" {
+            out.pane = true
+        } else if arg == "--internal-tabs" {
+            out.internal_tabs = true
+        } else if arg == "--no-sound" {
+            out.no_sound = true
         } else if arg == "--probe-live" {
             if i + 1 >= args.len() {
                 out.error = .Some("missing value for --probe-live")
@@ -79,8 +99,76 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
                     return out
                 }
             }
+        } else if arg == "--kitty" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --kitty")
+                return out
+            }
+            i += 1
+            let val = args[i].clone()
+            match bloodirino_kitty.parse_kitty_mode(val) {
+                .Some(m) => { out.kitty_mode = m }
+                .None => {
+                    out.error = .Some("invalid --kitty mode: $val (expected auto|direct|unicode|off)")
+                    return out
+                }
+            }
+        } else if arg.starts_with("--layout=") {
+            let val = arg[9..arg.len()].clone()
+            match parse_rex_layout(val) {
+                .Some(lk) => {
+                    out.layout = lk
+                    out.layout_explicit = true
+                }
+                .None => {
+                    out.error = .Some("invalid --layout: $val (expected tabs|splits|vsplits|grid)")
+                    return out
+                }
+            }
+        } else if arg == "--layout" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --layout")
+                return out
+            }
+            i += 1
+            let val = args[i].clone()
+            match parse_rex_layout(val) {
+                .Some(lk) => {
+                    out.layout = lk
+                    out.layout_explicit = true
+                }
+                .None => {
+                    out.error = .Some("invalid --layout: $val (expected tabs|splits|vsplits|grid)")
+                    return out
+                }
+            }
+        } else if arg == "rex" {
+            if i + 1 < args.len() && args[i + 1] == "layout" {
+                out.rex_layout_cmd = true
+                i += 1
+                if i + 1 >= args.len() {
+                    out.error = .Some("usage: bloodirino rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]")
+                    return out
+                }
+                i += 1
+                match parse_rex_layout(args[i]) {
+                    .Some(lk) => {
+                        out.layout = lk
+                        out.layout_explicit = true
+                    }
+                    .None => {
+                        out.error = .Some("invalid rex layout: ${args[i]}")
+                        return out
+                    }
+                }
+            } else {
+                out.error = .Some("unknown rex subcommand (expected: layout)")
+                return out
+            }
         } else if arg == "auth" {
             out.auth_cmd = true
+        } else if arg == "--web" && out.auth_cmd {
+            out.auth_web = true
         } else if arg == "--token" && out.auth_cmd {
             if i + 1 >= args.len() {
                 out.error = .Some("missing value for --token")
@@ -97,6 +185,11 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             }
             i += 1
             out.auth_client_id = .Some(args[i].clone())
+        } else if out.rex_layout_cmd && !arg.starts_with("-") {
+            let ch = bloodirino_core.normalize_channel(arg)
+            if !ch.is_empty() {
+                out.channels.push(ch)
+            }
         } else {
             out.error = .Some("unknown argument: $arg")
             return out
@@ -113,14 +206,19 @@ pub fn usage_text() -> str {
 
     USAGE:
       bloodirino [OPTIONS]
-      bloodirino auth [--token TOKEN | --device | --client-id ID]
+      bloodirino rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]
+      bloodirino auth [--web | --token TOKEN | --device] [--client-id ID]
 
     OPTIONS:
       --help, -h                Show this help and exit
-      --demo                    Launch with 3 demo tabs and pixel-art 7TV emotes
+      --demo                    Launch with 3 demo tabs and pixel-art emotes
       --dump-demo-frame         Print deterministic demo frame + Kitty escapes and exit
-      --probe-live CHANNEL      Connect over TLS 1.2 IRC, print up to 5 events, and exit
+      --probe-live CHANNEL      Connect over TLS 1.2 IRC, test emotes, and exit
       --channels a,b            Initial Twitch channels to open
+      --pane                    Single-pane mode (hides internal tab bar; default in Rex)
+      --internal-tabs           Keep internal tab bar even when running inside Rex
+      --layout KIND             Rex multi-channel layout: tabs|splits|vsplits|grid
+      --no-sound                Disable mention chime sound
       --kitty=auto|direct|unicode|off
                                 Kitty Graphics Protocol mode (default: auto)
     """
@@ -138,11 +236,14 @@ priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     write_stdout_bytes(bytes.view_of())
 }
 
+priv const PAGES_AUTH_URL: str = "https://luxus.github.io/bloodirino/"
+
 priv fn run_auth_cli(
     cli: CliArgs,
     cfg: bloodirino_core.AppConfig,
+    in_rex: bool,
 ) -> u8
-    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bloodirino_platform.PrivateFsSys } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bloodirino_platform.PrivateFsSys } {
     if cli.auth_token is .Some(tok) {
         let creds = match (try bloodirino_net.validate_token_live(tok)) {
             .Ok(c) => c
@@ -163,6 +264,63 @@ priv fn run_auth_cli(
     let client_id = match cli.auth_client_id {
         .Some(cid) => cid.clone()
         .None => cfg.twitch_client_id.clone()
+    }
+
+    if cli.auth_web {
+        let base_url = if !client_id.is_empty() {
+            "$PAGES_AUTH_URL?client_id=${bloodirino_net.percent_encode_query(client_id)}"
+        } else {
+            PAGES_AUTH_URL
+        }
+        let listener_opt: Option<std.os.Fd> = match (try std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 },
+            std.sys.ListenOptions {},
+        )) {
+            .Ok(lfd) => .Some(lfd)
+            .Err(_) => .None
+        }
+        match move listener_opt {
+            .Some(lfd) => {
+                let port_opt: Option<u16> = (try std.sys.Net.local_port(lfd)).ok()
+                if port_opt is .Some(port) {
+                    let sep = if base_url.contains("?") { "&" } else { "?" }
+                    let url = "$base_url${sep}state=local:$port"
+                    let _ = write_stdout("Opening Twitch OAuth helper:\n  $url\nWaiting for callback on http://127.0.0.1:$port/callback ...\n")
+                    let _ = open_browser_url(url, in_rex)
+                    let req_res: Result<str, str> = accept_local_auth_callback(lfd)
+                    std.sys.Net.close_quiet(move lfd)
+                    match req_res {
+                        .Ok(tok) => {
+                            let creds = match (try bloodirino_net.validate_token_live(tok)) {
+                                .Ok(c) => c
+                                .Err(err) => {
+                                    std.sys.Stdio.eprintln("bloodirino auth: token validation failed: $err")
+                                    return 1
+                                }
+                            }
+                            if (try bloodirino_platform.save_auth(creds)) is .Err(err) {
+                                std.sys.Stdio.eprintln("bloodirino auth: failed to save credentials: $err")
+                                return 1
+                            }
+                            let path = bloodirino_platform.auth_path()
+                            let ok = write_stdout("Authenticated as @${creds.login} (id=${creds.user_id}).\nSaved privately (0600) to $path\n")
+                            return if ok { 0 } else { 1 }
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("bloodirino auth: $err")
+                            std.sys.Stdio.eprintln("You can also copy the token from $PAGES_AUTH_URL and run: bloodirino auth --token <TOKEN>")
+                            return 1
+                        }
+                    }
+                } else {
+                    std.sys.Net.close_quiet(move lfd)
+                }
+            }
+            .None => {}
+        }
+        let _ = write_stdout("Opening Twitch OAuth helper:\n  $base_url\nCopy the token and run:\n  bloodirino auth --token <OAUTH_TOKEN>\n")
+        let _ = open_browser_url(base_url, in_rex)
+        return 0
     }
 
     if cli.auth_device {
@@ -235,14 +393,73 @@ priv fn run_auth_cli(
     bloodirino auth — Twitch OAuth credential setup
 
     Options:
+      bloodirino auth --web [--client-id <TWITCH_CLIENT_ID>]
       bloodirino auth --token <OAUTH_TOKEN>
       bloodirino auth --device --client-id <TWITCH_CLIENT_ID>
+
+    GitHub Pages helper:
+      $PAGES_AUTH_URL
 
     Env overrides:
       BLOODIRINO_TWITCH_TOKEN, BLOODIRINO_TWITCH_CLIENT_ID, BLOODIRINO_CHANNELS
     """
     let ok = write_stdout("$msg$hint")
     if ok { 0 } else { 1 }
+}
+
+priv fn accept_local_auth_callback(lfd: std.os.Fd) -> Result<str, str> needs { std.sys.Net } {
+    loop {
+        let cfd = match (try std.sys.Net.accept(lfd)) {
+            .Ok(f) => f
+            .Err(_) => return .Err("failed accepting local callback connection"),
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        if (try std.sys.Net.recv_upto(cfd, mut buf, 4096)) is .Err(_) {
+            std.sys.Net.close_quiet(move cfd)
+            return .Err("failed reading local callback request")
+        }
+        let req = (try buf.to_str()).ok() ?? ""
+        let first_line = if try { std.text.split_once(req, "\r\n")? } is .Ok(p) { p.before } else { req }
+
+        // Handle CORS preflight from https://luxus.github.io
+        if first_line.starts_with("OPTIONS ") {
+            let preflight = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: https://luxus.github.io\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            if (try std.sys.Net.send(cfd, std.bytes.of_str(preflight).view_of())) is .Err(_) {
+                std.sys.Net.close_quiet(move cfd)
+                return .Err("failed sending CORS preflight response")
+            }
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+
+        let token = ""
+        if try { std.text.split_once(req, "\r\n\r\n")? } is .Ok(parts) {
+            let body = parts.after.trim()
+            if !body.is_empty() {
+                if body.starts_with("token=") {
+                    token = body[6..body.len()].trim()
+                } else {
+                    token = body
+                }
+            }
+        }
+        let resp_body = if !token.is_empty() {
+            "OK — token received by bloodirino. You can close this tab."
+        } else {
+            "Missing token in request body."
+        }
+        let status = if !token.is_empty() { "200 OK" } else { "400 Bad Request" }
+        let resp = "HTTP/1.1 $status\r\nAccess-Control-Allow-Origin: https://luxus.github.io\r\nContent-Type: text/plain\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\n\r\n$resp_body"
+        if (try std.sys.Net.send(cfd, std.bytes.of_str(resp).view_of())) is .Err(_) {
+            std.sys.Net.close_quiet(move cfd)
+            return .Err("failed sending local callback response")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        if !token.is_empty() {
+            return .Ok(token)
+        }
+        return .Err("callback received empty token")
+    }
 }
 
 priv fn sync_tui_snapshot(
@@ -253,6 +470,7 @@ priv fn sync_tui_snapshot(
     state.active_tab = app.active_idx
     state.auth_status = app.auth_status.clone()
     state.emote_count = app.emote_count()
+    state.mention_sound = app.config.mention_sound
     state.tabs.clear()
     for i in 0..app.tabs.len() {
         let t = app.tabs[i]
@@ -328,8 +546,12 @@ priv fn handle_live_key_event(
     ev: terminal.Event,
     worker: WorkerHandle,
     now_ms: u64,
+    single_pane: bool,
+    rex_block: str,
+    exe_path: str,
+    kitty_flag: Option<str>,
     mut pending_kitty_mode: Option<bloodirino_core.KittyMode>,
-) -> bool {
+) -> bool needs { std.sys.Process } {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE {
@@ -380,8 +602,26 @@ priv fn handle_live_key_event(
                             pending_kitty_mode = .Some(mode)
                             return false
                         }
+                        .Join(ch) if single_pane && !rex_block.is_empty() => {
+                            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
+                            if rex_open_tab(opts, ch, true) {
+                                state.status_notice = "Opened #$ch in new Rex tab"
+                            } else {
+                                state.status_notice = "Failed to open Rex tab for #$ch"
+                            }
+                            return false
+                        }
+                        .Split { channel, direction } if !rex_block.is_empty() => {
+                            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
+                            if rex_open_split(opts, rex_block, channel, direction) {
+                                state.status_notice = "Opened #$channel in Rex split ($direction)"
+                            } else {
+                                state.status_notice = "Failed to open Rex split for #$channel"
+                            }
+                            return false
+                        }
                         .Help => {
-                            state.status_notice = "/join #c  /part  /tab N  /login  /auth TOKEN  /logout  /clear  /kitty mode  /quit"
+                            state.status_notice = "/join #c  /split #c [dir]  /part  /sound on|off|test  /kitty mode  /quit"
                             return false
                         }
                         _ => {}
@@ -691,12 +931,49 @@ priv fn run_demo_tui(
     0
 }
 
+priv fn emit_status(
+    state: bloodirino_kitty.RexStatusState,
+    kind: bloodirino_kitty.RexBlockedKind,
+    title: Option<str>,
+    msg: Option<str>,
+    mut out: std.bytes.Bytes,
+    mut h: terminal.Host,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    out.clear()
+    bloodirino_kitty.encode_osc7501(state, kind, "bloodirino", title, msg, mut out)
+    if out.len() > 0 {
+        let _ = h.write(out.view_of())
+    }
+}
+
+priv fn build_resume_argv(
+    exe_path: str,
+    channel: str,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) -> Vec<str> {
+    let argv: Vec<str> = [exe_path.clone(), "--pane", "--channels", bloodirino_core.normalize_channel(channel)]
+    if kitty_flag is .Some(kf) {
+        argv.push("--kitty")
+        argv.push(kf.clone())
+    }
+    if no_sound {
+        argv.push("--no-sound")
+    }
+    argv
+}
+
 priv fn run_live_tui_inner(
     cfg: bloodirino_core.AppConfig,
     eff_kitty: bloodirino_core.KittyMode,
     worker: WorkerHandle,
+    single_pane: bool,
+    rex_block: str,
+    exe_path: str,
+    kitty_flag: Option<str>,
+    osc7577_token: Option<str>,
 ) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
     let h = tui.open_host(rcfg)
@@ -710,22 +987,48 @@ priv fn run_live_tui_inner(
     let cols = if ws.ws_col > 0 { ws.ws_col } else { 100 }
     let rows = if ws.ws_row > 0 { ws.ws_row } else { 30 }
     let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
-    rt.set_title("bloodirino")
 
     let app = bloodirino_core.AppState.new(cfg)
     let state = TuiState.new(eff_kitty)
+    state.single_pane = single_pane
+    state.mention_sound = cfg.mention_sound
     let kitty_cache = bloodirino_kitty.KittyImageCache.new(256)
     let decoded_map: Map<str, bloodirino_core.DecodedEmote> = Map.new()
     let kitty_buf = std.bytes.Bytes.with_capacity(16384)
+    let osc_buf = std.bytes.Bytes.with_capacity(512)
     let uploaded: Map<str, bool> = Map.new()
     let evicted_ids: Vec<u32> = []
     let events: Vec<terminal.Event> = Vec.with_capacity(64)
     let backend_events: Vec<bloodirino_core.BackendEvent> = Vec.with_capacity(32)
     let scratch: [u8; 4096] = [0; 4096]
 
+    let init_chan = app.active_channel() ?? "bloodirino"
+    let last_title_chan = init_chan.clone()
+    let title_str = if single_pane { "#$init_chan" } else { "bloodirino" }
+    rt.set_title(title_str)
+    osc_buf.clear()
+    bloodirino_kitty.encode_osc2_title(title_str, mut osc_buf)
+    let _ = h.write(osc_buf.view_of())
+
+    // Report initial Rex OSC 7501 status & OSC 7577 resume record
+    emit_status(.Working, .None, .Some("#$init_chan"), .Some("Connecting to #$init_chan"), mut osc_buf, mut h)
+    let my_pid = std.os.current_pid()
+    let reported_resume = false
+    if osc7577_token is .Some(rtok) && !exe_path.is_empty() && single_pane {
+        let now_ns = std.sys.Clock.wall().ns
+        let unix_sec: u64 = if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 }
+        let argv = build_resume_argv(exe_path, init_chan, kitty_flag, !cfg.mention_sound)
+        osc_buf.clear()
+        if bloodirino_kitty.encode_osc7577_resume(my_pid, unix_sec, argv.view_of(), .None, rtok, mut osc_buf) {
+            let _ = h.write(osc_buf.view_of())
+            reported_resume = true
+        }
+    }
+
     let quit = false
     let next_pid: u32 = 1
     let need_sync = true
+    let has_active_mention = false
 
     while !quit && h.is_tty() {
         backend_events.clear()
@@ -744,6 +1047,30 @@ priv fn run_live_tui_inner(
                     decoded_map.insert(em_id.clone(), decoded.clone())
                     app.register_decoded_emote(em_id, em_w, em_h)
                 }
+                if ev is .Connected { .. } {
+                    let ch = app.active_channel() ?? init_chan
+                    emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
+                } else if ev is .Disconnected { reason } {
+                    let ch = app.active_channel() ?? init_chan
+                    emit_status(.Error, .None, .Some("#$ch"), .Some(reason.clone()), mut osc_buf, mut h)
+                } else if ev is .AuthUpdated(.DeviceCodePending { user_code, .. }) {
+                    emit_status(.Blocked, .Auth, .Some("Twitch login"), .Some("Enter code $user_code"), mut osc_buf, mut h)
+                } else if ev is .MessageReceived(m) {
+                    if m.is_mention {
+                        has_active_mention = true
+                        osc_buf.clear()
+                        bloodirino_kitty.encode_bel(mut osc_buf)
+                        bloodirino_kitty.encode_osc7501(
+                            .Blocked,
+                            .Question,
+                            "bloodirino",
+                            .Some("#${m.channel}"),
+                            .Some("@${m.display_name}: ${m.raw_text}"),
+                            mut osc_buf,
+                        )
+                        let _ = h.write(osc_buf.view_of())
+                    }
+                }
                 let follow_cmds = app.apply_event(move ev)
                 forward_cmds(worker, move follow_cmds)
             }
@@ -757,6 +1084,15 @@ priv fn run_live_tui_inner(
 
         if need_sync {
             sync_tui_snapshot(app, kitty_cache, mut state)
+            let cur_ch = app.active_channel() ?? init_chan
+            if cur_ch != last_title_chan {
+                last_title_chan = cur_ch.clone()
+                let t = if single_pane { "#$cur_ch" } else { "bloodirino — #$cur_ch" }
+                rt.set_title(t)
+                osc_buf.clear()
+                bloodirino_kitty.encode_osc2_title(t, mut osc_buf)
+                let _ = h.write(osc_buf.view_of())
+            }
             need_sync = false
         }
 
@@ -808,10 +1144,15 @@ priv fn run_live_tui_inner(
                         rt.mark_dirty()
                     }
                 } else {
+                    if has_active_mention {
+                        has_active_mention = false
+                        let ch = app.active_channel() ?? init_chan
+                        emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
+                    }
                     let pending_mode: Option<bloodirino_core.KittyMode> = .None
                     let wall_ns = std.sys.Clock.wall().ns
                     let now_ms: u64 = if wall_ns > 0 { (wall_ns / 1000000).to_u64() } else { 0 }
-                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, mut pending_mode) {
+                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, single_pane, rex_block, exe_path, kitty_flag, mut pending_mode) {
                         quit = true
                         break
                     }
@@ -831,6 +1172,17 @@ priv fn run_live_tui_inner(
         kitty_buf.clear()
         bloodirino_kitty.encode_delete_placements(mut kitty_buf)
         let _ = h.write(kitty_buf.view_of())
+    }
+    emit_status(.Clear, .None, .None, .None, mut osc_buf, mut h)
+    if reported_resume {
+        if osc7577_token is .Some(rtok) {
+            let now_ns = std.sys.Clock.wall().ns
+            let unix_sec: u64 = if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 }
+            osc_buf.clear()
+            if bloodirino_kitty.encode_osc7577_clear(my_pid, unix_sec, rtok, mut osc_buf) {
+                let _ = h.write(osc_buf.view_of())
+            }
+        }
     }
     terminal.WakeChannel.close(move wch)
     let _ = terminal.Host.close(move h)
@@ -1001,9 +1353,39 @@ pub fn main() -> u8 {
         if cli.kitty_mode != .Auto {
             cfg.kitty_mode = cli.kitty_mode
         }
+        if cli.no_sound {
+            cfg.mention_sound = false
+        }
+
+        let rex_block_opt = std.sys.Env.var("REX_BLOCK")
+        let in_rex = rex_block_opt.is_some()
+        let rex_block = rex_block_opt ?? ""
+        let osc7577_token = std.sys.Env.var("OSC7577_TOKEN")
+        let exe_path = match (try std.sys.Process.self_path()) {
+            .Ok(p) => p
+            .Err(_) => "bloodirino"
+        }
+        let kitty_flag: Option<str> = if cli.kitty_mode != .Auto {
+            .Some(bloodirino_kitty.kitty_mode_label(cli.kitty_mode))
+        } else {
+            .None
+        }
+
+        if cli.rex_layout_cmd {
+            if !in_rex {
+                std.sys.Stdio.eprintln("bloodirino rex layout must be run inside Rex (REX_BLOCK is unset)")
+                return 2
+            }
+            if cfg.channels.is_empty() {
+                std.sys.Stdio.eprintln("usage: bloodirino rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]")
+                return 2
+            }
+            let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), cli.layout, kitty_flag, !cfg.mention_sound)
+            return if ok { 0 } else { 1 }
+        }
 
         if cli.auth_cmd {
-            return run_auth_cli(cli, cfg)
+            return run_auth_cli(cli, cfg, in_rex)
         }
 
         let eff_kitty = bloodirino_kitty.resolve_kitty_mode(
@@ -1043,6 +1425,23 @@ pub fn main() -> u8 {
             return run_probe_live(pch, eff_kitty, initial_auth)
         }
 
+        // First-class Rex dispatch: tabs, splits, or atomic grid layouts handled by Rex itself.
+        let use_single_pane = cli.pane || (in_rex && !cli.internal_tabs)
+        if in_rex && !cli.internal_tabs && !cli.pane && cfg.channels.len() > 1 {
+            if cli.layout == .Splits || cli.layout == .VSplits || cli.layout == .Grid {
+                let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), cli.layout, kitty_flag, !cfg.mention_sound)
+                return if ok { 0 } else { 1 }
+            }
+            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !cfg.mention_sound }
+            for i in 1..cfg.channels.len() {
+                let _ = rex_open_tab(opts, cfg.channels[i], false)
+            }
+            cfg.channels = [cfg.channels[0].clone()]
+        }
+        if use_single_pane && in_rex && !cfg.channels.is_empty() {
+            rex_rename_current_block(rex_block, cfg.channels[0])
+        }
+
         let initial_channels = cfg.channels.clone()
         let pair = create_worker_pair()
         let StubWorkerPair { handle, cmd_rx, evt_tx } = move pair
@@ -1055,7 +1454,7 @@ pub fn main() -> u8 {
                 }
 
                 provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-                    exit_code = run_live_tui_inner(cfg, eff_kitty, handle)
+                    exit_code = run_live_tui_inner(cfg, eff_kitty, handle, use_single_pane, rex_block, exe_path, kitty_flag, osc7577_token)
                 }
 
                 let _ = send_cmd(handle, .Shutdown)

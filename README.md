@@ -91,6 +91,10 @@ just build
 ### Authentication options
 
 - **Anonymous (default):** connects read-only with no token required.
+- **GitHub Pages browser helper:** run `bloodirino auth --web [--client-id ID]`
+  (or open `https://luxus.github.io/bloodirino/` directly). 100% client-side
+  Implicit Grant flow — your token never leaves the browser and is sent over
+  loopback straight to `bloodirino` (or copied via `bloodirino auth --token TOKEN`).
 - **OAuth Device Code flow:** run `bloodirino auth --device` (or `/login`) with
   your Twitch Client ID configured in `config.json` (`twitch_client_id`) or via
   `--client-id ID`.
@@ -98,14 +102,45 @@ just build
   `/auth <token>`. Credentials are written atomically with `0600` permissions
   inside a `0700` directory via `bloodirino_platform`.
 
+### First-class Rex support
+
+Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integrates:
+
+- **Native tabs, splits, and atomic layouts:** hides the internal tab bar (`--pane`),
+  names each pane `#channel`, opens `/join #chan` in a Rex tab, `/split #chan [dir]`
+  in a Rex split, and launches multi-channel layouts atomically with
+  `bloodirino rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` (or
+  `--layout=grid|splits|vsplits`).
+- **Program Status (OSC 7501):** reports `working` (connecting), `idle` (watching),
+  `blocked` (`kind=question` on mentions, `kind=auth` on login), `error` (disconnect),
+  and `clear` on exit.
+- **Program Resume (OSC 7577):** reports signed resume records (`pid`, `time`,
+  `argv`, SHA-256 `mac` with `$OSC7577_TOKEN`) and clears on clean exit.
+- **Lua config snippet:** copy [contrib/rex/bloodirino.lua](contrib/rex/bloodirino.lua)
+  into `~/.config/rex/init.lua` for the `resume.trust.bloodirino` rule and custom
+  `bloodirino.open` / `bloodirino.split` / `bloodirino.grid` actions.
+
+### Mention sound
+
+- Synthesizes a 140ms dual-tone WAV chime (`880 Hz -> 1320 Hz`) cached in
+  `$XDG_CACHE_HOME/bloodirino/mention.wav` and plays it non-blockingly via
+  `pw-play` / `paplay` / `aplay` / `afplay` (plus terminal BEL) with a 1.5s cooldown.
+- Toggle with `/sound on`, `/sound off`, `/sound test`, `--no-sound`, or
+  `"mention_sound": false` in `config.json`.
+
 ### CLI options
 
 - `--help` — print usage and exit
 - `--demo` — launch built-in offline showcase (`#bloodirino`, `#forsen`, `#lirik`)
 - `--dump-demo-frame` — print deterministic frame summary + Kitty escape sequences
+- `--probe-live CHANNEL` — connect over TLS 1.2 IRC, test 7TV/BTTV/FFZ/Twitch emotes, and exit
 - `--channels a,b` — override initial channel tabs
+- `--pane` / `--internal-tabs` — force single-pane mode or keep internal tab bar in Rex
+- `--layout=tabs|splits|vsplits|grid` — choose Rex multi-channel layout
+- `--no-sound` — disable mention chime sound
 - `--kitty=auto|direct|unicode|off` — set Kitty Graphics Protocol mode
-- `auth [--token TOKEN | --device | --client-id ID]` — configure Twitch OAuth credentials
+- `rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` — launch Rex layout window
+- `auth [--web | --token TOKEN | --device] [--client-id ID]` — configure Twitch OAuth credentials
 
 ## Keybindings & Slash Commands
 

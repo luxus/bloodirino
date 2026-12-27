@@ -42,6 +42,8 @@ pub struct TuiState {
     pub emote_count: u64
     pub emotes: Map<str, TuiEmoteInfo>
     pub status_notice: str
+    pub single_pane: bool = false
+    pub mention_sound: bool = true
 }
 
 /// Direct Kitty Graphics Protocol placement emitted by `render_tui` for post-flush overlay writes.
@@ -564,7 +566,9 @@ pub fn render_tui(
     let has_active = state.active_tab < state.tabs.len()
     let scroll_off = if has_active { state.tabs[state.active_tab].scroll_offset } else { 0 }
     let show_banner = scroll_off > 0
-    let chrome_rows: u64 = if show_banner { 4 } else { 3 }
+    let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
+    let chat_top_row: u64 = 1 + tab_rows
+    let chrome_rows: u64 = tab_rows + (if show_banner { 3 } else { 2 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
 
@@ -591,61 +595,63 @@ pub fn render_tui(
         height: .Fill,
     })
 
-    // 1. Top Tab Bar (row 0 -> 1-based row 1)
-    let tab_bar = v.open_row_keyed("tab_bar", tui.Box {
-        background: tab_bar_bg,
-        width: .Fill,
-        height: .Fixed { cells: 1 },
-        gap: 1,
-        padding: tui.Insets { left: 1, right: 1 },
-    })
-    for i in 0..state.tabs.len() {
-        let tab = state.tabs[i]
-        let is_active = i == state.active_tab
-        let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
-        let bg = if is_active { active_tab_bg } else { tab_bar_bg }
-        let name_fg = if is_active { tui.Color.rgb(255, 255, 255) } else { tui.Color.rgb(185, 185, 198) }
-        let tkey = "tab_$i"
-        let tg = v.open_row_keyed(tkey, tui.Box {
-            background: bg,
+    // 1. Top Tab Bar (omitted in single-pane / Rex mode where Rex manages tabs and splits)
+    if !state.single_pane {
+        let tab_bar = v.open_row_keyed("tab_bar", tui.Box {
+            background: tab_bar_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            gap: 1,
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        for i in 0..state.tabs.len() {
+            let tab = state.tabs[i]
+            let is_active = i == state.active_tab
+            let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
+            let bg = if is_active { active_tab_bg } else { tab_bar_bg }
+            let name_fg = if is_active { tui.Color.rgb(255, 255, 255) } else { tui.Color.rgb(185, 185, 198) }
+            let tkey = "tab_$i"
+            let tg = v.open_row_keyed(tkey, tui.Box {
+                background: bg,
+                height: .Fixed { cells: 1 },
+                padding: tui.Insets { left: 1, right: 1 },
+            })
+            v.rich(tui.TextOptions { background: bg }) { mut v =>
+                v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
+                v.span("#${tab.name}", tui.Style { foreground: name_fg, background: bg, bold: is_active })
+                if tab.mentions > 0 {
+                    v.span(" (!${tab.mentions})", tui.Style {
+                        foreground: tui.Color.rgb(255, 92, 92),
+                        background: bg,
+                        bold: true,
+                    })
+                } else if tab.unread > 0 {
+                    v.span(" (${tab.unread})", tui.Style {
+                        foreground: tui.Color.rgb(145, 180, 255),
+                        background: bg,
+                    })
+                }
+            }
+            v.end(move tg)
+            v.on_click(UiMsg.SelectTab(i))
+        }
+
+        let add_g = v.open_row_keyed("tab_join_btn", tui.Box {
+            background: tab_bar_bg,
             height: .Fixed { cells: 1 },
             padding: tui.Insets { left: 1, right: 1 },
         })
-        v.rich(tui.TextOptions { background: bg }) { mut v =>
-            v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
-            v.span("#${tab.name}", tui.Style { foreground: name_fg, background: bg, bold: is_active })
-            if tab.mentions > 0 {
-                v.span(" (!${tab.mentions})", tui.Style {
-                    foreground: tui.Color.rgb(255, 92, 92),
-                    background: bg,
-                    bold: true,
-                })
-            } else if tab.unread > 0 {
-                v.span(" (${tab.unread})", tui.Style {
-                    foreground: tui.Color.rgb(145, 180, 255),
-                    background: bg,
-                })
-            }
-        }
-        v.end(move tg)
-        v.on_click(UiMsg.SelectTab(i))
+        v.text("[+ /join]", tui.TextOptions {
+            foreground: tui.Color.rgb(160, 140, 255),
+            background: tab_bar_bg,
+            bold: true,
+        })
+        v.end(move add_g)
+        v.on_click(UiMsg.JoinPrompt)
+        v.end(move tab_bar)
     }
 
-    let add_g = v.open_row_keyed("tab_join_btn", tui.Box {
-        background: tab_bar_bg,
-        height: .Fixed { cells: 1 },
-        padding: tui.Insets { left: 1, right: 1 },
-    })
-    v.text("[+ /join]", tui.TextOptions {
-        foreground: tui.Color.rgb(160, 140, 255),
-        background: tab_bar_bg,
-        bold: true,
-    })
-    v.end(move add_g)
-    v.on_click(UiMsg.JoinPrompt)
-    v.end(move tab_bar)
-
-    // 2. Chat Message Area (starts at 0-based row 1 -> 1-based row 2)
+    // 2. Chat Message Area (starts at 1-based row 2 with tab bar, or row 1 in single-pane mode)
     let chat_g = v.open_col_keyed("chat_area", tui.Box {
         background: chat_bg,
         width: .Fill,
@@ -655,7 +661,7 @@ pub fn render_tui(
     let visible_count = end_idx - start_idx
     for k in 0..visible_count {
         let line = all_lines[start_idx + k]
-        let row_1based = (2 + k).to_u16()
+        let row_1based = (chat_top_row + k).to_u16()
         if state.kitty_mode == .Direct {
             for e in 0..line.emotes.len() {
                 let em = line.emotes[e]
@@ -738,6 +744,7 @@ pub fn render_tui(
     // 5. Status Footer
     let auth_str = auth_footer_text(state.auth_status)
     let kitty_str = bloodirino_kitty.kitty_mode_label(state.kitty_mode)
+    let snd_str = if state.mention_sound { "on" } else { "off" }
     let footer_g = v.open_row_keyed("status_footer", tui.Box {
         background: footer_bg,
         width: .Fill,
@@ -745,14 +752,29 @@ pub fn render_tui(
         justify: .SpaceBetween,
         padding: tui.Insets { left: 1, right: 1 },
     })
+    let sep = if state.single_pane { " | " } else { "  |  " }
     v.rich(tui.TextOptions { background: footer_bg }) { mut v =>
+        if state.single_pane && has_active {
+            let tab = state.tabs[state.active_tab]
+            let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
+            v.span("$dot ", tui.Style { foreground: dot_col, background: footer_bg })
+            v.span("#${tab.name}", tui.Style { foreground: tui.Color.rgb(255, 255, 255), background: footer_bg, bold: true })
+            v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        }
         v.span(auth_str, tui.Style { foreground: tui.Color.rgb(160, 220, 160), background: footer_bg })
-        v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
         v.span("Emotes: ${state.emote_count}", tui.Style { foreground: tui.Color.rgb(145, 180, 255), background: footer_bg })
-        v.span("  |  ", tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
         v.span("kitty:$kitty_str", tui.Style { foreground: tui.Color.rgb(255, 196, 90), background: footer_bg })
+        v.span(sep, tui.Style { foreground: tui.Color.rgb(85, 85, 100), background: footer_bg })
+        v.span("snd:$snd_str", tui.Style { foreground: tui.Color.rgb(190, 140, 255), background: footer_bg })
     }
-    v.text("Alt+1..9  Tab  PgUp/Dn  Ctrl+Q", tui.TextOptions {
+    let hints = if state.single_pane {
+        "/split /join Ctrl+Q"
+    } else {
+        "Alt+1..9  Tab  PgUp/Dn  Ctrl+Q"
+    }
+    v.text(hints, tui.TextOptions {
         foreground: tui.Color.rgb(140, 140, 155),
         background: footer_bg,
     })
