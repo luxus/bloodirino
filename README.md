@@ -134,6 +134,8 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
   - `Ctrl+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
   - `Ctrl+Shift+J` (`bloodirino_jump`) — jump to an open Bloodirino block (mentions first)
   - `Ctrl+Shift+M` (`bloodirino_send`) — send a sanitized message or slash command to a block
+  - `Ctrl+Shift+N` (`bloodirino_next_mention`) — jump straight to the next unread mention across sessions
+  - `Ctrl+Shift+O` (`bloodirino_hud`) — open the floating Bloodirino channel overview HUD
   - *(No restart needed — run `rex config reload`. Note: on remote sessions,
     Rex for Mac/Windows loads keybindings and custom actions from the local
     client's `~/.config/rex/init.lua`, while the remote Linux server's
@@ -166,19 +168,33 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 | Action | Default |
 |---|---|
 | Send message / command | `Enter` |
+| Input cursor & line editing | `Left` / `Right` / `Home` / `End` / `Delete` / `Ctrl+A` / `Ctrl+E` / `Ctrl+W` / `Ctrl+U` |
+| Sent-message history | `Ctrl+P` / `Ctrl+N` (restores draft) |
+| Bracketed paste | `Cmd+V` / `Ctrl+Shift+V` (sanitized single-line paste) |
+| Cycle autocomplete candidates / tabs | `Tab` / `Shift+Tab` |
 | Jump to tab 1–9 | `Alt+1..9` |
-| Cycle channel tab | `Tab` |
-| Reply to latest / cycle reply target | `Ctrl+R` / `Alt+Up` / `Alt+Down` (or click a message) |
-| Cancel active reply | `Esc` (or `/cancel`) |
-| Scroll chat history | `PgUp` / `PgDn` (`End` to resume auto-scroll) |
+| Reply to latest / cycle reply target | `Ctrl+R` / `Alt+Up` / `Alt+Down` (or click a message; click again to deselect) |
+| Search / filter chat scrollback | `Ctrl+F` (supports `is:mention`, `is:first`, `is:event`, `is:link`, `@user`) |
+| Open latest link in chat | `Ctrl+O` (or `/open`) |
+| Cancel active reply / clear search | `Esc` (or `/cancel`) |
+| Scroll chat history | Mouse wheel / `Up` / `Down` / `PgUp` / `PgDn` (`End` to resume auto-scroll) |
 | Quit | `Ctrl+Q` / `/quit` |
 
 Slash commands:
 
 - `/join #chan` — join a Twitch channel tab
 - `/part [#chan]` — leave the current or named channel tab
-- `/details` (or `/detail`) — open channel details (stream status, viewers, account, Kitty mode, sound, emotes/badges, Rex info) in a floating Rex hover pane
-- `/settings` (or `/config`) — open the interactive settings floating pane (mention sound, Kitty mode, default layout, and startup Rex tabs/splits saved to `config.json`)
+- `/details` (or `/detail`) — open channel details (stream status, viewers, pinned message, account, Kitty mode, sound, emotes/badges, Rex info; press `w` to watch stream)
+- `/settings` (or `/config`) — open the interactive settings floating pane (mention sound, live stream sound, Kitty mode, default layout, and startup Rex tabs/splits saved to `config.json`)
+- `/user <name>` (or `/u`) — open floating usercard popup (IVR profile, roles, followers, bio, recent channel messages)
+- `/emotes [filter]` — open floating emote picker (search and insert directly into the active Rex block)
+- `/mentions` — open floating unified mentions log across all channels (`c` to clear)
+- `/search [query]` — filter chat scrollback (`is:mention`, `is:first`, `is:event`, `is:link`, `@user`, substrings)
+- `/highlight <word>` / `/unhighlight <word>` / `/highlights` — manage custom highlight rules saved in `config.json`
+- `/ignore <user>` / `/unignore <user>` / `/ignores` — manage ignored users saved in `config.json`
+- `/timeout <user> [seconds=600] [reason]` / `/ban <user> [reason]` / `/unban <user>` / `/delete [msg-id]` — Twitch Helix moderation commands
+- `/watch [chan]` — open channel in configured `stream_player` (e.g. `mpv` / `streamlink`) or browser
+- `/open` — open the latest `http://` or `https://` link in chat
 - `/r [@user] [message]` (or `/reply`) — select a reply target or send a one-shot native Twitch reply
 - `/cancel` — cancel the active reply target (or press `Esc` / click `[Esc / ×]`)
 - `/tab <n>` — switch to tab number `<n>`
@@ -190,6 +206,10 @@ Slash commands:
 - `/kitty <auto|direct|unicode|off>` — switch Kitty graphics rendering mode
 - `/help` — show available commands
 - `/quit` — disconnect and exit cleanly
+
+Additional highlights:
+- **Animated emotes:** multi-frame 7TV/BTTV WebP and GIF87a/89a LZW decoders, `BRGBA2` multi-frame disk cache, and Kitty Graphics Protocol animation playback (`a=f`/`a=a`).
+- **Styled Twitch events & cosmetics:** `[SUB]`, `[RESUB]`, `[GIFT]`, `[RAID]`, `[ANNOUNCE]` banners, `[1st]` first-time chatter badges, 7TV username paint color support, and EventSub poll/prediction/hype-train banners (`[POLL]`, `[PREDICTION]`, `[HYPE]`).
 
 ## Verification
 

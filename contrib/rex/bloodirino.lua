@@ -5,7 +5,8 @@
 --   2. Custom Rex actions using rex.layout (open tab, split beside, balanced grid)
 --   3. Block-handle actions using rex.block(...) (jump, send, inspect status)
 --   4. Keybindings: Ctrl+Shift+T (tab), Ctrl+Shift+S (split), Ctrl+Shift+G (grid),
---      Ctrl+Shift+J (jump), Ctrl+Shift+M (send message)
+--      Ctrl+Shift+J (jump), Ctrl+Shift+M (send message), Ctrl+Shift+N (next mention),
+--      Ctrl+Shift+O (channel overview HUD)
 --   5. Optional listener for OSC 7501 Program Status changes (mentions, auth, disconnects)
 
 rex.set("resume.trust.bloodirino", {
@@ -379,11 +380,109 @@ rex.action({
   end,
 })
 
+rex.action({
+  name = "bloodirino_next_mention",
+  title = "Bloodirino: Jump to Next Mention",
+  description = "Jump directly to the next open Bloodirino block with an unread mention",
+  run = function(ctx, _args)
+    local all = {}
+    local seen_sessions = {}
+
+    local function collect(sid)
+      if not sid or seen_sessions[sid] then
+        return
+      end
+      seen_sessions[sid] = true
+      local entries = find_bloodirino_blocks(sid)
+      for _, entry in ipairs(entries) do
+        entry.session_id = sid
+        all[#all + 1] = entry
+      end
+    end
+
+    collect(ctx.session_id)
+    local sl = rex.call("session.list")
+    local sessions = (sl and sl.sessions) or {}
+    for _, s in ipairs(sessions) do
+      collect(s.session_id)
+    end
+
+    if #all == 0 then
+      return { jumped = false, reason = "no bloodirino blocks" }
+    end
+
+    local target = nil
+    for _, entry in ipairs(all) do
+      if entry.has_mention and entry.id ~= ctx.block_id then
+        target = entry
+        break
+      end
+    end
+    if not target then
+      for _, entry in ipairs(all) do
+        if entry.has_mention then
+          target = entry
+          break
+        end
+      end
+    end
+    if not target then
+      local cur_idx = 0
+      for i, entry in ipairs(all) do
+        if entry.id == ctx.block_id then
+          cur_idx = i
+          break
+        end
+      end
+      target = all[(cur_idx % #all) + 1]
+    end
+
+    local _, err = rex.session.focus_block({
+      session_id = target.session_id,
+      block_id = target.handle,
+    })
+    if err ~= nil then
+      return { jumped = false, reason = err }
+    end
+    return {
+      jumped = true,
+      block_id = target.id,
+      label = target.label,
+      had_mention = target.has_mention,
+    }
+  end,
+})
+
+rex.action({
+  name = "bloodirino_hud",
+  title = "Bloodirino: Channel Overview HUD",
+  description = "Open a floating overview HUD of all Bloodirino blocks across Rex sessions",
+  run = function(_ctx, _args)
+    local _, err = rex.session.new_layer({
+      bounds = { 0.14, 0.12, 0.72, 0.76 },
+      focus = true,
+      layout = rex.layout.block({
+        flavor = "com.superlogical.terminal.shell",
+        label = "Bloodirino Overview",
+        options = {
+          command = { "bloodirino", "--hud-pane" },
+        },
+      }),
+    })
+    if err ~= nil then
+      error("Failed to open Bloodirino HUD: " .. tostring(err), 0)
+    end
+    return { opened = true }
+  end,
+})
+
 rex.bind("ctrl+shift+t", "bloodirino_open")
 rex.bind("ctrl+shift+s", "bloodirino_split")
 rex.bind("ctrl+shift+g", "bloodirino_grid")
 rex.bind("ctrl+shift+j", "bloodirino_jump")
 rex.bind("ctrl+shift+m", "bloodirino_send")
+rex.bind("ctrl+shift+n", "bloodirino_next_mention")
+rex.bind("ctrl+shift+o", "bloodirino_hud")
 
 -- Optional (available in newer Rex builds): react to OSC 7501 status changes
 -- rex.on("terminal.program_status_changed", function(ev)

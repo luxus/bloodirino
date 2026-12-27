@@ -177,6 +177,37 @@ local ok, run_err = pcall(function()
   end
   assert(seen_in_action, "bloodirino_status did not include detached test block")
   summary.checks.bloodirino_status_action = { count = #status_list, saw_renamed = true }
+
+  -- 8b. Verify bracketed paste handling delivers /highlights locally
+  local paste_inp, paste_err = b:input({
+    parts = {
+      { paste = "/highlights" },
+      { key = "enter" },
+    },
+  })
+  assert(paste_err == nil, "paste input failed: " .. tostring(paste_err))
+  local paste_seen = false
+  for _ = 1, 8 do
+    rex.sleep(0.25)
+    local fmt = b:format({
+      area = { from = { tag = "active", x = 0, y = 0 } },
+      trim = true,
+    })
+    if extract_text(fmt):find("highlights:", 1, true) then
+      paste_seen = true
+      break
+    end
+  end
+  assert(paste_seen, "did not observe /highlights output after bracketed paste")
+  summary.checks.bracketed_paste = {
+    bytes_written = paste_inp and paste_inp.bytes_written or 0,
+    highlights_seen = true,
+  }
+
+  -- 8c. Verify bloodirino_next_mention action runs cleanly
+  local nm_res, nm_err = rex.invoke("bloodirino_next_mention")
+  assert(nm_err == nil and type(nm_res) == "table", "bloodirino_next_mention failed: " .. tostring(nm_err))
+  summary.checks.next_mention_action = nm_res
 end)
 
 -- 9. Always close the detached test block
