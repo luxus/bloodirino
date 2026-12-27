@@ -1005,7 +1005,7 @@ priv fn run_live_tui_inner(
                             } else {
                                 "Stream started"
                             }
-                            emit_status(.Done, .None, .Some("🔴 $cur LIVE"), .Some(lmsg), mut osc_buf, mut h)
+                            emit_status(.Done, .None, .Some("• $cur LIVE"), .Some(lmsg), mut osc_buf, mut h)
                         }
                     }
                 } else if ev is .MessageReceived(m) {

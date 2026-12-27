@@ -443,8 +443,8 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
     assert format_rex_window_label(["xqc", "cutedog_"], 0) == "xqc | cutedog_"
     assert format_rex_window_label(["xqc", "cutedog_", "forsen", "lirik"], 2) == "xqc | cutedog_ +2 (!2)"
     assert format_rex_pane_label("xqc", false, 0) == "xqc"
-    assert format_rex_pane_label("xqc", true, 0) == "🔴 xqc"
-    assert format_rex_pane_label("xqc", true, 2) == "🔴 xqc (!2)"
+    assert format_rex_pane_label("xqc", true, 0) == "• xqc"
+    assert format_rex_pane_label("xqc", true, 2) == "• xqc (!2)"
     assert strip_mention_suffix("bloodirino (!3)") == "bloodirino"
     assert strip_mention_suffix("bloodirino") == "bloodirino"
 

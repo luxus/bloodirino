@@ -343,7 +343,7 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 } else {
                     ""
                 }
-                let sys_msg = make_system_message(norm, "🔴 $norm just went LIVE!$detail")
+                let sys_msg = make_system_message(norm, "• $norm just went LIVE!$detail")
                 push_message_to_tab(mut s, idx, move sys_msg)
                 if s.config.live_sound {
                     cmds.push(.PlayLiveSound)

@@ -241,7 +241,7 @@ pub fn rex_rename_current_block(rex_block: str, label: str) needs { std.sys.Proc
 pub fn format_rex_pane_label(channel: str, is_live: bool, unread_mentions: u64) -> str {
     let norm = bloodirino_core.normalize_channel(channel)
     let name = if norm.is_empty() { "bloodirino" } else { norm }
-    let base = if is_live { "🔴 $name" } else { name }
+    let base = if is_live { "• $name" } else { name }
     if unread_mentions > 0 {
         "$base (!$unread_mentions)"
     } else {
