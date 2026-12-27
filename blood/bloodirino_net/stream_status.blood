@@ -3,7 +3,23 @@ namespace bloodirino_net
 /// Maximum JSON payload accepted from `api.ivr.fi/v2/twitch/user` (256 KiB).
 pub const MAX_STREAM_STATUS_BYTES: u64 = 262144
 
-/// Parses Twitch stream online status and viewer count from `api.ivr.fi/v2/twitch/user?login=<ch>`.
+priv fn downsize_logo_url(raw: str) -> str {
+    let out = if try { std.text.split_once(raw, "-600x600.")? } is .Ok(p) {
+        "${p.before}-70x70.${p.after}"
+    } else if try { std.text.split_once(raw, "-300x300.")? } is .Ok(p) {
+        "${p.before}-70x70.${p.after}"
+    } else {
+        raw.clone()
+    }
+    if (try validate_https_host(out, TWITCH_CDN_HOST)) is .Ok(_) {
+        out
+    } else {
+        ""
+    }
+}
+
+/// Parses Twitch stream online status, viewer count, and 70x70 avatar URL from
+/// `api.ivr.fi/v2/twitch/user?login=<ch>`.
 pub fn parse_ivr_stream_status(json_str: str) -> bloodirino_core.StreamStatus fails { NetError } {
     let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
         std.json.Bad { .. } => fail .Parse("invalid IVR user JSON"),
@@ -14,11 +30,18 @@ pub fn parse_ivr_stream_status(json_str: str) -> bloodirino_core.StreamStatus fa
     let .Some(user_obj) = v.at_view(0) else {
         return bloodirino_core.StreamStatus {}
     }
+    let logo_url: str = match user_obj.get_view("logo") {
+        .Some(lv) => match lv.as_str() {
+            .Some(s) => downsize_logo_url(s)
+            .None => ""
+        }
+        .None => ""
+    }
     let .Some(stream_v) = user_obj.get_view("stream") else {
-        return bloodirino_core.StreamStatus {}
+        return bloodirino_core.StreamStatus { logo_url }
     }
     if !stream_v.is_object() {
-        return bloodirino_core.StreamStatus {}
+        return bloodirino_core.StreamStatus { logo_url }
     }
     let viewer_count: u64 = match stream_v.get_view("viewersCount") {
         .Some(cv) => cv.as_u64() ?? 0
@@ -40,6 +63,108 @@ pub fn parse_ivr_stream_status(json_str: str) -> bloodirino_core.StreamStatus fa
         viewer_count,
         title,
         game,
+        logo_url,
+    }
+}
+
+/// Parses the active Twitch pinned chat message from a `gql.twitch.tv/gql` response.
+pub fn parse_gql_pinned_message(json_str: str) -> Option<bloodirino_core.PinnedMessage> fails { NetError } {
+    let v: std.json.Value = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid Twitch GQL pinned message JSON"),
+    }
+    let .Some(data) = v.get_view("data") else { return .None }
+    let .Some(ch) = data.get_view("channel") else { return .None }
+    let .Some(pinned) = ch.get_view("pinnedChatMessages") else { return .None }
+    let .Some(edges) = pinned.get_view("edges") else { return .None }
+    if !edges.is_array() || edges.len() == 0 {
+        return .None
+    }
+    let .Some(edge0) = edges.at_view(0) else { return .None }
+    let .Some(node) = edge0.get_view("node") else { return .None }
+    let id = match node.get_view("id") {
+        .Some(iv) => iv.as_str() ?? ""
+        .None => ""
+    }
+    let pinned_by = match node.get_view("pinnedBy") {
+        .Some(pb) if pb.is_object() => {
+            match pb.get_view("displayName") {
+                .Some(dn) => dn.as_str() ?? ""
+                .None => match pb.get_view("login") {
+                    .Some(lg) => lg.as_str() ?? ""
+                    .None => ""
+                }
+            }
+        }
+        _ => ""
+    }
+    let .Some(pm) = node.get_view("pinnedMessage") else { return .None }
+    let author = match pm.get_view("sender") {
+        .Some(sn) if sn.is_object() => {
+            match sn.get_view("displayName") {
+                .Some(dn) => dn.as_str() ?? ""
+                .None => match sn.get_view("login") {
+                    .Some(lg) => lg.as_str() ?? ""
+                    .None => ""
+                }
+            }
+        }
+        _ => ""
+    }
+    let text = match pm.get_view("content") {
+        .Some(ct) if ct.is_object() => match ct.get_view("text") {
+            .Some(tx) => tx.as_str() ?? ""
+            .None => ""
+        }
+        _ => ""
+    }
+    if text.is_empty() {
+        return .None
+    }
+    .Some(bloodirino_core.PinnedMessage {
+        id,
+        author,
+        pinned_by,
+        text,
+    })
+}
+
+/// Fetches the current pinned chat message for `channel` via Twitch public GQL.
+pub fn fetch_pinned_message(channel: str) -> Option<bloodirino_core.PinnedMessage> needs { http.Client } fails { NetError } {
+    let norm = bloodirino_core.normalize_channel(channel)
+    let safe = sanitize_cache_component(norm)?
+    let query = "query { channel(name: \"$safe\") { pinnedChatMessages(first: 1) { edges { node { id pinnedBy { displayName login } pinnedMessage { sender { displayName login } content { text } } } } } } }"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("query", query)
+    w.end_object()
+    let body_json = w.finish()
+    let opts: http.RequestOptions = http.RequestOptions {
+        headers: [
+            ("Client-Id", "kimne78kx3ncx6brgo4mv6wki5h1ko"),
+            ("Content-Type", "application/json"),
+        ],
+        max_response_bytes: .Some(MAX_STREAM_STATUS_BYTES),
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post("https://gql.twitch.tv/gql", .Text { data: body_json }, opts)?
+    } catch {
+        err => fail .Http(err.describe()),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .None
+    }
+    let body: str = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("pinned message response is not valid UTF-8"),
+    }
+    parse_gql_pinned_message(body)?
+}
+
+/// Fetches the current pinned chat message for `channel` using live HTTPS.
+pub fn fetch_pinned_message_live(channel: str) -> Option<bloodirino_core.PinnedMessage>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        fetch_pinned_message(channel)?
     }
 }
 

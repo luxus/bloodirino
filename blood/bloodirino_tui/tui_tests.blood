@@ -90,9 +90,9 @@ test "render_tui emits clickable tabs, scroll banner, and Kitty placement coordi
         placements = render_tui(state, 100, 20, mut v)
     }
     let text = app.text()
-    assert text.contains("#bloodirino")
-    assert text.contains("#forsen")
-    assert text.contains("#lirik")
+    assert text.contains("bloodirino")
+    assert text.contains("forsen")
+    assert text.contains("lirik")
     assert text.contains("[+ /join]")
     assert text.contains("#bloodirino >")
     assert text.contains("offline")
@@ -439,9 +439,12 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
     assert format_viewer_count(41641) == "41.6k"
     assert format_viewer_count(125400) == "125k"
 
-    assert format_rex_window_label(["xqc"], 0) == "#xqc"
-    assert format_rex_window_label(["xqc", "cutedog_"], 0) == "#xqc | #cutedog_"
-    assert format_rex_window_label(["xqc", "cutedog_", "forsen", "lirik"], 2) == "#xqc | #cutedog_ +2 (!2)"
+    assert format_rex_window_label(["xqc"], 0) == "xqc"
+    assert format_rex_window_label(["xqc", "cutedog_"], 0) == "xqc | cutedog_"
+    assert format_rex_window_label(["xqc", "cutedog_", "forsen", "lirik"], 2) == "xqc | cutedog_ +2 (!2)"
+    assert format_rex_pane_label("xqc", false, 0) == "xqc"
+    assert format_rex_pane_label("xqc", true, 0) == "🔴 xqc"
+    assert format_rex_pane_label("xqc", true, 2) == "🔴 xqc (!2)"
     assert strip_mention_suffix("bloodirino (!3)") == "bloodirino"
     assert strip_mention_suffix("bloodirino") == "bloodirino"
 
@@ -456,6 +459,7 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
         auth_text: "@viewer",
         kitty_mode: "direct",
         mention_sound: false,
+        live_sound: true,
         emote_count: 967,
         decoded_count: 12,
         badge_count: 729,
@@ -463,6 +467,9 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
         viewer_count: 41641,
         stream_title: "Big Stream",
         stream_game: "Just Chatting",
+        pinned_author: "xQc",
+        pinned_by: "ModAlice",
+        pinned_text: "Welcome to the stream!",
         rex_block: "block:1",
         rex_session_label: "bloodirino",
         cache_dir: "/tmp/cache",
@@ -474,6 +481,8 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
     assert dtext.contains("41.6k viewers")
     assert dtext.contains("Just Chatting")
     assert dtext.contains("Mention Sound: off")
+    assert dtext.contains("Live Sound: on")
+    assert dtext.contains("Welcome to the stream!")
 
     let cfg = bloodirino_core.AppConfig {
         channels: ["xqc", "cutedog_"],
@@ -482,6 +491,7 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
         twitch_client_id: "",
         max_scrollback: 1000,
         mention_sound: false,
+        live_sound: true,
         startup_layout: "splits",
         startup_windows: [bloodirino_core.StartupWindow { layout: "splits", channels: ["xqc", "cutedog_"] }],
     }
@@ -489,6 +499,30 @@ test "viewer counts, Rex window labels, mention suffix stripping, and overlay vi
     let _ = app.draw { mut v => render_settings_view(st, true, mut v) }
     let stext = app.text()
     assert stext.contains("Mention Sound:")
+    assert stext.contains("Live Stream Sound:")
     assert stext.contains("[OFF]")
-    assert stext.contains("#xqc | #cutedog_")
+    assert stext.contains("xqc | cutedog_")
+
+    // Internal tab bar renders decoded channel avatar icon at row 1.
+    let (dstate, _, _) = build_demo_state(.Direct)
+    dstate.emotes.insert("avatar_bloodirino", TuiEmoteInfo {
+        id: "avatar_bloodirino",
+        code: "bloodirino",
+        width: 70,
+        height: 70,
+        decoded: true,
+        kitty_id: 77,
+    })
+    let tab_placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        tab_placements = render_tui(dstate, 100, 24, mut v)
+    }
+    let saw_avatar = for pi in 0..tab_placements.len() {
+        if tab_placements[pi].emote_id == "avatar_bloodirino" && tab_placements[pi].row_1based == 1 {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_avatar
 }

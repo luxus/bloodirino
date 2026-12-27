@@ -85,3 +85,98 @@ pub fn ensure_mention_wav_cached() -> str needs { std.sys.Env, std.sys.Fs } fail
     }
     ensure_mention_wav_cached_in(base)?
 }
+
+/// Generates a warm 240ms ascending 3-note major triad chime (523 -> 659 -> 784 Hz, 22050 Hz,
+/// 16-bit mono PCM WAV) played when a watched channel goes live.
+pub fn generate_live_wav() -> Vec<u8> {
+    let sample_rate: u32 = 22050
+    let n1: u64 = 1764 // ~80ms C5
+    let n2: u64 = 1764 // ~80ms E5
+    let n3: u64 = 1764 // ~80ms G5
+    let total_samples: u64 = n1 + n2 + n3
+    let data_bytes: u32 = (total_samples * 2).to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(44 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(36 + data_bytes)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    let phase: u64 = 0
+    for i in 0..total_samples {
+        let freq: u64 = if i < n1 {
+            523
+        } else if i < n1 + n2 {
+            659
+        } else {
+            784
+        }
+        phase = (phase + (freq * 65536) / sample_rate.to_u64()) & 65535
+        let half: i64 = (phase & 32767).to_i64()
+        let tri: i64 = if half < 16384 { half } else { 32767 - half }
+        let shaped: i64 = (tri * (32767 - tri)) / 24000
+        let signed: i64 = if phase < 32768 { shaped } else { -shaped }
+
+        let local_i: u64 = if i < n1 {
+            i
+        } else if i < n1 + n2 {
+            i - n1
+        } else {
+            i - n1 - n2
+        }
+        let env: i64 = if local_i < 160 {
+            local_i.to_i64() * 100 / 160
+        } else {
+            let rem = n1 - local_i
+            rem.to_i64() * 100 / (n1 - 160).to_i64()
+        }
+        let sample: i64 = (signed * env) / 100
+        let sample_u16: u16 = if sample < 0 {
+            (65536 + sample).to_u16()
+        } else {
+            sample.to_u16()
+        }
+        out.push_u16_le(sample_u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Ensures the synthesized stream-live chime exists at `<dir_path>/stream_live.wav`.
+pub fn ensure_live_wav_cached_in(dir_path: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let wav_path = std.path.join(dir_path, "stream_live.wav")
+    let exists: bool = try { std.sys.Fs.exists(wav_path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists {
+        return wav_path
+    }
+    let wav = generate_live_wav()
+    try { std.sys.Fs.make_dir_all(dir_path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed creating sound cache dir"),
+    }
+    try { std.sys.Fs.write_atomic(wav_path, wav.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io("failed writing stream_live.wav"),
+    }
+    wav_path
+}
+
+/// Ensures the stream-live chime is cached in `$XDG_CACHE_HOME/bloodirino/stream_live.wav`.
+pub fn ensure_live_wav_cached() -> str needs { std.sys.Env, std.sys.Fs } fails { StorageError } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(x) if !x.trim().is_empty() => std.path.join(x.trim(), "bloodirino")
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.trim().is_empty() => std.path.join(h.trim(), ".cache/bloodirino")
+            _ => "/tmp/bloodirino"
+        }
+    }
+    ensure_live_wav_cached_in(base)?
+}

@@ -133,13 +133,13 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
   - `Alt+Shift+S` (`bloodirino_split`) — split a channel beside the focused pane
   - `Alt+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
 
-### Mention sound
-
-- Synthesizes a 140ms dual-tone WAV chime (`880 Hz -> 1320 Hz`) cached in
-  `$XDG_CACHE_HOME/bloodirino/mention.wav` and plays it non-blockingly via
-  `pw-play` / `paplay` / `aplay` / `afplay` (plus terminal BEL) with a 1.5s cooldown.
-- Toggle with `/sound on`, `/sound off`, `/sound test`, `--no-sound`, or
-  `"mention_sound": false` in `config.json`.
+- **Mention & stream-live sounds:**
+  - Synthesizes a 140ms dual-tone WAV chime (`880 Hz -> 1320 Hz`) cached in
+    `$XDG_CACHE_HOME/bloodirino/mention.wav` for mentions, and a 240ms ascending
+    3-note triad chime (`523 -> 659 -> 784 Hz`) cached in `stream_live.wav` when
+    a watched channel goes live.
+  - Toggle with `/sound on|off|test`, `--no-sound`, or `"mention_sound"` /
+    `"live_sound"` in `config.json` (and interactively in `/settings`).
 
 ### CLI options
 

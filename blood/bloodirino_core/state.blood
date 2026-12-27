@@ -24,6 +24,8 @@ pub struct TabState {
     pub self_badges: Vec<Badge> = []
     pub reply_target: Option<ReplyInfo> = .None
     pub stream_status: StreamStatus = StreamStatus {}
+    pub stream_status_known: bool = false
+    pub pinned_message: Option<PinnedMessage> = .None
 }
 
 /// UI-agnostic multi-tab application state driven purely by `BackendEvent` and user input.
@@ -307,7 +309,50 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
         }
         .StreamStatusUpdated { channel, status } => {
             let idx = ensure_tab_no_steal(mut s, channel)
-            s.tabs[idx].stream_status = status
+            let norm = s.tabs[idx].channel.clone()
+            let went_live = s.tabs[idx].stream_status_known && !s.tabs[idx].stream_status.is_live && status.is_live
+            s.tabs[idx].stream_status_known = true
+            s.tabs[idx].stream_status = status.clone()
+            if !status.logo_url.is_empty() {
+                let avatar_id = "avatar_$norm"
+                if !s.decoded_emotes.contains(avatar_id) && s.requested_emotes.insert(avatar_id.clone()) {
+                    cmds.push(.FetchEmoteImage {
+                        emote: EmoteEntry {
+                            id: avatar_id,
+                            code: norm.clone(),
+                            provider: .TwitchAvatar,
+                            zero_width: false,
+                            asset: EmoteAsset {
+                                url: status.logo_url.clone(),
+                                width: 70,
+                                height: 70,
+                                animated: false,
+                                format: "jpg",
+                            },
+                        },
+                    })
+                }
+            }
+            if went_live {
+                let detail = if !status.game.is_empty() && !status.title.is_empty() {
+                    " — ${status.game}: ${status.title}"
+                } else if !status.game.is_empty() {
+                    " — ${status.game}"
+                } else if !status.title.is_empty() {
+                    " — ${status.title}"
+                } else {
+                    ""
+                }
+                let sys_msg = make_system_message(norm, "🔴 $norm just went LIVE!$detail")
+                push_message_to_tab(mut s, idx, move sys_msg)
+                if s.config.live_sound {
+                    cmds.push(.PlayLiveSound)
+                }
+            }
+        }
+        .PinnedMessageUpdated { channel, pinned } => {
+            let idx = ensure_tab_no_steal(mut s, channel)
+            s.tabs[idx].pinned_message = pinned
         }
         .MessageReceived(msg) => {
             let norm = normalize_channel(msg.channel)
@@ -912,6 +957,7 @@ priv fn queue_missing_emotes(mut s: AppState, segments: [MessageSegment], mut cm
                             .BttvGlobal | .BttvChannel => ("https://cdn.betterttv.net/emote/$id/2x.png", "png")
                             .FfzGlobal | .FfzChannel => ("https://cdn.frankerfacez.com/emote/$id/2", "png")
                             .TwitchBadge => ("", "png")
+                            .TwitchAvatar => ("", "jpg")
                         }
                         EmoteEntry {
                             id: id.clone(),

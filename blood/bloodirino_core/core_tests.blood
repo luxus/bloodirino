@@ -609,3 +609,40 @@ test "native Twitch replies parse, format, cycle, send, and locally echo" {
     assert state.tabs[0].scroll_offset == 0
     assert state.tabs[0].auto_scroll
 }
+
+test "StreamStatusUpdated detects offline-to-live transition, queues avatar, and stores pinned message" {
+    let state = AppState.new(sample_config(["#xqc"], 20))
+
+    // First poll already live must NOT spam PlayLiveSound, but queues avatar fetch.
+    let c1 = state.apply_event(.StreamStatusUpdated {
+        channel: "xqc",
+        status: StreamStatus {
+            is_live: true,
+            viewer_count: 1000,
+            title: "already live",
+            game: "Just Chatting",
+            logo_url: "https://static-cdn.jtvnw.net/jtv_user_pictures/xqc-70x70.jpeg",
+        },
+    })
+    assert c1.len() == 1
+    assert c1[0] is .FetchEmoteImage { emote } && emote.provider == .TwitchAvatar && emote.id == "avatar_xqc"
+
+    // Transition live -> offline -> live emits PlayLiveSound + notice (no duplicate avatar fetch).
+    let _ = state.apply_event(.StreamStatusUpdated {
+        channel: "xqc",
+        status: StreamStatus { is_live: false, viewer_count: 0, title: "", game: "", logo_url: "" },
+    })
+    let c2 = state.apply_event(.StreamStatusUpdated {
+        channel: "xqc",
+        status: StreamStatus { is_live: true, viewer_count: 500, title: "started!", game: "Variety", logo_url: "" },
+    })
+    assert c2.len() == 1
+    assert c2[0] is .PlayLiveSound
+    assert !state.tabs[0].messages.is_empty()
+
+    let _ = state.apply_event(.PinnedMessageUpdated {
+        channel: "xqc",
+        pinned: .Some(PinnedMessage { id: "p1", author: "mod", pinned_by: "xQc", text: "big announcement" }),
+    })
+    assert state.tabs[0].pinned_message is .Some(pm) && pm.text == "big announcement"
+}

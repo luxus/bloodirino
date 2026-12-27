@@ -385,10 +385,14 @@ pub fn run_backend_worker(
         let pending_next_ms: u64 = 0
         let has_pending_device = false
         let last_sound_ms: u64 = 0
+        let last_live_sound_ms: u64 = 0
         let last_stream_poll_ms: u64 = std.sys.Clock.now() / 1000000
         for ci in 0..channels.len() {
             if (try fetch_stream_status(channels[ci])) is .Ok(st) {
                 emit_event(evt_tx, .StreamStatusUpdated { channel: channels[ci].clone(), status: st })
+            }
+            if (try fetch_pinned_message(channels[ci])) is .Ok(pin) {
+                emit_event(evt_tx, .PinnedMessageUpdated { channel: channels[ci].clone(), pinned: pin })
             }
         }
 
@@ -410,6 +414,9 @@ pub fn run_backend_worker(
                         if !found { channels.push(norm.clone()) }
                         if (try fetch_stream_status(norm)) is .Ok(st) {
                             emit_event(evt_tx, .StreamStatusUpdated { channel: norm.clone(), status: st })
+                        }
+                        if (try fetch_pinned_message(norm)) is .Ok(pin) {
+                            emit_event(evt_tx, .PinnedMessageUpdated { channel: norm.clone(), pinned: pin })
                         }
                         match move irc_opt {
                             .Some(irc) => {
@@ -563,7 +570,10 @@ pub fn run_backend_worker(
                         let norm = bloodirino_core.normalize_channel(ch)
                         if !norm.is_empty() {
                             if (try fetch_stream_status(norm)) is .Ok(st) {
-                                emit_event(evt_tx, .StreamStatusUpdated { channel: norm, status: st })
+                                emit_event(evt_tx, .StreamStatusUpdated { channel: norm.clone(), status: st })
+                            }
+                            if (try fetch_pinned_message(norm)) is .Ok(pin) {
+                                emit_event(evt_tx, .PinnedMessageUpdated { channel: norm, pinned: pin })
                             }
                         }
                     }
@@ -572,6 +582,15 @@ pub fn run_backend_worker(
                         if last_sound_ms == 0 || now_ms >= last_sound_ms + 1500 {
                             last_sound_ms = now_ms
                             if (try bloodirino_platform.ensure_mention_wav_cached()) is .Ok(wav_path) {
+                                try_play_wav(wav_path)
+                            }
+                        }
+                    }
+                    .PlayLiveSound => {
+                        let now_ms = std.sys.Clock.now() / 1000000
+                        if last_live_sound_ms == 0 || now_ms >= last_live_sound_ms + 5000 {
+                            last_live_sound_ms = now_ms
+                            if (try bloodirino_platform.ensure_live_wav_cached()) is .Ok(wav_path) {
                                 try_play_wav(wav_path)
                             }
                         }
@@ -637,6 +656,9 @@ pub fn run_backend_worker(
                 for ci in 0..channels.len() {
                     if (try fetch_stream_status(channels[ci])) is .Ok(st) {
                         emit_event(evt_tx, .StreamStatusUpdated { channel: channels[ci].clone(), status: st })
+                    }
+                    if (try fetch_pinned_message(channels[ci])) is .Ok(pin) {
+                        emit_event(evt_tx, .PinnedMessageUpdated { channel: channels[ci].clone(), pinned: pin })
                     }
                 }
             }

@@ -122,4 +122,22 @@ test "config startup_layout and startup_windows round-trip JSON" {
     assert(decoded.startup_windows[0].layout == "splits")
     assert(decoded.startup_windows[0].channels == ["xqc", "cutedog_"])
     assert(decoded.startup_windows[1].channels == ["forsen"])
+    assert(decoded.live_sound)
+    cfg.live_sound = false
+    let decoded2 = decode_config_json(encode_config_json(cfg))?
+    assert(!decoded2.live_sound)
+}
+
+test "generate_live_wav produces valid RIFF WAVE PCM and caches" {
+    let wav = generate_live_wav()
+    assert(wav.len() > 44)
+    assert(wav[0] == 82 && wav[1] == 73 && wav[2] == 70 && wav[3] == 70)
+    assert(wav[8] == 87 && wav[9] == 65 && wav[10] == 86 && wav[11] == 69)
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("bloodirino-live-snd")?
+        defer tmp.close_quiet()
+        let path = ensure_live_wav_cached_in(tmp.path())?
+        assert(path.ends_with("stream_live.wav"))
+        assert(std.sys.Fs.exists(path)?)
+    }
 }

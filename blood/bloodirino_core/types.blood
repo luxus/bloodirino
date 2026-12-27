@@ -19,6 +19,16 @@ pub enum EmoteProvider {
     FfzChannel
     Twitch
     TwitchBadge
+    TwitchAvatar
+}
+
+/// Currently pinned chat message in a Twitch channel.
+@derive(Eq, Show)
+pub struct PinnedMessage {
+    pub id: str = ""
+    pub author: str = ""
+    pub pinned_by: str = ""
+    pub text: str = ""
 }
 
 /// Catalog metadata for a downloadable Twitch chat badge icon.
@@ -174,6 +184,7 @@ pub struct StreamStatus {
     pub viewer_count: u64 = 0
     pub title: str = ""
     pub game: str = ""
+    pub logo_url: str = ""
 }
 
 /// One startup Rex tab (window) with its layout (`tabs|splits|vsplits|grid`) and channel list.
@@ -192,6 +203,7 @@ pub struct AppConfig {
     pub twitch_client_id: str
     pub max_scrollback: u64
     pub mention_sound: bool = true
+    pub live_sound: bool = true
     pub startup_layout: str = "tabs"
     pub startup_windows: Vec<StartupWindow> = []
 }
@@ -211,6 +223,7 @@ pub enum BackendCmd {
     LoadChannelEmotes { channel: str, room_id: str }
     RefreshStreamStatus(str)
     PlayMentionSound
+    PlayLiveSound
     Shutdown
 }
 
@@ -228,6 +241,7 @@ pub enum BackendEvent {
     GlobalBadgesLoaded { badges: Vec<BadgeEntry> }
     ChannelBadgesLoaded { channel: str, badges: Vec<BadgeEntry> }
     StreamStatusUpdated { channel: str, status: StreamStatus }
+    PinnedMessageUpdated { channel: str, pinned: Option<PinnedMessage> }
     EmoteImageReady(DecodedEmote)
     EmoteImageFailed { id: str, error: str }
     AuthUpdated(AuthStatus)

@@ -1040,36 +1040,74 @@ pub fn render_tui(
             gap: 1,
             padding: tui.Insets { left: 1, right: 1 },
         })
+        let tab_col_1based: u64 = 2
         for i in 0..state.tabs.len() {
             let tab = state.tabs[i]
             let is_active = i == state.active_tab
-            let (dot, dot_col) = conn_dot_and_color(tab.conn_state)
+            let (dot, dot_col) = if tab.stream_status.is_live {
+                ("●", tui.Color.rgb(235, 4, 0))
+            } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
+                ("◐", tui.Color.rgb(255, 196, 0))
+            } else {
+                ("○", tui.Color.rgb(115, 115, 130))
+            }
             let bg = if is_active { active_tab_bg } else { tab_bar_bg }
             let name_fg = if is_active { tui.Color.rgb(255, 255, 255) } else { tui.Color.rgb(185, 185, 198) }
+            let avatar_key = "avatar_${tab.name}"
+            let avatar_opt: Option<view TuiEmoteInfo> = state.emotes.get_view(avatar_key)
+            let show_avatar = avatar_opt is .Some(av) && av.decoded && av.kitty_id > 0 && (state.kitty_mode == .Direct || state.kitty_mode == .Unicode)
             let tkey = "tab_$i"
             let tg = v.open_row_keyed(tkey, tui.Box {
                 background: bg,
                 height: .Fixed { cells: 1 },
                 padding: tui.Insets { left: 1, right: 1 },
             })
+            let used_cols: u64 = 1 // left padding
             v.rich(tui.TextOptions { background: bg }) { mut v =>
+                if show_avatar && avatar_opt is .Some(av) {
+                    if state.kitty_mode == .Unicode {
+                        let (r, g, bl) = bloodirino_kitty.image_id_rgb(av.kitty_id)
+                        let ph = bloodirino_kitty.encode_unicode_placeholder_row(2, 0)
+                        v.span(ph, tui.Style { foreground: tui.Color.rgb(r, g, bl), background: bg })
+                    } else {
+                        v.span("  ", tui.Style { background: bg })
+                        placements.push(PlannedEmotePlacement {
+                            emote_id: av.id.clone(),
+                            kitty_id: av.kitty_id,
+                            row_1based: 1,
+                            col_1based: (tab_col_1based + used_cols).to_u16(),
+                            cols: 2,
+                            rows: 1,
+                        })
+                    }
+                    v.span(" ", tui.Style { background: bg })
+                    used_cols += 3
+                }
                 v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
-                v.span("#${tab.name}", tui.Style { foreground: name_fg, background: bg, bold: is_active })
+                used_cols += 2
+                v.span(tab.name, tui.Style { foreground: name_fg, background: bg, bold: is_active })
+                used_cols += display_col_len(tab.name)
                 if tab.mentions > 0 {
-                    v.span(" (!${tab.mentions})", tui.Style {
+                    let badge = " (!${tab.mentions})"
+                    v.span(badge, tui.Style {
                         foreground: tui.Color.rgb(255, 92, 92),
                         background: bg,
                         bold: true,
                     })
+                    used_cols += display_col_len(badge)
                 } else if tab.unread > 0 {
-                    v.span(" (${tab.unread})", tui.Style {
+                    let badge = " (${tab.unread})"
+                    v.span(badge, tui.Style {
                         foreground: tui.Color.rgb(145, 180, 255),
                         background: bg,
                     })
+                    used_cols += display_col_len(badge)
                 }
             }
             v.end(move tg)
             v.on_click(UiMsg.SelectTab(i))
+            used_cols += 1 // right padding
+            tab_col_1based += used_cols + 1 // gap: 1
         }
 
         let add_g = v.open_row_keyed("tab_join_btn", tui.Box {

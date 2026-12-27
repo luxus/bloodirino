@@ -26,7 +26,7 @@ end
 local function chat_block(ch)
   return rex.layout.block({
     flavor = "com.superlogical.terminal.shell",
-    label = "#" .. ch,
+    label = ch,
     options = {
       command = { "bloodirino", "--pane", "--channels", ch },
     },
@@ -48,7 +48,7 @@ rex.action({
       return
     end
     rex.session.new_window({
-      window_label = "#" .. ch,
+      window_label = ch,
       layout = chat_block(ch),
     })
   end,
@@ -118,13 +118,13 @@ rex.action({
 
     local label
     if #chans == 1 then
-      label = "#" .. chans[1]
+      label = chans[1]
     elseif #chans == 2 then
-      label = "#" .. chans[1] .. " | #" .. chans[2]
+      label = chans[1] .. " | " .. chans[2]
     elseif #chans == 3 then
-      label = "#" .. chans[1] .. " | #" .. chans[2] .. " | #" .. chans[3]
+      label = chans[1] .. " | " .. chans[2] .. " | " .. chans[3]
     else
-      label = "#" .. chans[1] .. " | #" .. chans[2] .. " +" .. tostring(#chans - 2)
+      label = chans[1] .. " | " .. chans[2] .. " +" .. tostring(#chans - 2)
     end
 
     rex.session.new_window({

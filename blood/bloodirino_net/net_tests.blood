@@ -580,13 +580,14 @@ test "fetch_emote_image_in populates RGBA cache and serves second call offline" 
     }
 }
 
-test "parse_ivr_stream_status handles live, offline, and empty responses" {
-    let live = "[{\"stream\":{\"title\":\"big stream\",\"viewersCount\":41641,\"game\":{\"displayName\":\"Just Chatting\"}}}]"
+test "parse_ivr_stream_status handles live, offline, logo downsizing, and GQL pinned messages" {
+    let live = "[{\"logo\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/xqc-600x600.jpeg\",\"stream\":{\"title\":\"big stream\",\"viewersCount\":41641,\"game\":{\"displayName\":\"Just Chatting\"}}}]"
     let st = parse_ivr_stream_status(live)?
     assert(st.is_live)
     assert(st.viewer_count == 41641)
     assert(st.title == "big stream")
     assert(st.game == "Just Chatting")
+    assert(st.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/xqc-70x70.jpeg")
 
     let offline = "[{\"stream\":null}]"
     let ost = parse_ivr_stream_status(offline)?
@@ -595,4 +596,11 @@ test "parse_ivr_stream_status handles live, offline, and empty responses" {
 
     let empty = parse_ivr_stream_status("[]")?
     assert(!empty.is_live)
+
+    let pin_json = "{\"data\":{\"channel\":{\"pinnedChatMessages\":{\"edges\":[{\"node\":{\"id\":\"p42\",\"pinnedBy\":{\"displayName\":\"ModAlice\",\"login\":\"modalice\"},\"pinnedMessage\":{\"sender\":{\"displayName\":\"xQc\",\"login\":\"xqc\"},\"content\":{\"text\":\"Welcome to the stream!\"}}}}]}}}}"
+    let pin = parse_gql_pinned_message(pin_json)?
+    assert(pin is .Some(pm) && pm.id == "p42" && pm.pinned_by == "ModAlice" && pm.author == "xQc" && pm.text == "Welcome to the stream!")
+
+    let no_pin = "{\"data\":{\"channel\":{\"pinnedChatMessages\":{\"edges\":[]}}}}"
+    assert((parse_gql_pinned_message(no_pin)?).is_none())
 }

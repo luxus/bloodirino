@@ -945,6 +945,7 @@ priv fn run_live_tui_inner(
     let has_active_mention = false
     let show_details_inline = false
     let pane_unread_mentions: u64 = 0
+    let last_pane_live = false
     let rex_session_opt: Option<RexSessionInfo> = if !rex_block.is_empty() { rex_inspect_session() } else { .None }
     let rex_session_label = match rex_session_opt {
         .Some(ri) => ri.base_label.clone()
@@ -976,13 +977,44 @@ priv fn run_live_tui_inner(
                     emit_status(.Error, .None, .Some("#$ch"), .Some(reason.clone()), mut osc_buf, mut h)
                 } else if ev is .AuthUpdated(.DeviceCodePending { user_code, .. }) {
                     emit_status(.Blocked, .Auth, .Some("Twitch login"), .Some("Enter code $user_code"), mut osc_buf, mut h)
+                } else if ev is .StreamStatusUpdated { channel: sch, status: st } {
+                    let cur = app.active_channel() ?? init_chan
+                    if sch == cur {
+                        let was_known = match app.active_tab() {
+                            .Some(t) => t.stream_status_known
+                            .None => false
+                        }
+                        let was_live = last_pane_live
+                        if st.is_live != last_pane_live {
+                            last_pane_live = st.is_live
+                            let label = format_rex_pane_label(cur, last_pane_live, pane_unread_mentions)
+                            rt.set_title(label)
+                            osc_buf.clear()
+                            bloodirino_kitty.encode_osc2_title(label, mut osc_buf)
+                            let _ = h.write(osc_buf.view_of())
+                            if !rex_block.is_empty() {
+                                rex_rename_current_block(rex_block, label)
+                                rex_rename_current_window(label)
+                            }
+                        }
+                        if was_known && !was_live && st.is_live {
+                            let lmsg = if !st.game.is_empty() && !st.title.is_empty() {
+                                "${st.game}: ${st.title}"
+                            } else if !st.title.is_empty() {
+                                st.title.clone()
+                            } else {
+                                "Stream started"
+                            }
+                            emit_status(.Done, .None, .Some("🔴 $cur LIVE"), .Some(lmsg), mut osc_buf, mut h)
+                        }
+                    }
                 } else if ev is .MessageReceived(m) {
                     if m.is_mention {
                         has_active_mention = true
                         pane_unread_mentions += 1
                         if !rex_block.is_empty() {
-                            let label = "#${m.channel} (!$pane_unread_mentions)"
-                            rex_rename_current_block(rex_block, "${m.channel}")
+                            let label = format_rex_pane_label(m.channel, last_pane_live, pane_unread_mentions)
+                            rex_rename_current_block(rex_block, label)
                             rex_rename_current_window(label)
                             if rex_session_opt is .Some(rsi) {
                                 rex_update_session_mentions(rsi, rex_block, pane_unread_mentions)
@@ -994,7 +1026,7 @@ priv fn run_live_tui_inner(
                             .Blocked,
                             .Question,
                             "bloodirino",
-                            .Some("#${m.channel}"),
+                            .Some(m.channel.clone()),
                             .Some("@${m.display_name}: ${m.raw_text}"),
                             mut osc_buf,
                         )
@@ -1017,7 +1049,7 @@ priv fn run_live_tui_inner(
             let cur_ch = app.active_channel() ?? init_chan
             if cur_ch != last_title_chan {
                 last_title_chan = cur_ch.clone()
-                let t = if single_pane { "#$cur_ch" } else { "bloodirino — #$cur_ch" }
+                let t = if single_pane { format_rex_pane_label(cur_ch, last_pane_live, pane_unread_mentions) } else { "bloodirino — $cur_ch" }
                 rt.set_title(t)
                 osc_buf.clear()
                 bloodirino_kitty.encode_osc2_title(t, mut osc_buf)
@@ -1086,19 +1118,22 @@ priv fn run_live_tui_inner(
                     if gained {
                         if (try bloodirino_platform.load_config()) is .Ok(reloaded) {
                             app.config.mention_sound = reloaded.mention_sound
+                            app.config.live_sound = reloaded.live_sound
                             state.mention_sound = reloaded.mention_sound
                         }
                         if pane_unread_mentions > 0 {
                             pane_unread_mentions = 0
                             has_active_mention = false
                             let ch = app.active_channel() ?? init_chan
+                            let label = format_rex_pane_label(ch, last_pane_live, 0)
                             if !rex_block.is_empty() {
-                                rex_rename_current_window("#$ch")
+                                rex_rename_current_block(rex_block, label)
+                                rex_rename_current_window(label)
                                 if rex_session_opt is .Some(rsi) {
                                     rex_update_session_mentions(rsi, rex_block, 0)
                                 }
                             }
-                            emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
+                            emit_status(.Idle, .None, .Some(ch.clone()), .Some("Watching $ch"), mut osc_buf, mut h)
                         }
                         rt.mark_dirty()
                     }
@@ -1127,13 +1162,15 @@ priv fn run_live_tui_inner(
                         has_active_mention = false
                         pane_unread_mentions = 0
                         let ch = app.active_channel() ?? init_chan
+                        let label = format_rex_pane_label(ch, last_pane_live, 0)
                         if !rex_block.is_empty() {
-                            rex_rename_current_window("#$ch")
+                            rex_rename_current_block(rex_block, label)
+                            rex_rename_current_window(label)
                             if rex_session_opt is .Some(rsi) {
                                 rex_update_session_mentions(rsi, rex_block, 0)
                             }
                         }
-                        emit_status(.Idle, .None, .Some("#$ch"), .Some("Watching #$ch"), mut osc_buf, mut h)
+                        emit_status(.Idle, .None, .Some(ch.clone()), .Some("Watching $ch"), mut osc_buf, mut h)
                     }
                     let pending_mode: Option<bloodirino_core.KittyMode> = .None
                     let wall_ns = std.sys.Clock.wall().ns
@@ -1180,155 +1217,6 @@ priv fn run_live_tui_inner(
     terminal.WakeChannel.close(move wch)
     let _ = terminal.Host.close(move h)
     0
-}
-
-priv fn run_probe_live(
-    channel: str,
-    eff_kitty: bloodirino_core.KittyMode,
-    initial_auth: Option<bloodirino_core.AuthCredentials>,
-) -> u8
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let klabel = bloodirino_kitty.kitty_mode_label(eff_kitty)
-    let _ = write_stdout("kitty_mode=$klabel\n")
-    let nick = match initial_auth {
-        .Some(c) => c.login.clone()
-        .None => bloodirino_net.generate_anon_nick(std.sys.Clock.now())
-    }
-    let tok: Option<str> = match initial_auth {
-        .Some(c) => .Some(c.access_token.clone())
-        .None => .None
-    }
-    let irc_res: Result<bloodirino_net.TwitchIrcTls, bloodirino_net.NetError> = try {
-        bloodirino_net.TwitchIrcTls.connect_twitch(nick, tok, 10000)?
-    }
-    let irc = match move irc_res {
-        .Ok(w) => w
-        .Err(err) => {
-            std.sys.Stdio.eprintln("probe failed: $err")
-            return 1
-        }
-    }
-    let _ = write_stdout("connected: irc.chat.twitch.tv:6697 (TLS 1.2) as $nick\n")
-    if (try irc.join(channel)) is .Err(err) {
-        std.sys.Stdio.eprintln("join failed: $err")
-        irc.close()
-        return 1
-    }
-    let deadline = std.sys.Clock.now() + 8_000_000_000u64
-    let seen: u64 = 0
-    let chat_seen: u64 = 0
-    let probed_emotes = false
-    while seen < 12 && chat_seen < 5 && std.sys.Clock.now() < deadline {
-        match (try irc.poll_lines(500)) {
-            .Ok(lines) => {
-                for i in 0..lines.len() {
-                    let line = lines[i]
-                    if bloodirino_core.parse_irc_command(line) is .Some(cmd) {
-                        match cmd {
-                            .Ping { payload } => {
-                                if (try irc.send_pong(payload)) is .Err(err) {
-                                    std.sys.Stdio.eprintln("pong failed: $err")
-                                    irc.close()
-                                    return 1
-                                }
-                            }
-                            .RoomState { room_id, .. } => {
-                                if room_id is .Some(rid) {
-                                    let _ = write_stdout("ROOMSTATE #$channel room-id=$rid\n")
-                                    seen += 1
-                                    if !probed_emotes {
-                                        probed_emotes = true
-                                        let (ems, n7, nb, nf) = bloodirino_net.fetch_all_channel_emotes_live(rid)
-                                        let _ = write_stdout("EMOTES #$channel: 7TV=$n7 BTTV=$nb FFZ=$nf total=${ems.len()}\n")
-                                        let kbuf = std.bytes.Bytes.new()
-                                        let tried_7 = false
-                                        let tried_b = false
-                                        let tried_f = false
-                                        for ei in 0..ems.len() {
-                                            let em = ems[ei]
-                                            let want = match em.provider {
-                                                .SevenTvChannel if !tried_7 => { tried_7 = true; true }
-                                                .BttvChannel if !tried_b => { tried_b = true; true }
-                                                .FfzChannel if !tried_f => { tried_f = true; true }
-                                                _ => false
-                                            }
-                                            if want {
-                                                match (try bloodirino_net.fetch_emote_image_live(em)) {
-                                                    .Ok(dec) => {
-                                                        kbuf.clear()
-                                                        bloodirino_kitty.encode_transmit_rgba(1, dec.width, dec.height, dec.rgba.view_of(), mut kbuf)
-                                                        let _ = write_stdout("DECODED ${em.provider} ${em.code} (${em.asset.format}) ${dec.width}x${dec.height} kitty_bytes=${kbuf.len()}\n")
-                                                    }
-                                                    .Err(err) => {
-                                                        let _ = write_stdout("DECODE_FAIL ${em.provider} ${em.code} (${em.asset.url}): $err\n")
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let tw_kappa = bloodirino_core.EmoteEntry {
-                                            id: "25",
-                                            code: "Kappa",
-                                            provider: .Twitch,
-                                            zero_width: false,
-                                            asset: bloodirino_core.EmoteAsset {
-                                                url: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0",
-                                                width: 56,
-                                                height: 56,
-                                                animated: false,
-                                                format: "png",
-                                            },
-                                        }
-                                        match (try bloodirino_net.fetch_emote_image_live(tw_kappa)) {
-                                            .Ok(dec) => {
-                                                kbuf.clear()
-                                                bloodirino_kitty.encode_transmit_rgba(2, dec.width, dec.height, dec.rgba.view_of(), mut kbuf)
-                                                let _ = write_stdout("DECODED Twitch Kappa (png) ${dec.width}x${dec.height} kitty_bytes=${kbuf.len()}\n")
-                                            }
-                                            .Err(err) => {
-                                                let _ = write_stdout("DECODE_FAIL Twitch Kappa: $err\n")
-                                            }
-                                        }
-                                        let g_badges = (try bloodirino_net.fetch_global_badges_live()).ok() ?? []
-                                        let c_badges = (try bloodirino_net.fetch_channel_badges_live(rid)).ok() ?? []
-                                        let _ = write_stdout("BADGES #$channel: global=${g_badges.len()} channel=${c_badges.len()}\n")
-                                        let probe_b: Option<bloodirino_core.BadgeEntry> = if !c_badges.is_empty() { .Some(c_badges[0].clone()) } else if !g_badges.is_empty() { .Some(g_badges[0].clone()) } else { .None }
-                                        if probe_b is .Some(be) {
-                                            match (try bloodirino_net.fetch_emote_image_live(bloodirino_core.badge_to_emote_entry(be))) {
-                                                .Ok(dec) => { let _ = write_stdout("DECODED_BADGE ${be.set_id}/${be.version} ${dec.width}x${dec.height}\n") }
-                                                .Err(err) => { let _ = write_stdout("DECODE_BADGE_FAIL ${be.set_id}/${be.version}: $err\n") }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .Notice { text, .. } => {
-                                let _ = write_stdout("NOTICE #$channel: $text\n")
-                                seen += 1
-                            }
-                            .Welcome { nick: wn } => {
-                                let _ = write_stdout("WELCOME $wn\n")
-                                seen += 1
-                            }
-                            .PrivMsg { display_name, text, .. } => {
-                                let _ = write_stdout("PRIVMSG #$channel <$display_name> $text\n")
-                                seen += 1
-                                chat_seen += 1
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            .Err(err) => {
-                std.sys.Stdio.eprintln("poll failed: $err")
-                irc.close()
-                return 1
-            }
-        }
-    }
-    irc.close()
-    let _ = write_stdout("probe summary: events=$seen chat_messages=$chat_seen\n")
-    if seen > 0 { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
@@ -1463,7 +1351,7 @@ pub fn main() -> u8 {
         }
         if use_single_pane && in_rex && !cfg.channels.is_empty() {
             rex_rename_current_block(rex_block, cfg.channels[0])
-            rex_rename_current_window("#${cfg.channels[0]}")
+            rex_rename_current_window(cfg.channels[0])
         }
 
         let resume_cmd = resume_command_name(exe_path)

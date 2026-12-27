@@ -159,6 +159,7 @@ pub fn encode_config_json(cfg: bloodirino_core.AppConfig) -> str {
     w.field_str("twitch_client_id", cfg.twitch_client_id)
     w.field_u64("max_scrollback", cfg.max_scrollback)
     w.field_bool("mention_sound", cfg.mention_sound)
+    w.field_bool("live_sound", cfg.live_sound)
     w.field_str("startup_layout", cfg.startup_layout)
     w.key("startup_windows")
     w.begin_array()
@@ -235,6 +236,10 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         .Some(sv) => sv.as_bool() ?? fail .Parse("mention_sound must be a boolean"),
         .None => def.mention_sound,
     }
+    let live_sound: bool = match v.get_view("live_sound") {
+        .Some(sv) => sv.as_bool() ?? fail .Parse("live_sound must be a boolean"),
+        .None => def.live_sound,
+    }
     let startup_layout: str = match v.get_view("startup_layout") {
         .Some(lv) => lv.as_str() ?? def.startup_layout,
         .None => def.startup_layout,
@@ -264,6 +269,7 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         twitch_client_id,
         max_scrollback,
         mention_sound,
+        live_sound,
         startup_layout,
         startup_windows,
     }
