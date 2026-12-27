@@ -698,3 +698,68 @@ test "live event banner and popup views render cleanly" {
     assert app.text().contains("[MENTION]")
     assert app.text().contains("120x40")
 }
+
+test "clock toggle, streamer overlay hide_input, CLI flags, and per-channel settings view" {
+    let cli = parse_cli_args(["--overlay", "--no-clock", "--channels", "xqc"])
+    assert cli.hide_input && cli.no_clock && cli.error.is_none()
+
+    let state = TuiState.new(.Off)
+    state.single_pane = true
+    let idx = state.ensure_tab("xqc", .Joined)
+    state.tabs[idx].show_clock = false
+    state.tabs[idx].hide_input = true
+    state.push_message(idx, bloodirino_core.ChatMessage {
+        id: "ov1",
+        channel: "xqc",
+        timestamp_ms: 45_000_000, // 12:30 UTC
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "clean overlay line",
+        segments: [.Text("clean overlay line")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    })
+    let app = tui.TestApp.new<UiMsg>(80, 12)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 80, 12, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("clean overlay line")
+    assert !txt.contains("12:30")
+    assert !txt.contains("#xqc >")
+
+    let cfg = bloodirino_core.AppConfig {
+        channels: ["xqc"],
+        kitty_mode: .Direct,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 1000,
+        show_clock: false,
+        hide_input: true,
+        channel_settings: [
+            bloodirino_core.ChannelSettings {
+                channel: "xqc",
+                mention_sound: .Some(false),
+                live_sound: .Some(true),
+                show_clock: .Some(true),
+                hide_input: .Some(false),
+            },
+        ],
+    }
+    let sst = SettingsState { cfg, channels_list: ["xqc"] }
+    let sapp = tui.TestApp.new<UiMsg>(100, 24)
+    let _ = sapp.draw { mut v =>
+        render_settings_view(sst, true, mut v)
+    }
+    let stxt = sapp.text()
+    assert stxt.contains("Show Clock:")
+    assert stxt.contains("Hide Input (OBS):")
+    assert stxt.contains("Per-Channel Overrides")
+    assert stxt.contains("mention:[OFF]")
+    assert stxt.contains("live:[ON]")
+    assert stxt.contains("clock:[ON]")
+    assert stxt.contains("input:[SHOW]")
+}

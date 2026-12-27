@@ -223,6 +223,17 @@ pub struct ChannelLiveEvent {
     pub summary: str
 }
 
+/// Optional per-channel overrides saved in `config.json`.
+/// Any `.None` field inherits the global setting from `AppConfig`.
+@derive(Eq, Show)
+pub struct ChannelSettings {
+    pub channel: str
+    pub mention_sound: Option<bool> = .None
+    pub live_sound: Option<bool> = .None
+    pub show_clock: Option<bool> = .None
+    pub hide_input: Option<bool> = .None
+}
+
 /// User configuration persisted in `config.json`.
 @derive(Eq, Show)
 pub struct AppConfig {
@@ -238,6 +249,9 @@ pub struct AppConfig {
     pub highlight_words: Vec<str> = []
     pub ignored_users: Vec<str> = []
     pub stream_player: str = ""
+    pub show_clock: bool = true
+    pub hide_input: bool = false
+    pub channel_settings: Vec<ChannelSettings> = []
 }
 
 /// Commands emitted from UI-agnostic state to the background network worker.

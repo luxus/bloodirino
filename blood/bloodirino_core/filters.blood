@@ -166,3 +166,89 @@ pub fn extract_url_token(word: str) -> Option<(str, str, str)> {
     let post = if end < n { word[end..n].clone() } else { "" }
     .Some((pre, url, post))
 }
+
+/// Looks up saved per-channel overrides (returns an all-`.None` struct if absent).
+pub fn get_channel_settings(cfg: AppConfig, channel: str) -> ChannelSettings {
+    let norm = normalize_channel(channel)
+    for i in 0..cfg.channel_settings.len() {
+        if normalize_channel(cfg.channel_settings[i].channel) == norm {
+            return cfg.channel_settings[i].clone()
+        }
+    }
+    ChannelSettings { channel: norm }
+}
+
+/// Effective mention sound setting for `channel` (per-channel override or global fallback).
+pub fn effective_mention_sound(cfg: AppConfig, channel: str) -> bool {
+    get_channel_settings(cfg, channel).mention_sound ?? cfg.mention_sound
+}
+
+/// Effective stream-live sound setting for `channel` (per-channel override or global fallback).
+pub fn effective_live_sound(cfg: AppConfig, channel: str) -> bool {
+    get_channel_settings(cfg, channel).live_sound ?? cfg.live_sound
+}
+
+/// Effective clock timestamp display for `channel` (per-channel override or global fallback).
+pub fn effective_show_clock(cfg: AppConfig, channel: str) -> bool {
+    get_channel_settings(cfg, channel).show_clock ?? cfg.show_clock
+}
+
+/// Effective streamer-overlay hide-input mode for `channel` (per-channel override or global fallback).
+pub fn effective_hide_input(cfg: AppConfig, channel: str) -> bool {
+    get_channel_settings(cfg, channel).hide_input ?? cfg.hide_input
+}
+
+priv fn ensure_channel_settings_idx(mut cfg: AppConfig, channel: str) -> Option<u64> {
+    let norm = normalize_channel(channel)
+    if norm.is_empty() {
+        return .None
+    }
+    for i in 0..cfg.channel_settings.len() {
+        if normalize_channel(cfg.channel_settings[i].channel) == norm {
+            return .Some(i)
+        }
+    }
+    let idx = cfg.channel_settings.len()
+    cfg.channel_settings.push(ChannelSettings { channel: norm })
+    .Some(idx)
+}
+
+priv fn prune_channel_settings_if_empty(mut cfg: AppConfig, idx: u64) {
+    if idx >= cfg.channel_settings.len() {
+        return
+    }
+    let cs = cfg.channel_settings[idx]
+    if cs.mention_sound.is_none() && cs.live_sound.is_none() && cs.show_clock.is_none() && cs.hide_input.is_none() {
+        if (try cfg.channel_settings.remove(idx)) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Sets or clears the per-channel `mention_sound` override (pruning when all fields are `.None`).
+pub fn set_channel_mention_sound(mut cfg: AppConfig, channel: str, val: Option<bool>) {
+    let .Some(idx) = ensure_channel_settings_idx(mut cfg, channel) else { return }
+    cfg.channel_settings[idx].mention_sound = val
+    prune_channel_settings_if_empty(mut cfg, idx)
+}
+
+/// Sets or clears the per-channel `live_sound` override (pruning when all fields are `.None`).
+pub fn set_channel_live_sound(mut cfg: AppConfig, channel: str, val: Option<bool>) {
+    let .Some(idx) = ensure_channel_settings_idx(mut cfg, channel) else { return }
+    cfg.channel_settings[idx].live_sound = val
+    prune_channel_settings_if_empty(mut cfg, idx)
+}
+
+/// Sets or clears the per-channel `show_clock` override (pruning when all fields are `.None`).
+pub fn set_channel_show_clock(mut cfg: AppConfig, channel: str, val: Option<bool>) {
+    let .Some(idx) = ensure_channel_settings_idx(mut cfg, channel) else { return }
+    cfg.channel_settings[idx].show_clock = val
+    prune_channel_settings_if_empty(mut cfg, idx)
+}
+
+/// Sets or clears the per-channel `hide_input` override (pruning when all fields are `.None`).
+pub fn set_channel_hide_input(mut cfg: AppConfig, channel: str, val: Option<bool>) {
+    let .Some(idx) = ensure_channel_settings_idx(mut cfg, channel) else { return }
+    cfg.channel_settings[idx].hide_input = val
+    prune_channel_settings_if_empty(mut cfg, idx)
+}

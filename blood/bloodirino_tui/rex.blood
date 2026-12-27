@@ -318,6 +318,133 @@ pub fn rex_rename_current_window(label: str) needs { std.sys.Process } {
     }
 }
 
+priv fn rex_call_move_window(rex_block: str, window_id: str, before_id: Option<str>) -> bool needs { std.sys.Process } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("window_id", window_id)
+    if before_id is .Some(bid) && !bid.is_empty() {
+        w.field_str("before_window_id", bid)
+    }
+    w.end_object()
+    let payload = w.finish()
+    let cmd = std.sys.command("rex")
+    cmd.args = ["api", "call", "-s", rex_block.clone(), "session.move_window", payload]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+/// Moves the active Rex window (tab) one slot left (`move_left = true`) or right (`false`).
+pub fn rex_move_current_window(rex_block: str, move_left: bool) -> bool needs { std.sys.Process } {
+    if rex_block.is_empty() {
+        return false
+    }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["session", "inspect", "--json"]
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return false }
+    let .Ok(v) = try std.json.Value.parse(out.stdout) else { return false }
+    let active_id = match v.get_view("active_window_id") {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+    let .Some(wins) = v.get_view("windows") else { return false }
+    if !wins.is_array() || active_id.is_empty() || wins.len() <= 1 {
+        return false
+    }
+    let ids: Vec<str> = []
+    let cur_idx: Option<u64> = .None
+    for i in 0..wins.len() {
+        let .Some(wobj) = wins.at_view(i) else { continue }
+        let wid = match wobj.get_view("window_id") {
+            .Some(x) => x.as_str() ?? ""
+            .None => ""
+        }
+        if !wid.is_empty() {
+            if wid == active_id {
+                cur_idx = .Some(ids.len())
+            }
+            ids.push(wid)
+        }
+    }
+    let .Some(idx) = cur_idx else { return false }
+    if move_left {
+        if idx == 0 { return false }
+        return rex_call_move_window(rex_block, active_id, .Some(ids[idx - 1].clone()))
+    }
+    if idx + 1 >= ids.len() { return false }
+    if idx + 2 < ids.len() {
+        return rex_call_move_window(rex_block, active_id, .Some(ids[idx + 2].clone()))
+    }
+    rex_call_move_window(rex_block, active_id, .None)
+}
+
+priv fn rex_win_sort_key(label: str) -> (bool, str) {
+    let is_live = label.starts_with("• ")
+    let bare = if is_live { label[4..label.len()].clone() } else { label.clone() }
+    let clean = strip_mention_suffix(bare)
+    (is_live, bloodirino_core.ascii_lower_str(clean.trim()))
+}
+
+/// Resorts all Rex windows in the current session with live (`• `) tabs first, then A-Z.
+pub fn rex_sort_windows(rex_block: str) -> bool needs { std.sys.Process } {
+    if rex_block.is_empty() {
+        return false
+    }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["session", "inspect", "--json"]
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return false }
+    let .Ok(v) = try std.json.Value.parse(out.stdout) else { return false }
+    let .Some(wins) = v.get_view("windows") else { return false }
+    if !wins.is_array() || wins.len() <= 1 {
+        return false
+    }
+    let ids: Vec<str> = []
+    let keys: Vec<(bool, str)> = []
+    for i in 0..wins.len() {
+        let .Some(wobj) = wins.at_view(i) else { continue }
+        let wid = match wobj.get_view("window_id") {
+            .Some(x) => x.as_str() ?? ""
+            .None => ""
+        }
+        let lbl = match wobj.get_view("label") {
+            .Some(x) => x.as_str() ?? ""
+            .None => ""
+        }
+        if !wid.is_empty() {
+            ids.push(wid)
+            keys.push(rex_win_sort_key(lbl))
+        }
+    }
+    let n = ids.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            let (al, ak) = keys[i]
+            let (bl, bk) = keys[j]
+            let swap = if al != bl { bl } else { bk < ak }
+            if swap {
+                let ti = ids[i].clone()
+                ids[i] = ids[j].clone()
+                ids[j] = ti
+                let tk = keys[i].clone()
+                keys[i] = keys[j].clone()
+                keys[j] = tk
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let all_ok = true
+    for k in 0..n {
+        if !rex_call_move_window(rex_block, ids[k], .None) {
+            all_ok = false
+        }
+    }
+    all_ok
+}
+
 /// Opens a floating Rex hover layer inside the current window via `session.new_layer`.
 pub fn rex_open_floating_layer(
     rex_block: str,

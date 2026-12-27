@@ -14,8 +14,11 @@ pub struct CliArgs {
     pub layout: RexLayoutKind
     pub layout_explicit: bool
     pub no_sound: bool
+    pub hide_input: bool = false
+    pub no_clock: bool = false
     pub details_pane: Option<str>
     pub settings_pane: bool
+    pub settings_channel: str = ""
     pub usercard_pane: Option<str> = .None
     pub emotes_pane: Option<str> = .None
     pub emotes_target_block: str = ""
@@ -70,8 +73,16 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             out.internal_tabs = true
         } else if arg == "--no-sound" {
             out.no_sound = true
+        } else if arg == "--overlay" || arg == "--hide-input" {
+            out.hide_input = true
+        } else if arg == "--no-clock" {
+            out.no_clock = true
         } else if arg == "--settings-pane" {
             out.settings_pane = true
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                i += 1
+                out.settings_channel = bloodirino_core.normalize_channel(args[i])
+            }
         } else if arg == "--mentions-pane" {
             out.mentions_pane = true
         } else if arg == "--hud-pane" {
@@ -259,6 +270,8 @@ pub fn usage_text() -> str {
       --internal-tabs           Keep internal tab bar even when running inside Rex
       --layout KIND             Rex multi-channel layout: tabs|splits|vsplits|grid
       --no-sound                Disable mention chime sound
+      --overlay, --hide-input   Hide input bar for clean streamer overlay mode
+      --no-clock                Hide HH:MM message timestamps
       --kitty=auto|direct|unicode|off
                                 Kitty Graphics Protocol mode (default: auto)
     """
@@ -298,6 +311,8 @@ priv fn sync_tui_snapshot(
             reply_target: t.reply_target.clone(),
             stream_status: t.stream_status.clone(),
             live_event: t.live_event.clone(),
+            show_clock: bloodirino_core.effective_show_clock(app.config, t.channel),
+            hide_input: bloodirino_core.effective_hide_input(app.config, t.channel),
         })
     }
     // Keep `state.emotes` updated with every decoded emote that has a Kitty image ID.
@@ -448,6 +463,25 @@ priv fn handle_live_key_event(
                 }
                 return false
             }
+            if alt && (code == 105 || code == 73) {
+                if app.active_channel() is .Some(cur_ch) {
+                    let next_hide = !bloodirino_core.effective_hide_input(app.config, cur_ch)
+                    bloodirino_core.set_channel_hide_input(mut app.config, cur_ch, .Some(next_hide))
+                    if (try bloodirino_platform.save_config(app.config)) is .Err(e) {
+                        state.status_notice = "config save failed: $e"
+                    }
+                }
+                return false
+            }
+            if alt && (code == 91 || code == 93) {
+                let left = code == 91
+                if single_pane && !rex_block.is_empty() {
+                    let _ = rex_move_current_window(rex_block, left)
+                } else {
+                    let _ = app.move_tab(left)
+                }
+                return false
+            }
             if alt && code >= 49 && code <= 57 {
                 let _ = app.switch_tab((code - 49).to_u64())
                 return false
@@ -521,8 +555,16 @@ priv fn handle_live_key_event(
                             open_mentions_popup(rex_block, exe_path)
                             return false
                         }
-                        .HighlightAdd(_) | .HighlightRemove(_) | .IgnoreAdd(_) | .IgnoreRemove(_) => {
+                        .HighlightAdd(_) | .HighlightRemove(_) | .IgnoreAdd(_) | .IgnoreRemove(_) | .Clock { .. } | .HideInput { .. } | .ChannelSound { .. } => {
                             save_cfg = true
+                        }
+                        .MoveTab(move_left) if single_pane && !rex_block.is_empty() => {
+                            let _ = rex_move_current_window(rex_block, move_left)
+                            return false
+                        }
+                        .SortTabs if single_pane && !rex_block.is_empty() => {
+                            let _ = rex_sort_windows(rex_block)
+                            return false
                         }
                         .Join(ch) if single_pane && !rex_block.is_empty() => {
                             let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
@@ -552,7 +594,12 @@ priv fn handle_live_key_event(
                         }
                         .Settings => {
                             if !rex_block.is_empty() {
-                                let cmd: Vec<str> = [exe_path.clone(), "--settings-pane"]
+                                let cur_ch = app.active_channel() ?? ""
+                                let cmd: Vec<str> = if cur_ch.is_empty() {
+                                    [exe_path.clone(), "--settings-pane"]
+                                } else {
+                                    [exe_path.clone(), "--settings-pane", cur_ch]
+                                }
                                 let bounds: [str; 4] = ["0.14", "0.10", "0.72", "0.80"]
                                 let _ = rex_open_floating_layer(rex_block, "Bloodirino Settings", cmd.view_of(), bounds)
                             }
@@ -976,6 +1023,10 @@ priv fn run_live_tui_inner(
                         if (try bloodirino_platform.load_config()) is .Ok(reloaded) {
                             app.config.mention_sound = reloaded.mention_sound
                             app.config.live_sound = reloaded.live_sound
+                            app.config.show_clock = reloaded.show_clock
+                            app.config.hide_input = reloaded.hide_input
+                            app.config.channel_settings = reloaded.channel_settings
+                            app.config.startup_windows = reloaded.startup_windows
                             app.config.highlight_words = reloaded.highlight_words
                             app.config.ignored_users = reloaded.ignored_users
                             app.config.stream_player = reloaded.stream_player
@@ -1117,6 +1168,12 @@ pub fn main() -> u8 {
         if cli.no_sound {
             cfg.mention_sound = false
         }
+        if cli.hide_input {
+            cfg.hide_input = true
+        }
+        if cli.no_clock {
+            cfg.show_clock = false
+        }
 
         let rex_block_opt = std.sys.Env.var("REX_BLOCK")
         let in_rex = rex_block_opt.is_some()
@@ -1139,7 +1196,7 @@ pub fn main() -> u8 {
         }
         if cli.settings_pane {
             provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-                return run_settings_pane(rex_block, exe_path)
+                return run_settings_pane(rex_block, exe_path, cli.settings_channel)
             }
         }
         if cli.usercard_pane is .Some(up) {
@@ -1218,7 +1275,7 @@ pub fn main() -> u8 {
         }
 
         // First-class Rex dispatch: startup workspace, tabs, splits, or atomic grid layouts.
-        let use_single_pane = cli.pane || (in_rex && !cli.internal_tabs)
+        let use_single_pane = cli.pane || cli.hide_input || (in_rex && !cli.internal_tabs)
         if in_rex && !cli.internal_tabs && !cli.pane && cli.channels.is_empty() && !cli.layout_explicit && !cfg.startup_windows.is_empty() {
             let ok = rex_launch_startup_windows(rex_block, exe_path, cfg.startup_windows.view_of(), kitty_flag, !cfg.mention_sound)
             return if ok { 0 } else { 1 }

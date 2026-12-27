@@ -35,6 +35,11 @@ pub enum SlashCommand {
     UserCard(str)
     EmotePicker(str)
     Mentions
+    Clock { scope_global: bool, value: Option<bool>, toggle: bool }
+    HideInput { scope_global: bool, value: Option<bool>, toggle: bool }
+    ChannelSound { kind: str, value: Option<bool> }
+    MoveTab(bool)
+    SortTabs
     Help
     Quit
     Unknown(str)
@@ -310,6 +315,82 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
     }
     if cmd == "mentions" {
         return .Mentions
+    }
+    if cmd == "clock" {
+        let low = ascii_lower_str(rest)
+        if low.is_empty() {
+            return .Clock { scope_global: false, value: .None, toggle: true }
+        }
+        if low == "on" || low == "true" {
+            return .Clock { scope_global: false, value: .Some(true), toggle: false }
+        }
+        if low == "off" || low == "false" {
+            return .Clock { scope_global: false, value: .Some(false), toggle: false }
+        }
+        if low == "inherit" || low == "default" {
+            return .Clock { scope_global: false, value: .None, toggle: false }
+        }
+        if low == "global on" || low == "global true" {
+            return .Clock { scope_global: true, value: .Some(true), toggle: false }
+        }
+        if low == "global off" || low == "global false" {
+            return .Clock { scope_global: true, value: .Some(false), toggle: false }
+        }
+        return .Unknown("usage: /clock [on|off|inherit | global on|off]")
+    }
+    if cmd == "overlay" || cmd == "hideinput" || cmd == "input" {
+        let low = ascii_lower_str(rest)
+        if low.is_empty() {
+            return .HideInput { scope_global: false, value: .None, toggle: true }
+        }
+        if low == "on" || low == "hide" || low == "true" {
+            return .HideInput { scope_global: false, value: .Some(true), toggle: false }
+        }
+        if low == "off" || low == "show" || low == "false" {
+            return .HideInput { scope_global: false, value: .Some(false), toggle: false }
+        }
+        if low == "inherit" || low == "default" {
+            return .HideInput { scope_global: false, value: .None, toggle: false }
+        }
+        if low == "global on" || low == "global hide" || low == "global true" {
+            return .HideInput { scope_global: true, value: .Some(true), toggle: false }
+        }
+        if low == "global off" || low == "global show" || low == "global false" {
+            return .HideInput { scope_global: true, value: .Some(false), toggle: false }
+        }
+        return .Unknown("usage: /overlay [on|off|inherit | global on|off]")
+    }
+    if cmd == "chsound" {
+        if try { std.text.split_once(rest, " ")? } is .Ok(pair) {
+            let kind = ascii_lower_str(pair.before.trim())
+            let vs = ascii_lower_str(pair.after.trim())
+            if kind != "mention" && kind != "live" {
+                return .Unknown("usage: /chsound <mention|live> <on|off|inherit>")
+            }
+            if vs == "on" || vs == "true" {
+                return .ChannelSound { kind, value: .Some(true) }
+            }
+            if vs == "off" || vs == "false" {
+                return .ChannelSound { kind, value: .Some(false) }
+            }
+            if vs == "inherit" || vs == "default" {
+                return .ChannelSound { kind, value: .None }
+            }
+        }
+        return .Unknown("usage: /chsound <mention|live> <on|off|inherit>")
+    }
+    if cmd == "move" {
+        let low = ascii_lower_str(rest)
+        if low == "left" || low == "l" {
+            return .MoveTab(true)
+        }
+        if low == "right" || low == "r" {
+            return .MoveTab(false)
+        }
+        return .Unknown("usage: /move <left|right>")
+    }
+    if cmd == "sort" {
+        return .SortTabs
     }
     if cmd == "help" {
         return .Help

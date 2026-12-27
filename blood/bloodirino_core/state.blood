@@ -150,6 +150,66 @@ pub fn AppState.prev_tab(mut s: AppState) {
     clear_active_unread(mut s)
 }
 
+/// Moves the active tab one slot left (`move_left = true`) or right (`false`), keeping focus on it.
+pub fn AppState.move_tab(mut s: AppState, move_left: bool) -> bool {
+    let n = s.tabs.len()
+    if n <= 1 || s.active_idx >= n {
+        return false
+    }
+    let idx = s.active_idx
+    if move_left {
+        if idx == 0 { return false }
+        let tmp = s.tabs[idx - 1].clone()
+        s.tabs[idx - 1] = s.tabs[idx].clone()
+        s.tabs[idx] = move tmp
+        s.active_idx = idx - 1
+        return true
+    }
+    if idx + 1 >= n { return false }
+    let tmp = s.tabs[idx + 1].clone()
+    s.tabs[idx + 1] = s.tabs[idx].clone()
+    s.tabs[idx] = move tmp
+    s.active_idx = idx + 1
+    true
+}
+
+/// Resorts open tabs with live channels first, then alphabetically, preserving the active tab.
+pub fn AppState.sort_tabs(mut s: AppState) {
+    let n = s.tabs.len()
+    if n <= 1 {
+        return
+    }
+    let active_ch = if s.active_idx < n { s.tabs[s.active_idx].channel.clone() } else { "" }
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            let a_live = s.tabs[i].stream_status.is_live
+            let b_live = s.tabs[j].stream_status.is_live
+            let swap = if a_live != b_live {
+                b_live
+            } else {
+                ascii_lower_str(s.tabs[j].channel) < ascii_lower_str(s.tabs[i].channel)
+            }
+            if swap {
+                let tmp = s.tabs[i].clone()
+                s.tabs[i] = s.tabs[j].clone()
+                s.tabs[j] = move tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !active_ch.is_empty() {
+        for k in 0..s.tabs.len() {
+            if s.tabs[k].channel == active_ch {
+                s.active_idx = k
+                break
+            }
+        }
+    }
+}
+
 /// Borrows the currently active tab, if any tabs are open.
 pub fn AppState.active_tab(s: AppState) -> Option<view TabState> {
     if s.tabs.is_empty() || s.active_idx >= s.tabs.len() {
@@ -355,7 +415,7 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
                 }
                 let sys_msg = make_system_message(norm, "• $norm just went LIVE!$detail")
                 push_message_to_tab(mut s, idx, move sys_msg)
-                if s.config.live_sound {
+                if effective_live_sound(s.config, norm) {
                     cmds.push(.PlayLiveSound)
                 }
             }
@@ -413,7 +473,7 @@ pub fn AppState.apply_event(mut s: AppState, move ev: BackendEvent) -> Vec<Backe
             }
             queue_missing_emotes(mut s, segments, mut cmds)
             queue_missing_badges(mut s, norm, msg.badges.view_of(), mut cmds)
-            if is_mention && s.config.mention_sound {
+            if is_mention && effective_mention_sound(s.config, norm) {
                 cmds.push(.PlayMentionSound)
             }
             let final_msg = ChatMessage {
@@ -787,11 +847,76 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                     }
                 }
             }
+            .Clock { scope_global, value, toggle } => {
+                if scope_global {
+                    let nv = value ?? !s.config.show_clock
+                    s.config.show_clock = nv
+                    push_active_notice(mut s, "global clock: ${if nv { "on" } else { "off" }}")
+                } else if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    let nv_opt: Option<bool> = if toggle {
+                        .Some(!effective_show_clock(s.config, ch))
+                    } else {
+                        value
+                    }
+                    set_channel_show_clock(mut s.config, ch, nv_opt)
+                    let label = match nv_opt {
+                        .Some(true) => "on"
+                        .Some(false) => "off"
+                        .None => "inherit"
+                    }
+                    push_active_notice(mut s, "clock for #$ch: $label")
+                }
+            }
+            .HideInput { scope_global, value, toggle } => {
+                if scope_global {
+                    let nv = value ?? !s.config.hide_input
+                    s.config.hide_input = nv
+                    push_active_notice(mut s, "global hide input (overlay): ${if nv { "on" } else { "off" }}")
+                } else if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    let nv_opt: Option<bool> = if toggle {
+                        .Some(!effective_hide_input(s.config, ch))
+                    } else {
+                        value
+                    }
+                    set_channel_hide_input(mut s.config, ch, nv_opt)
+                    let label = match nv_opt {
+                        .Some(true) => "hidden (overlay mode — Alt+I to show)"
+                        .Some(false) => "visible"
+                        .None => "inherit"
+                    }
+                    push_active_notice(mut s, "input bar for #$ch: $label")
+                }
+            }
+            .ChannelSound { kind, value } => {
+                if s.active_tab() is .Some(tab) {
+                    let ch = tab.channel.clone()
+                    if kind == "mention" {
+                        set_channel_mention_sound(mut s.config, ch, value)
+                    } else {
+                        set_channel_live_sound(mut s.config, ch, value)
+                    }
+                    let label = match value {
+                        .Some(true) => "on"
+                        .Some(false) => "off"
+                        .None => "inherit"
+                    }
+                    push_active_notice(mut s, "$kind sound for #$ch: $label")
+                }
+            }
+            .MoveTab(move_left) => {
+                let _ = s.move_tab(move_left)
+            }
+            .SortTabs => {
+                s.sort_tabs()
+                push_active_notice(mut s, "tabs sorted (live first, then A-Z)")
+            }
             .Search(_) | .Watch(_) | .OpenLink | .UserCard(_) | .EmotePicker(_) | .Mentions => {}
             .Help => {
                 push_active_notice(
                     mut s,
-                    "commands: /details, /settings, /user <name>, /emotes [filter], /mentions, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /search [query], /highlight <word>, /unhighlight <word>, /ignore <user>, /unignore <user>, /timeout <user> [s] [reason], /ban <user> [reason], /unban <user>, /delete [id], /watch [chan], /open, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
+                    "commands: /details, /settings, /clock [on|off|inherit|global on|off], /overlay [on|off|inherit|global on|off], /chsound <mention|live> <on|off|inherit>, /move <left|right>, /sort, /user <name>, /emotes [filter], /mentions, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /search [query], /highlight <word>, /ignore <user>, /timeout <user> [s] [reason], /ban <user> [reason], /unban <user>, /delete [id], /watch [chan], /open, /tab <n>, /login, /logout, /clear, /kitty <mode>, /sound <on|off|test>, /help, /quit",
                 )
             }
             .Quit => {

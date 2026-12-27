@@ -34,6 +34,8 @@ pub struct TuiChannelTab {
     pub reply_target: Option<bloodirino_core.ReplyInfo> = .None
     pub stream_status: bloodirino_core.StreamStatus = bloodirino_core.StreamStatus {}
     pub live_event: Option<bloodirino_core.ChannelLiveEvent> = .None
+    pub show_clock: bool = true
+    pub hide_input: bool = false
 }
 
 /// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
@@ -698,6 +700,17 @@ pub fn wrap_message_lines(
     emotes: Map<str, TuiEmoteInfo>,
     kitty_mode: bloodirino_core.KittyMode,
 ) -> Vec<WrappedLine> {
+    wrap_message_lines_opts(msg, max_cols, emotes, kitty_mode, true)
+}
+
+/// Word-wraps one `ChatMessage` with optional `HH:MM` clock prefix toggle.
+pub fn wrap_message_lines_opts(
+    msg: bloodirino_core.ChatMessage,
+    max_cols: u64,
+    emotes: Map<str, TuiEmoteInfo>,
+    kitty_mode: bloodirino_core.KittyMode,
+    show_clock: bool,
+) -> Vec<WrappedLine> {
     let eff_max = if max_cols < 16 { 16 } else { max_cols }
     let lines: Vec<WrappedLine> = []
 
@@ -727,8 +740,10 @@ pub fn wrap_message_lines(
     let cur = new_wrapped_line()
 
     let ts_fg = tui.Color.rgb(120, 120, 134)
-    let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
-    push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false)
+    if show_clock {
+        let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
+        push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false)
+    }
 
     let mention_bg = if msg.is_highlight {
         tui.Color.rgb(56, 46, 20)
@@ -1019,8 +1034,11 @@ pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
     let show_reply = state.tabs[state.active_tab].reply_target.is_some()
     let show_search = state.search_mode || !state.search_query.is_empty()
     let show_event = state.tabs[state.active_tab].live_event.is_some()
+    let show_clock = state.tabs[state.active_tab].show_clock
+    let show_input = !state.tabs[state.active_tab].hide_input
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
-    let chrome_rows: u64 = tab_rows + 1 + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let input_rows: u64 = if show_input { 1 } else { 0 }
+    let chrome_rows: u64 = tab_rows + input_rows + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let total_lines: u64 = 0
@@ -1030,7 +1048,11 @@ pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
         if has_filter && !bloodirino_core.message_matches_search(msgs[i], state.search_query) {
             continue
         }
-        total_lines += wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
+        total_lines += if show_clock {
+            wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
+        } else {
+            wrap_message_lines_opts(msgs[i], wrap_cols, state.emotes, state.kitty_mode, false).len()
+        }
     }
     if total_lines > chat_height { total_lines - chat_height } else { 0 }
 }
@@ -1071,10 +1093,13 @@ pub fn render_tui(
         .None
     }
     let show_event = active_event_opt.is_some()
+    let show_clock = if has_active { state.tabs[state.active_tab].show_clock } else { true }
+    let show_input = if has_active { !state.tabs[state.active_tab].hide_input } else { true }
     let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
+    let input_rows: u64 = if show_input { 1 } else { 0 }
     let chat_top_row: u64 = 1 + tab_rows + (if show_event { 1 } else { 0 })
     let show_search = state.search_mode || !state.search_query.is_empty()
-    let chrome_rows: u64 = tab_rows + 1 + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let chrome_rows: u64 = tab_rows + input_rows + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
     let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
     let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
     let reply_sel_bg = tui.Color.rgb(40, 34, 60)
@@ -1091,7 +1116,11 @@ pub fn render_tui(
             }
             let is_sel = !active_reply_id.is_empty() && m.id == active_reply_id
             let clickable = !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice)
-            let wrapped = wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
+            let wrapped = if show_clock {
+                wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
+            } else {
+                wrap_message_lines_opts(m, wrap_cols, state.emotes, state.kitty_mode, false)
+            }
             for j in 0..wrapped.len() {
                 let wl = wrapped[j].clone()
                 wl.msg_index = if clickable { .Some(i) } else { .None }
@@ -1371,69 +1400,71 @@ pub fn render_tui(
         v.end(move sg)
     }
 
-    // 4. Input Bar (with live online dot in front of #channel and viewer count on the right)
-    let chan_label = if has_active { "#${state.tabs[state.active_tab].name}" } else { "#-" }
-    let (ind_dot, ind_col, right_text, right_col) = if has_active {
-        let tab = state.tabs[state.active_tab]
-        if tab.stream_status.is_live {
-            (
-                "● ",
-                tui.Color.rgb(235, 4, 0),
-                "◉ ${format_viewer_count(tab.stream_status.viewer_count)}",
-                tui.Color.rgb(235, 105, 105),
-            )
-        } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
-            ("◐ ", tui.Color.rgb(255, 196, 0), "offline", tui.Color.rgb(100, 100, 114))
+    // 4. Input Bar (hidden in streamer overlay mode)
+    if show_input {
+        let chan_label = if has_active { "#${state.tabs[state.active_tab].name}" } else { "#-" }
+        let (ind_dot, ind_col, right_text, right_col) = if has_active {
+            let tab = state.tabs[state.active_tab]
+            if tab.stream_status.is_live {
+                (
+                    "● ",
+                    tui.Color.rgb(235, 4, 0),
+                    "◉ ${format_viewer_count(tab.stream_status.viewer_count)}",
+                    tui.Color.rgb(235, 105, 105),
+                )
+            } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
+                ("◐ ", tui.Color.rgb(255, 196, 0), "offline", tui.Color.rgb(100, 100, 114))
+            } else {
+                ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
+            }
         } else {
             ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
         }
-    } else {
-        ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
-    }
-    let input_g = v.open_row_keyed("input_bar", tui.Box {
-        background: input_bg,
-        width: .Fill,
-        height: .Fixed { cells: 1 },
-        justify: .SpaceBetween,
-        padding: tui.Insets { left: 1, right: 1 },
-    })
-    v.rich(tui.TextOptions { background: input_bg }) { mut v =>
-        v.span(ind_dot, tui.Style {
-            foreground: ind_col,
+        let input_g = v.open_row_keyed("input_bar", tui.Box {
             background: input_bg,
-            bold: true,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            justify: .SpaceBetween,
+            padding: tui.Insets { left: 1, right: 1 },
         })
-        v.span("$chan_label > ", tui.Style {
-            foreground: tui.Color.rgb(145, 70, 255),
-            background: input_bg,
-            bold: true,
-        })
-        let cur = clamp_cursor(state.input_buf, state.input_cursor)
-        let buf_before = state.input_buf[0..cur]
-        let buf_after = state.input_buf[cur..state.input_buf.len()]
-        v.span(buf_before, tui.Style {
-            foreground: tui.Color.rgb(240, 240, 248),
-            background: input_bg,
-        })
-        if !state.search_mode {
-            v.span("▏", tui.Style {
-                foreground: tui.Color.rgb(190, 140, 255),
+        v.rich(tui.TextOptions { background: input_bg }) { mut v =>
+            v.span(ind_dot, tui.Style {
+                foreground: ind_col,
                 background: input_bg,
                 bold: true,
             })
-        }
-        if !buf_after.is_empty() {
-            v.span(buf_after, tui.Style {
+            v.span("$chan_label > ", tui.Style {
+                foreground: tui.Color.rgb(145, 70, 255),
+                background: input_bg,
+                bold: true,
+            })
+            let cur = clamp_cursor(state.input_buf, state.input_cursor)
+            let buf_before = state.input_buf[0..cur]
+            let buf_after = state.input_buf[cur..state.input_buf.len()]
+            v.span(buf_before, tui.Style {
                 foreground: tui.Color.rgb(240, 240, 248),
                 background: input_bg,
             })
+            if !state.search_mode {
+                v.span("▏", tui.Style {
+                    foreground: tui.Color.rgb(190, 140, 255),
+                    background: input_bg,
+                    bold: true,
+                })
+            }
+            if !buf_after.is_empty() {
+                v.span(buf_after, tui.Style {
+                    foreground: tui.Color.rgb(240, 240, 248),
+                    background: input_bg,
+                })
+            }
         }
+        v.text(right_text, tui.TextOptions {
+            foreground: right_col,
+            background: input_bg,
+        })
+        v.end(move input_g)
     }
-    v.text(right_text, tui.TextOptions {
-        foreground: right_col,
-        background: input_bg,
-    })
-    v.end(move input_g)
 
     v.end(move root)
     placements

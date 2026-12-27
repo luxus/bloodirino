@@ -313,6 +313,7 @@ pub enum SettingsEditMode {
     None
     AddChannelToTab(u64)
     NewTabChannel
+    AddChannelOverride
 }
 
 /// State for the interactive `/settings` pane.
@@ -323,6 +324,48 @@ pub struct SettingsState {
     pub input_buf: str = ""
     pub status_msg: str = "Changes save to config.json"
     pub dirty: bool = false
+    pub channels_list: Vec<str> = []
+}
+
+priv fn collect_settings_channels(cfg: bloodirino_core.AppConfig, active_channel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let norm_act = bloodirino_core.normalize_channel(active_channel)
+    if !norm_act.is_empty() && seen.insert(norm_act.clone()) {
+        out.push(norm_act)
+    }
+    for i in 0..cfg.channels.len() {
+        let c = bloodirino_core.normalize_channel(cfg.channels[i])
+        if !c.is_empty() && seen.insert(c.clone()) { out.push(c) }
+    }
+    for i in 0..cfg.startup_windows.len() {
+        let w = cfg.startup_windows[i]
+        for j in 0..w.channels.len() {
+            let c = bloodirino_core.normalize_channel(w.channels[j])
+            if !c.is_empty() && seen.insert(c.clone()) { out.push(c) }
+        }
+    }
+    for i in 0..cfg.channel_settings.len() {
+        let c = bloodirino_core.normalize_channel(cfg.channel_settings[i].channel)
+        if !c.is_empty() && seen.insert(c.clone()) { out.push(c) }
+    }
+    out
+}
+
+priv fn next_opt_bool(v: Option<bool>) -> Option<bool> {
+    match v {
+        .None => .Some(true)
+        .Some(true) => .Some(false)
+        .Some(false) => .None
+    }
+}
+
+priv fn opt_bool_label(v: Option<bool>, true_lbl: str, false_lbl: str) -> str {
+    match v {
+        .None => "inherit"
+        .Some(true) => true_lbl.clone()
+        .Some(false) => false_lbl.clone()
+    }
 }
 
 priv fn next_kitty_mode(m: bloodirino_core.KittyMode) -> bloodirino_core.KittyMode {
@@ -391,20 +434,34 @@ pub fn render_settings_view(st: SettingsState, in_rex: bool, mut v: tui.View<UiM
 
     let r2_bg = if st.selected_row == 2 { sel_bg } else { bg }
     let r2_pre = if st.selected_row == 2 { "> " } else { "  " }
-    v.text("${r2_pre}Kitty Graphics:    <${bloodirino_kitty.kitty_mode_label(st.cfg.kitty_mode)}>", tui.TextOptions {
-        foreground: tui.Color.rgb(255, 196, 90),
+    v.text("${r2_pre}Show Clock:        ${if st.cfg.show_clock { "[ON]" } else { "[OFF]" }}", tui.TextOptions {
+        foreground: if st.cfg.show_clock { tui.Color.rgb(145, 230, 155) } else { tui.Color.rgb(200, 140, 140) },
         background: r2_bg,
     })
 
     let r3_bg = if st.selected_row == 3 { sel_bg } else { bg }
     let r3_pre = if st.selected_row == 3 { "> " } else { "  " }
-    v.text("${r3_pre}Default Layout:    <${st.cfg.startup_layout}>", tui.TextOptions {
-        foreground: tui.Color.rgb(165, 210, 255),
+    v.text("${r3_pre}Hide Input (OBS):  ${if st.cfg.hide_input { "[ON]" } else { "[OFF]" }}", tui.TextOptions {
+        foreground: if st.cfg.hide_input { tui.Color.rgb(255, 210, 90) } else { tui.Color.rgb(175, 180, 200) },
         background: r3_bg,
     })
 
+    let r4_bg = if st.selected_row == 4 { sel_bg } else { bg }
+    let r4_pre = if st.selected_row == 4 { "> " } else { "  " }
+    v.text("${r4_pre}Kitty Graphics:    <${bloodirino_kitty.kitty_mode_label(st.cfg.kitty_mode)}>", tui.TextOptions {
+        foreground: tui.Color.rgb(255, 196, 90),
+        background: r4_bg,
+    })
+
+    let r5_bg = if st.selected_row == 5 { sel_bg } else { bg }
+    let r5_pre = if st.selected_row == 5 { "> " } else { "  " }
+    v.text("${r5_pre}Default Layout:    <${st.cfg.startup_layout}>", tui.TextOptions {
+        foreground: tui.Color.rgb(165, 210, 255),
+        background: r5_bg,
+    })
+
     v.text("", tui.TextOptions { background: bg })
-    v.text("Startup Tabs & Splits (auto-opened in Rex):", tui.TextOptions {
+    v.text("Startup Tabs & Splits (auto-opened in Rex — [/] reorder, r:sort):", tui.TextOptions {
         foreground: tui.Color.rgb(190, 155, 255),
         background: bg,
         bold: true,
@@ -418,7 +475,7 @@ pub fn render_settings_view(st: SettingsState, in_rex: bool, mut v: tui.View<UiM
     } else {
         for i in 0..st.cfg.startup_windows.len() {
             let win = st.cfg.startup_windows[i]
-            let row_idx = 4 + i
+            let row_idx = 6 + i
             let rbg = if st.selected_row == row_idx { sel_bg } else { bg }
             let pre = if st.selected_row == row_idx { "> " } else { "  " }
             let label = format_rex_window_label(win.channels.view_of(), 0)
@@ -429,10 +486,42 @@ pub fn render_settings_view(st: SettingsState, in_rex: bool, mut v: tui.View<UiM
         }
     }
 
+    v.text("", tui.TextOptions { background: bg })
+    v.text("Per-Channel Overrides (1/m:mention  2/v:live  3/t:clock  4/i:input  c:add):", tui.TextOptions {
+        foreground: tui.Color.rgb(190, 155, 255),
+        background: bg,
+        bold: true,
+    })
+    let ch_base = 6 + st.cfg.startup_windows.len()
+    if st.channels_list.is_empty() {
+        v.text("  (press 'c' to add a channel override)", tui.TextOptions {
+            foreground: tui.Color.rgb(135, 135, 155),
+            background: bg,
+            italic: true,
+        })
+    } else {
+        for i in 0..st.channels_list.len() {
+            let ch = st.channels_list[i]
+            let cs = bloodirino_core.get_channel_settings(st.cfg, ch)
+            let row_idx = ch_base + i
+            let rbg = if st.selected_row == row_idx { sel_bg } else { bg }
+            let pre = if st.selected_row == row_idx { "> " } else { "  " }
+            let m_lbl = opt_bool_label(cs.mention_sound, "ON", "OFF")
+            let l_lbl = opt_bool_label(cs.live_sound, "ON", "OFF")
+            let t_lbl = opt_bool_label(cs.show_clock, "ON", "OFF")
+            let i_lbl = opt_bool_label(cs.hide_input, "HIDE", "SHOW")
+            v.text("${pre}#$ch  mention:[$m_lbl]  live:[$l_lbl]  clock:[$t_lbl]  input:[$i_lbl]", tui.TextOptions {
+                foreground: tui.Color.rgb(225, 225, 242),
+                background: rbg,
+            })
+        }
+    }
+
     if st.edit_mode != .None {
         let prompt = match st.edit_mode {
             .AddChannelToTab(idx) => "Add channel(s) to Tab ${idx + 1} (comma-separated): "
             .NewTabChannel => "New tab channel(s) (e.g. xqc,cutedog_): "
+            .AddChannelOverride => "Add channel for per-channel settings: "
             .None => ""
         }
         v.text("$prompt${st.input_buf}▏", tui.TextOptions {
@@ -448,7 +537,7 @@ pub fn render_settings_view(st: SettingsState, in_rex: bool, mut v: tui.View<UiM
     }
 
     let launch_hint = if in_rex { "  o:open in Rex" } else { "" }
-    v.text("Up/Dn:select  Enter/Space:change  n:new tab  a:add chan  l:layout  d:del  s:save$launch_hint  Esc/q:close", tui.TextOptions {
+    v.text("Up/Dn:sel  Space:toggle  [/]:move  r:sort  n:tab  a:add  d:del  1-4:ch opt  c:ch  s:save$launch_hint  Esc/q:close", tui.TextOptions {
         foreground: tui.Color.rgb(150, 150, 170),
         background: bg,
     })
@@ -485,7 +574,7 @@ priv fn split_channels_csv(raw: str) -> Vec<str> {
 }
 
 /// Runs the interactive floating `--settings-pane` TUI.
-pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
+pub fn run_settings_pane(rex_block: str, exe_path: str, active_channel: str) -> u8
     needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cfg = match (try bloodirino_platform.load_config()) {
         .Ok(c) => c
@@ -497,7 +586,8 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
             channels: cfg.channels.clone(),
         })
     }
-    let st = SettingsState { cfg }
+    let ch_list = collect_settings_channels(cfg, active_channel)
+    let st = SettingsState { cfg, channels_list: ch_list }
     let in_rex = !rex_block.is_empty()
     let caps = terminal.caps_from_env()
     let rcfg = tui.RunConfig {}
@@ -559,7 +649,7 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                                     .NewTabChannel => {
                                         let lay = if chans.len() > 1 { "splits" } else { "tabs" }
                                         st.cfg.startup_windows.push(bloodirino_core.StartupWindow { layout: lay, channels: chans })
-                                        st.selected_row = 3 + st.cfg.startup_windows.len()
+                                        st.selected_row = 5 + st.cfg.startup_windows.len()
                                         st.dirty = true
                                         st.status_msg = "Added startup tab"
                                     }
@@ -575,9 +665,22 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                                             st.status_msg = "Added channel(s)"
                                         }
                                     }
+                                    .AddChannelOverride => {
+                                        let ch_add = chans[0].clone()
+                                        let exists = false
+                                        for ci in 0..st.channels_list.len() {
+                                            if st.channels_list[ci] == ch_add { exists = true }
+                                        }
+                                        if !exists {
+                                            st.channels_list.push(ch_add.clone())
+                                        }
+                                        st.selected_row = 6 + st.cfg.startup_windows.len() + st.channels_list.len() - 1
+                                        st.status_msg = "Selected #$ch_add — press 1-4 to override"
+                                    }
                                     .None => {}
                                 }
                                 sync_flat_channels_from_windows(mut st.cfg)
+                                st.channels_list = collect_settings_channels(st.cfg, active_channel)
                             }
                             st.edit_mode = .None
                             st.input_buf = ""
@@ -587,7 +690,10 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                         rt.mark_dirty()
                         continue
                     }
-                    let total_rows = 4 + st.cfg.startup_windows.len()
+                    let tab_base: u64 = 6
+                    let ch_base: u64 = tab_base + st.cfg.startup_windows.len()
+                    let total_rows: u64 = ch_base + st.channels_list.len()
+                    let shift = (mods & terminal.MOD_SHIFT) != 0
                     if code == terminal.KEY_ESCAPE || code == 113 || code == 81 {
                         if st.dirty {
                             if (try bloodirino_platform.save_config(st.cfg)) is .Err(err) {
@@ -598,6 +704,78 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                         }
                         quit = true
                         break
+                    } else if shift && code == terminal.KEY_UP {
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
+                            if idx > 0 {
+                                let tmp = st.cfg.startup_windows[idx - 1].clone()
+                                st.cfg.startup_windows[idx - 1] = st.cfg.startup_windows[idx].clone()
+                                st.cfg.startup_windows[idx] = move tmp
+                                st.selected_row -= 1
+                                sync_flat_channels_from_windows(mut st.cfg)
+                                st.dirty = true
+                                st.status_msg = "Moved startup tab up"
+                            }
+                        }
+                    } else if shift && code == terminal.KEY_DOWN {
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
+                            if idx + 1 < st.cfg.startup_windows.len() {
+                                let tmp = st.cfg.startup_windows[idx + 1].clone()
+                                st.cfg.startup_windows[idx + 1] = st.cfg.startup_windows[idx].clone()
+                                st.cfg.startup_windows[idx] = move tmp
+                                st.selected_row += 1
+                                sync_flat_channels_from_windows(mut st.cfg)
+                                st.dirty = true
+                                st.status_msg = "Moved startup tab down"
+                            }
+                        }
+                    } else if code == 91 {
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
+                            if idx > 0 {
+                                let tmp = st.cfg.startup_windows[idx - 1].clone()
+                                st.cfg.startup_windows[idx - 1] = st.cfg.startup_windows[idx].clone()
+                                st.cfg.startup_windows[idx] = move tmp
+                                st.selected_row -= 1
+                                sync_flat_channels_from_windows(mut st.cfg)
+                                st.dirty = true
+                                st.status_msg = "Moved startup tab up"
+                            }
+                        }
+                    } else if code == 93 {
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
+                            if idx + 1 < st.cfg.startup_windows.len() {
+                                let tmp = st.cfg.startup_windows[idx + 1].clone()
+                                st.cfg.startup_windows[idx + 1] = st.cfg.startup_windows[idx].clone()
+                                st.cfg.startup_windows[idx] = move tmp
+                                st.selected_row += 1
+                                sync_flat_channels_from_windows(mut st.cfg)
+                                st.dirty = true
+                                st.status_msg = "Moved startup tab down"
+                            }
+                        }
+                    } else if code == 114 || code == 82 {
+                        let wn = st.cfg.startup_windows.len()
+                        let wi: u64 = 0
+                        while wi < wn {
+                            let wj: u64 = wi + 1
+                            while wj < wn {
+                                let ka = if st.cfg.startup_windows[wi].channels.is_empty() { "" } else { bloodirino_core.ascii_lower_str(st.cfg.startup_windows[wi].channels[0]) }
+                                let kb = if st.cfg.startup_windows[wj].channels.is_empty() { "" } else { bloodirino_core.ascii_lower_str(st.cfg.startup_windows[wj].channels[0]) }
+                                if kb < ka {
+                                    let tmp = st.cfg.startup_windows[wi].clone()
+                                    st.cfg.startup_windows[wi] = st.cfg.startup_windows[wj].clone()
+                                    st.cfg.startup_windows[wj] = move tmp
+                                }
+                                wj += 1
+                            }
+                            wi += 1
+                        }
+                        sync_flat_channels_from_windows(mut st.cfg)
+                        st.dirty = true
+                        st.status_msg = "Sorted startup tabs A-Z"
                     } else if code == terminal.KEY_UP || code == 107 {
                         if st.selected_row > 0 { st.selected_row -= 1 }
                     } else if code == terminal.KEY_DOWN || code == 106 {
@@ -610,19 +788,52 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                             st.cfg.live_sound = !st.cfg.live_sound
                             st.dirty = true
                         } else if st.selected_row == 2 {
-                            st.cfg.kitty_mode = next_kitty_mode(st.cfg.kitty_mode)
+                            st.cfg.show_clock = !st.cfg.show_clock
                             st.dirty = true
                         } else if st.selected_row == 3 {
+                            st.cfg.hide_input = !st.cfg.hide_input
+                            st.dirty = true
+                        } else if st.selected_row == 4 {
+                            st.cfg.kitty_mode = next_kitty_mode(st.cfg.kitty_mode)
+                            st.dirty = true
+                        } else if st.selected_row == 5 {
                             st.cfg.startup_layout = next_layout_str(st.cfg.startup_layout)
                             st.dirty = true
-                        } else if st.selected_row >= 4 && (st.selected_row - 4) < st.cfg.startup_windows.len() {
-                            let idx = st.selected_row - 4
+                        } else if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
                             st.cfg.startup_windows[idx].layout = next_layout_str(st.cfg.startup_windows[idx].layout)
                             st.dirty = true
                         }
+                    } else if (code == 49 || code == 109 || code == 77) && st.selected_row >= ch_base && (st.selected_row - ch_base) < st.channels_list.len() {
+                        let ch = st.channels_list[st.selected_row - ch_base].clone()
+                        let cur = bloodirino_core.get_channel_settings(st.cfg, ch).mention_sound
+                        bloodirino_core.set_channel_mention_sound(mut st.cfg, ch, next_opt_bool(cur))
+                        st.dirty = true
+                        st.status_msg = "Updated mention sound for #$ch"
+                    } else if (code == 50 || code == 118 || code == 86) && st.selected_row >= ch_base && (st.selected_row - ch_base) < st.channels_list.len() {
+                        let ch = st.channels_list[st.selected_row - ch_base].clone()
+                        let cur = bloodirino_core.get_channel_settings(st.cfg, ch).live_sound
+                        bloodirino_core.set_channel_live_sound(mut st.cfg, ch, next_opt_bool(cur))
+                        st.dirty = true
+                        st.status_msg = "Updated live sound for #$ch"
+                    } else if (code == 51 || code == 116 || code == 84) && st.selected_row >= ch_base && (st.selected_row - ch_base) < st.channels_list.len() {
+                        let ch = st.channels_list[st.selected_row - ch_base].clone()
+                        let cur = bloodirino_core.get_channel_settings(st.cfg, ch).show_clock
+                        bloodirino_core.set_channel_show_clock(mut st.cfg, ch, next_opt_bool(cur))
+                        st.dirty = true
+                        st.status_msg = "Updated clock for #$ch"
+                    } else if (code == 52 || code == 105 || code == 73) && st.selected_row >= ch_base && (st.selected_row - ch_base) < st.channels_list.len() {
+                        let ch = st.channels_list[st.selected_row - ch_base].clone()
+                        let cur = bloodirino_core.get_channel_settings(st.cfg, ch).hide_input
+                        bloodirino_core.set_channel_hide_input(mut st.cfg, ch, next_opt_bool(cur))
+                        st.dirty = true
+                        st.status_msg = "Updated hide_input for #$ch"
+                    } else if code == 99 || code == 67 {
+                        st.edit_mode = .AddChannelOverride
+                        st.input_buf = ""
                     } else if code == 108 || code == 76 {
-                        if st.selected_row >= 4 && (st.selected_row - 4) < st.cfg.startup_windows.len() {
-                            let idx = st.selected_row - 4
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
                             st.cfg.startup_windows[idx].layout = next_layout_str(st.cfg.startup_windows[idx].layout)
                             st.dirty = true
                         } else {
@@ -633,22 +844,22 @@ pub fn run_settings_pane(rex_block: str, exe_path: str) -> u8
                         st.edit_mode = .NewTabChannel
                         st.input_buf = ""
                     } else if code == 97 || code == 65 {
-                        if st.selected_row >= 4 && (st.selected_row - 4) < st.cfg.startup_windows.len() {
-                            st.edit_mode = .AddChannelToTab(st.selected_row - 4)
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            st.edit_mode = .AddChannelToTab(st.selected_row - tab_base)
                             st.input_buf = ""
                         } else {
                             st.edit_mode = .NewTabChannel
                             st.input_buf = ""
                         }
                     } else if code == 100 || code == 68 || code == terminal.KEY_DELETE {
-                        if st.selected_row >= 4 && (st.selected_row - 4) < st.cfg.startup_windows.len() {
-                            let idx = st.selected_row - 4
+                        if st.selected_row >= tab_base && st.selected_row < ch_base {
+                            let idx = st.selected_row - tab_base
                             if (try st.cfg.startup_windows.remove(idx)) is .Err(_) {
                                 st.status_msg = "Could not remove tab"
                                 rt.mark_dirty()
                                 continue
                             }
-                            if st.selected_row >= 3 + st.cfg.startup_windows.len() && st.selected_row > 0 {
+                            if st.selected_row >= tab_base + st.cfg.startup_windows.len() && st.selected_row > 0 {
                                 st.selected_row -= 1
                             }
                             sync_flat_channels_from_windows(mut st.cfg)

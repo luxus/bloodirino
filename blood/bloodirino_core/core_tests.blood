@@ -812,3 +812,77 @@ test "moderation commands, popups, and ChannelEventUpdated state transitions" {
     let _ = state.apply_event(.ChannelEventUpdated { channel: "xqc", event: .None })
     assert state.tabs[0].live_event.is_none()
 }
+
+test "per-channel settings overrides, effective sound guards, clock, hide_input, and tab resorting" {
+    let cfg = sample_config(["#zebra", "#alpha", "#mid"], 20)
+    assert effective_mention_sound(cfg, "zebra")
+    assert effective_live_sound(cfg, "zebra")
+    assert effective_show_clock(cfg, "zebra")
+    assert !effective_hide_input(cfg, "zebra")
+
+    set_channel_mention_sound(mut cfg, "#Zebra", .Some(false))
+    set_channel_live_sound(mut cfg, "zebra", .Some(false))
+    set_channel_show_clock(mut cfg, "zebra", .Some(false))
+    set_channel_hide_input(mut cfg, "zebra", .Some(true))
+    assert cfg.channel_settings.len() == 1
+    assert !effective_mention_sound(cfg, "zebra")
+    assert !effective_live_sound(cfg, "zebra")
+    assert !effective_show_clock(cfg, "zebra")
+    assert effective_hide_input(cfg, "zebra")
+    assert effective_mention_sound(cfg, "alpha")
+
+    // Clearing all fields prunes the override entry
+    set_channel_mention_sound(mut cfg, "zebra", .None)
+    set_channel_live_sound(mut cfg, "zebra", .None)
+    set_channel_show_clock(mut cfg, "zebra", .None)
+    set_channel_hide_input(mut cfg, "zebra", .None)
+    assert cfg.channel_settings.is_empty()
+
+    // Slash commands
+    assert parse_slash_command("/clock off") == .Clock { scope_global: false, value: .Some(false), toggle: false }
+    assert parse_slash_command("/clock global off") == .Clock { scope_global: true, value: .Some(false), toggle: false }
+    assert parse_slash_command("/overlay on") == .HideInput { scope_global: false, value: .Some(true), toggle: false }
+    assert parse_slash_command("/chsound live off") == .ChannelSound { kind: "live", value: .Some(false) }
+    assert parse_slash_command("/move left") == .MoveTab(true)
+    assert parse_slash_command("/move right") == .MoveTab(false)
+    assert parse_slash_command("/sort") == .SortTabs
+
+    let state = AppState.new(cfg)
+    // Suppress live sound & mention sound for #zebra
+    let _ = state.submit_input_at("/chsound live off", 1)
+    let _ = state.submit_input_at("/chsound mention off", 2)
+    let _ = state.apply_event(.StreamStatusUpdated {
+        channel: "zebra",
+        status: StreamStatus { is_live: false, viewer_count: 0, title: "", game: "", logo_url: "" },
+    })
+    let live_cmds = state.apply_event(.StreamStatusUpdated {
+        channel: "zebra",
+        status: StreamStatus { is_live: true, viewer_count: 50, title: "live", game: "", logo_url: "" },
+    })
+    assert live_cmds.is_empty()
+    let m_cmds = state.apply_event(.MessageReceived(ChatMessage {
+        id: "m1",
+        channel: "zebra",
+        timestamp_ms: 100,
+        author: "bob",
+        display_name: "Bob",
+        color: .None,
+        badges: [],
+        raw_text: "hi",
+        segments: [.Text("hi")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: true,
+    }))
+    assert m_cmds.is_empty()
+
+    // Tab move & sort (live channel #zebra stays first, then #alpha, #mid; active stays #mid)
+    assert state.switch_tab(2) // #mid
+    assert state.move_tab(true)
+    assert state.tabs[1].channel == "mid" && state.active_idx == 1
+    state.sort_tabs()
+    assert state.tabs[0].channel == "zebra"
+    assert state.tabs[1].channel == "alpha"
+    assert state.tabs[2].channel == "mid"
+    assert state.active_idx == 2
+}

@@ -189,6 +189,21 @@ pub fn encode_config_json(cfg: bloodirino_core.AppConfig) -> str {
     }
     w.end_array()
     w.field_str("stream_player", cfg.stream_player)
+    w.field_bool("show_clock", cfg.show_clock)
+    w.field_bool("hide_input", cfg.hide_input)
+    w.key("channel_settings")
+    w.begin_array()
+    for i in 0..cfg.channel_settings.len() {
+        let cs = cfg.channel_settings[i]
+        w.begin_object()
+        w.field_str("channel", cs.channel)
+        if cs.mention_sound is .Some(ms) { w.field_bool("mention_sound", ms) }
+        if cs.live_sound is .Some(ls) { w.field_bool("live_sound", ls) }
+        if cs.show_clock is .Some(sc) { w.field_bool("show_clock", sc) }
+        if cs.hide_input is .Some(hi) { w.field_bool("hide_input", hi) }
+        w.end_object()
+    }
+    w.end_array()
     w.end_object()
     w.finish()
 }
@@ -287,6 +302,49 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         .Some(spv) => spv.as_str() ?? "",
         .None => "",
     }
+    let show_clock: bool = match v.get_view("show_clock") {
+        .Some(cv) => cv.as_bool() ?? def.show_clock,
+        .None => def.show_clock,
+    }
+    let hide_input: bool = match v.get_view("hide_input") {
+        .Some(hv) => hv.as_bool() ?? def.hide_input,
+        .None => def.hide_input,
+    }
+    let channel_settings: Vec<bloodirino_core.ChannelSettings> = []
+    if v.get_view("channel_settings") is .Some(csv) && csv.is_array() {
+        for i in 0..csv.len() {
+            let .Some(item) = csv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let ch = match item.get_view("channel") {
+                .Some(xv) => bloodirino_core.normalize_channel(xv.as_str() ?? ""),
+                .None => "",
+            }
+            if ch.is_empty() { continue }
+            let ms: Option<bool> = match item.get_view("mention_sound") {
+                .Some(xv) => xv.as_bool(),
+                .None => .None,
+            }
+            let ls: Option<bool> = match item.get_view("live_sound") {
+                .Some(xv) => xv.as_bool(),
+                .None => .None,
+            }
+            let sc: Option<bool> = match item.get_view("show_clock") {
+                .Some(xv) => xv.as_bool(),
+                .None => .None,
+            }
+            let hi: Option<bool> = match item.get_view("hide_input") {
+                .Some(xv) => xv.as_bool(),
+                .None => .None,
+            }
+            channel_settings.push(bloodirino_core.ChannelSettings {
+                channel: ch,
+                mention_sound: ms,
+                live_sound: ls,
+                show_clock: sc,
+                hide_input: hi,
+            })
+        }
+    }
     bloodirino_core.AppConfig {
         channels,
         kitty_mode,
@@ -300,6 +358,9 @@ pub fn decode_config_json(text: str) -> bloodirino_core.AppConfig fails { Storag
         highlight_words,
         ignored_users,
         stream_player,
+        show_clock,
+        hide_input,
+        channel_settings,
     }
 }
 
@@ -478,6 +539,9 @@ pub fn apply_env_overrides(cfg: bloodirino_core.AppConfig, ov: EnvOverrides) -> 
         highlight_words: cfg.highlight_words.clone(),
         ignored_users: cfg.ignored_users.clone(),
         stream_player: cfg.stream_player.clone(),
+        show_clock: cfg.show_clock,
+        hide_input: cfg.hide_input,
+        channel_settings: cfg.channel_settings.clone(),
     }
 }
 

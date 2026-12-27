@@ -165,3 +165,35 @@ test "mention log append, read, and round-trip in temp dir" {
         assert(items[1].channel == "forsen" && items[1].text == "@you yo")
     }
 }
+
+test "config show_clock, hide_input, and channel_settings round-trip JSON and env overrides" {
+    let cfg = default_config()
+    cfg.show_clock = false
+    cfg.hide_input = true
+    cfg.channel_settings = [
+        bloodirino_core.ChannelSettings {
+            channel: "xqc",
+            mention_sound: .Some(false),
+            live_sound: .Some(true),
+            show_clock: .Some(true),
+            hide_input: .None,
+        },
+    ]
+    let decoded = decode_config_json(encode_config_json(cfg))?
+    assert(!decoded.show_clock)
+    assert(decoded.hide_input)
+    assert(decoded.channel_settings.len() == 1)
+    assert(decoded.channel_settings[0].channel == "xqc")
+    assert(decoded.channel_settings[0].mention_sound == .Some(false))
+    assert(decoded.channel_settings[0].live_sound == .Some(true))
+    assert(decoded.channel_settings[0].show_clock == .Some(true))
+    assert(decoded.channel_settings[0].hide_input.is_none())
+
+    let merged = apply_env_overrides(decoded, EnvOverrides {
+        twitch_token: .None,
+        twitch_user: .None,
+        twitch_client_id: .None,
+        channels: .None,
+    })
+    assert(!merged.show_clock && merged.hide_input && merged.channel_settings.len() == 1)
+}

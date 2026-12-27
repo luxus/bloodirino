@@ -159,6 +159,8 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 - `--pane` / `--internal-tabs` — force single-pane mode or keep internal tab bar in Rex
 - `--layout=tabs|splits|vsplits|grid` — choose Rex multi-channel layout
 - `--no-sound` — disable mention chime sound
+- `--overlay` / `--hide-input` — hide input bar for clean streamer overlay mode (toggle anytime with `Alt+I` or `/overlay`)
+- `--no-clock` — hide `HH:MM` message timestamps globally (override per channel with `/clock`)
 - `--kitty=auto|direct|unicode|off` — set Kitty Graphics Protocol mode
 - `rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` — launch Rex layout window
 - `auth [--web | --token TOKEN | --device] [--client-id ID]` — configure Twitch OAuth credentials
@@ -185,7 +187,12 @@ Slash commands:
 - `/join #chan` — join a Twitch channel tab
 - `/part [#chan]` — leave the current or named channel tab
 - `/details` (or `/detail`) — open channel details (stream status, viewers, pinned message, account, Kitty mode, sound, emotes/badges, Rex info; press `w` to watch stream)
-- `/settings` (or `/config`) — open the interactive settings floating pane (mention sound, live stream sound, Kitty mode, default layout, and startup Rex tabs/splits saved to `config.json`)
+- `/settings` (or `/config`) — open the interactive settings floating pane (global mention/live sound, clock, hide-input overlay mode, Kitty mode, default layout, startup tab reordering with `[`/`]`/`r`, and per-channel overrides saved to `config.json`)
+- `/clock [on|off|inherit | global on|off]` — toggle or save `HH:MM` timestamps globally or per channel
+- `/overlay [on|off|inherit | global on|off]` (or `/hideinput`, `Alt+I`) — hide/show the input bar for streamer overlays
+- `/chsound <mention|live> <on|off|inherit>` — override mention or stream-live sounds for the current channel
+- `/move <left|right>` (or `Alt+[` / `Alt+]`) — reorder the current tab (uses Rex `session.move_window` inside Rex)
+- `/sort` — resort open tabs (live channels first, then A–Z)
 - `/user <name>` (or `/u`) — open floating usercard popup (IVR profile, roles, followers, bio, recent channel messages)
 - `/emotes [filter]` — open floating emote picker (search and insert directly into the active Rex block)
 - `/mentions` — open floating unified mentions log across all channels (`c` to clear)
