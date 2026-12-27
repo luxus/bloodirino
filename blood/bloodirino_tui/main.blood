@@ -468,10 +468,6 @@ priv fn handle_live_key_event(
                             }
                             return false
                         }
-                        .Help => {
-                            state.status_notice = "/details  /settings  /join #c  /split #c  /r [@u] [msg]  /cancel  /sound on|off|test  /quit"
-                            return false
-                        }
                         _ => {}
                     }
                 }

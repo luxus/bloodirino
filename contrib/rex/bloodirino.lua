@@ -3,8 +3,10 @@
 -- Features:
 --   1. OSC 7577 Program Resume trust rule for bloodirino panes
 --   2. Custom Rex actions using rex.layout (open tab, split beside, balanced grid)
---   3. Keybindings: Alt+Shift+T (tab), Alt+Shift+S (split), Alt+Shift+G (grid)
---   4. Optional listener for OSC 7501 Program Status changes (mentions, auth, disconnects)
+--   3. Block-handle actions using rex.block(...) (jump, send, inspect status)
+--   4. Keybindings: Alt+Shift+T (tab), Alt+Shift+S (split), Alt+Shift+G (grid),
+--      Alt+Shift+J (jump), Alt+Shift+M (send message)
+--   5. Optional listener for OSC 7501 Program Status changes (mentions, auth, disconnects)
 
 rex.set("resume.trust.bloodirino", {
   command = { "bloodirino" },
@@ -134,9 +136,254 @@ rex.action({
   end,
 })
 
+local function sanitize_chat_line(raw)
+  if type(raw) ~= "string" then
+    return ""
+  end
+  local cleaned = raw:gsub("[%c]", " ")
+  cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
+  return cleaned
+end
+
+local function is_bloodirino_cmd(cmd)
+  if type(cmd) ~= "table" or type(cmd[1]) ~= "string" then
+    return false
+  end
+  local exe = cmd[1]
+  return exe == "bloodirino" or exe:sub(-11) == "/bloodirino"
+end
+
+local function find_bloodirino_blocks(session_id)
+  local res = rex.session.list_blocks({ session_id = session_id })
+  local blocks = (res and res.blocks) or {}
+  local found = {}
+
+  for _, b in ipairs(blocks) do
+    if b.flavor == "com.superlogical.terminal.shell" then
+      local h = rex.block(b.block_id, "com.superlogical.terminal")
+      if h then
+        local st = h:program_status({})
+        local rr = h:program_resume_records({})
+        local pr = h:process({})
+
+        local matched = false
+        local state = nil
+        local status_title = nil
+        local status_message = nil
+
+        local st_records = (st and st.records) or {}
+        for _, rec in ipairs(st_records) do
+          if rec.app == "bloodirino" or rec.effective_app == "bloodirino" then
+            matched = true
+            state = rec.state
+            status_title = rec.title
+            status_message = rec.msg or rec.message
+            break
+          end
+        end
+
+        if pr and pr.foreground and pr.foreground.name == "bloodirino" then
+          matched = true
+        end
+
+        local resume_chosen = false
+        local rr_records = (rr and rr.records) or {}
+        for _, rec in ipairs(rr_records) do
+          local cmd = rec.command or rec.argv
+          if is_bloodirino_cmd(cmd) then
+            matched = true
+          end
+          if rec.chosen == true then
+            resume_chosen = true
+          end
+        end
+
+        if matched then
+          local label = b.label or b.block_id
+          local has_mention = (state == "blocked") or (label:match("%(!%d+%)") ~= nil)
+          local sz = h:size({})
+          found[#found + 1] = {
+            id = b.block_id,
+            label = label,
+            handle = h,
+            state = state,
+            status_title = status_title,
+            status_message = status_message,
+            has_mention = has_mention,
+            resume_chosen = resume_chosen,
+            size = sz,
+          }
+        end
+      end
+    end
+  end
+
+  table.sort(found, function(a, b)
+    if a.has_mention ~= b.has_mention then
+      return a.has_mention
+    end
+    return a.label:lower() < b.label:lower()
+  end)
+
+  return found
+end
+
+rex.action({
+  name = "bloodirino_jump",
+  title = "Bloodirino: Jump to Channel",
+  description = "Jump to an open Bloodirino chat block, prioritizing unread mentions",
+  run = function(ctx, _args)
+    local entries = find_bloodirino_blocks(ctx.session_id)
+    if #entries == 0 then
+      return { jumped = false, reason = "no bloodirino blocks" }
+    end
+
+    local items = {}
+    local by_id = {}
+    for _, entry in ipairs(entries) do
+      items[#items + 1] = {
+        id = entry.id,
+        title = entry.label,
+        subtitle = entry.status_message or entry.status_title or "",
+        detail = entry.has_mention and "MENTION" or (entry.state or "open"),
+      }
+      by_id[entry.id] = entry.handle
+    end
+
+    local picked_id = rex.ui.pick({
+      title = "Jump to Bloodirino channel",
+      items = items,
+    })
+    if not picked_id then
+      return { jumped = false, reason = "cancelled" }
+    end
+
+    local handle = by_id[picked_id]
+    if not handle then
+      return { jumped = false, reason = "block not found" }
+    end
+
+    local _, err = rex.session.focus_block({ block_id = handle })
+    if err ~= nil then
+      return { jumped = false, reason = err }
+    end
+    return { jumped = true, block_id = handle.id }
+  end,
+})
+
+rex.action({
+  name = "bloodirino_send",
+  title = "Bloodirino: Send to Channel",
+  description = "Send a sanitized chat line or slash command to a Bloodirino block",
+  args = {
+    block = "string?",
+    message = "string?",
+  },
+  run = function(ctx, args)
+    args = args or {}
+    local handle = nil
+
+    if args.block and args.block ~= "" then
+      handle = rex.block(args.block, "com.superlogical.terminal")
+      if not handle then
+        local target = normalize_channel(args.block)
+        local entries = find_bloodirino_blocks(ctx.session_id)
+        for _, entry in ipairs(entries) do
+          if normalize_channel(entry.label) == target then
+            handle = entry.handle
+            break
+          end
+        end
+      end
+      if not handle then
+        error("Bloodirino block not found: " .. tostring(args.block), 0)
+      end
+    else
+      local entries = find_bloodirino_blocks(ctx.session_id)
+      if #entries == 0 then
+        return { sent = false, reason = "no bloodirino blocks" }
+      end
+      local items = {}
+      local by_id = {}
+      for _, entry in ipairs(entries) do
+        items[#items + 1] = {
+          id = entry.id,
+          title = entry.label,
+          subtitle = entry.status_message or entry.status_title or "",
+          detail = entry.has_mention and "MENTION" or (entry.state or "open"),
+        }
+        by_id[entry.id] = entry.handle
+      end
+      local picked_id = rex.ui.pick({
+        title = "Send message to Bloodirino channel",
+        items = items,
+      })
+      if not picked_id then
+        return { sent = false, reason = "cancelled" }
+      end
+      handle = by_id[picked_id]
+    end
+
+    local raw_msg = args.message
+    if raw_msg == nil then
+      raw_msg = rex.ui.input({
+        title = "Message or slash command",
+        placeholder = "e.g. /help or hello chat",
+        confirm = "Send",
+      })
+    end
+
+    local clean = sanitize_chat_line(raw_msg)
+    if clean == "" then
+      return { sent = false, reason = "empty message" }
+    end
+
+    local res, err = handle:input({
+      parts = {
+        { text = clean },
+        { key = "enter" },
+      },
+    })
+    if err ~= nil then
+      error("Failed to send to block: " .. tostring(err), 0)
+    end
+    return {
+      sent = true,
+      block_id = handle.id,
+      bytes_written = (res and res.bytes_written) or 0,
+    }
+  end,
+})
+
+rex.action({
+  name = "bloodirino_status",
+  title = "Bloodirino: Inspect Open Channels",
+  description = "Return status snapshots for all open Bloodirino blocks in the session",
+  run = function(ctx, _args)
+    local entries = find_bloodirino_blocks(ctx.session_id)
+    local out = {}
+    for _, entry in ipairs(entries) do
+      out[#out + 1] = {
+        block_id = entry.id,
+        label = entry.label,
+        state = entry.state,
+        title = entry.status_title,
+        message = entry.status_message,
+        has_mention = entry.has_mention,
+        resume_chosen = entry.resume_chosen,
+        columns = entry.size and entry.size.columns or nil,
+        rows = entry.size and entry.size.rows or nil,
+      }
+    end
+    return out
+  end,
+})
+
 rex.bind("alt+shift+t", "bloodirino_open")
 rex.bind("alt+shift+s", "bloodirino_split")
 rex.bind("alt+shift+g", "bloodirino_grid")
+rex.bind("alt+shift+j", "bloodirino_jump")
+rex.bind("alt+shift+m", "bloodirino_send")
 
 -- Optional (available in newer Rex builds): react to OSC 7501 status changes
 -- rex.on("terminal.program_status_changed", function(ev)

@@ -598,7 +598,7 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
             .Help => {
                 push_active_notice(
                     mut s,
-                    "commands: /join #chan, /part [#chan], /r [@user] [msg], /cancel, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
+                    "commands: /details, /settings, /join #chan, /split #chan, /part [#chan], /r [@user] [msg], /cancel, /tab <n>, /login, /auth <tok>, /logout, /clear, /demo, /kitty <auto|direct|unicode|off>, /sound <on|off|test>, /help, /quit",
                 )
             }
             .Quit => {
