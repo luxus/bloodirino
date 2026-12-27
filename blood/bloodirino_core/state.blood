@@ -953,7 +953,7 @@ pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<
                     }
                     set_channel_hide_input(mut s.config, ch, nv_opt)
                     let label = match nv_opt {
-                        .Some(true) => "hidden (overlay mode — Alt+I to show)"
+                        .Some(true) => "hidden (overlay mode — Ctrl+B to show)"
                         .Some(false) => "visible"
                         .None => "inherit"
                     }

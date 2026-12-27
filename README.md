@@ -159,7 +159,7 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 - `--pane` / `--internal-tabs` — force single-pane mode or keep internal tab bar in Rex
 - `--layout=tabs|splits|vsplits|grid` — choose Rex multi-channel layout
 - `--no-sound` — disable mention chime sound
-- `--overlay` / `--hide-input` — hide input bar for clean streamer overlay mode (toggle anytime with `Alt+I` or `/overlay`)
+- `--overlay` / `--hide-input` — hide input bar for clean streamer overlay mode (toggle anytime with `Ctrl+B` or `/overlay`)
 - `--no-clock` — hide `HH:MM` message timestamps globally (override per channel with `/clock`)
 - `--kitty=auto|direct|unicode|off` — set Kitty Graphics Protocol mode
 - `rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` — launch Rex layout window
@@ -174,8 +174,12 @@ Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integra
 | Sent-message history | `Ctrl+P` / `Ctrl+N` (restores draft) |
 | Bracketed paste | `Cmd+V` / `Ctrl+Shift+V` (sanitized single-line paste) |
 | Cycle autocomplete candidates / tabs | `Tab` / `Shift+Tab` |
-| Jump to tab 1–9 | `Alt+1..9` |
-| Reply to latest / cycle reply target | `Ctrl+R` / `Alt+Up` / `Alt+Down` (or click a message; click again to deselect) |
+| Switch tabs | Click tab / `Tab` / `Shift+Tab` / `/tab <n>` |
+| Reorder tabs left / right | `Ctrl+PageUp` / `Ctrl+PageDown` (or `/move left|right`) |
+| Toggle streamer overlay (hide input bar) | `Ctrl+B` (or `/overlay`) |
+| Toggle `HH:MM` clock prefix | `Ctrl+T` (or `/clock`) |
+| Reply to latest / cycle reply target | `Ctrl+R` / `Ctrl+Up` / `Ctrl+Down` (or left-click a message; click again to deselect) |
+| User context menu (profile, reply, filter, ignore, mod) | Right-click a chat message (`Up`/`Down`/`Enter`, `1`–`7`, or `Esc`) |
 | Search / filter chat scrollback | `Ctrl+F` (supports `is:mention`, `is:first`, `is:event`, `is:link`, `@user`) |
 | Open latest link in chat | `Ctrl+O` (or `/open`) |
 | Cancel active reply / clear search | `Esc` (or `/cancel`) |
@@ -189,9 +193,9 @@ Slash commands:
 - `/details` (or `/detail`) — open channel details (stream status, viewers, pinned message, account, Kitty mode, sound, emotes/badges, Rex info; press `w` to watch stream)
 - `/settings` (or `/config`) — open the interactive settings floating pane (global mention/live sound, clock, hide-input overlay mode, Kitty mode, default layout, startup tab reordering with `[`/`]`/`r`, and per-channel overrides saved to `config.json`)
 - `/clock [on|off|inherit | global on|off]` — toggle or save `HH:MM` timestamps globally or per channel
-- `/overlay [on|off|inherit | global on|off]` (or `/hideinput`, `Alt+I`) — hide/show the input bar for streamer overlays
+- `/overlay [on|off|inherit | global on|off]` (or `/hideinput`, `Ctrl+B`) — hide/show the input bar for streamer overlays
 - `/chsound <mention|live> <on|off|inherit>` — override mention or stream-live sounds for the current channel
-- `/move <left|right>` (or `Alt+[` / `Alt+]`) — reorder the current tab (uses Rex `session.move_window` inside Rex)
+- `/move <left|right>` (or `Ctrl+PageUp` / `Ctrl+PageDown`) — reorder the current tab (uses Rex `session.move_window` inside Rex)
 - `/sort` — resort open tabs (live channels first, then A–Z)
 - `/user <name>` (or `/u`) — open floating usercard popup (IVR profile, roles, followers, bio, recent channel messages)
 - `/emotes [filter]` — open floating emote picker (search and insert directly into the active Rex block)

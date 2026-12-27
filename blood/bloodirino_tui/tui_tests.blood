@@ -797,3 +797,137 @@ test "historical messages render dimmed in wrap_message_lines_opts" {
     }
     assert saw_author && saw_body
 }
+
+test "Korean and Katakana wide usernames compute exact Kitty emote placements and truncation" {
+    assert display_col_len("싱싱한_양말: ") == 13
+    assert display_col_len("スタンリ: ") == 10
+    let trunc = truncate_chars("싱싱한_양말입니다", 8)
+    assert display_col_len(trunc) <= 8 && trunc.ends_with("…")
+    assert is_printable_input_scalar(0xC2F1) // '싱'
+    assert !is_printable_input_scalar(terminal.KEY_UP)
+
+    let state = TuiState.new(.Direct)
+    state.single_pane = true
+    state.emotes.insert("badge:subscriber/12", TuiEmoteInfo {
+        id: "b-sub",
+        code: "sub",
+        width: 36,
+        height: 36,
+        decoded: true,
+        kitty_id: 1,
+    })
+    state.emotes.insert("e-kr", TuiEmoteInfo {
+        id: "e-kr",
+        code: "aware",
+        width: 56,
+        height: 56,
+        decoded: true,
+        kitty_id: 2,
+    })
+    state.emotes.insert("e-jp", TuiEmoteInfo {
+        id: "e-jp",
+        code: "cat",
+        width: 56,
+        height: 56,
+        decoded: true,
+        kitty_id: 3,
+    })
+    let idx = state.ensure_tab("xqc", .Joined)
+    state.tabs[idx].show_clock = false
+    state.push_message(idx, bloodirino_core.ChatMessage {
+        id: "kr-1",
+        channel: "xqc",
+        timestamp_ms: 0,
+        author: "singsing",
+        display_name: "싱싱한_양말",
+        color: .None,
+        badges: [bloodirino_core.Badge { name: "subscriber", version: "12" }],
+        raw_text: "aware",
+        segments: [.Emote { id: "e-kr", code: "aware", provider: .SevenTvGlobal, zero_width: false }],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    })
+    state.push_message(idx, bloodirino_core.ChatMessage {
+        id: "jp-1",
+        channel: "xqc",
+        timestamp_ms: 0,
+        author: "stanley",
+        display_name: "スタンリ",
+        color: .None,
+        badges: [],
+        raw_text: "cat",
+        segments: [.Emote { id: "e-jp", code: "cat", provider: .SevenTvGlobal, zero_width: false }],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    })
+    let placements: Vec<PlannedEmotePlacement> = []
+    let app = tui.TestApp.new<UiMsg>(80, 12)
+    let _ = app.draw { mut v =>
+        placements = render_tui(state, 80, 12, mut v)
+    }
+    let found_kr = false
+    let found_jp = false
+    for i in 0..placements.len() {
+        let p = placements[i]
+        if p.emote_id == "e-kr" {
+            // 1-based col 2 (left pad 1) + badge(2) + space(1) + "싱싱한_양말: "(13) = 18
+            assert p.col_1based == 18
+            found_kr = true
+        }
+        if p.emote_id == "e-jp" {
+            // 1-based col 2 (left pad 1) + "スタンリ: "(10) = 12
+            assert p.col_1based == 12
+            found_jp = true
+        }
+    }
+    assert found_kr && found_jp
+}
+
+test "user context menu renders actions, clamps to viewport, and clips overlapping Kitty placements" {
+    let menu = UserContextMenu {
+        msg_index: 0,
+        msg_id: "m-kr",
+        channel: "xqc",
+        author: "singsing",
+        display_name: "싱싱한_양말",
+        raw_text: "hi",
+        anchor_col: 78,
+        anchor_row: 22,
+        selected: 0,
+        is_ignored: false,
+    }
+    let (rx, ry, rw, rh) = context_menu_rect(menu, 80, 24)
+    assert rx + rw <= 80 && ry + rh <= 24
+    assert rw == 32 && rh == 11
+
+    let state = TuiState.new(.Direct)
+    state.single_pane = true
+    state.context_menu = .Some(menu)
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 80, 24, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("@싱싱한_양말 (@singsing)")
+    assert txt.contains("Profile & messages")
+    assert txt.contains("Reply to message")
+    assert txt.contains("Mention @singsing")
+    assert txt.contains("Filter @singsing in chat")
+    assert txt.contains("Ignore @singsing")
+    assert txt.contains("Timeout 10m")
+    assert txt.contains("Delete message")
+
+    let clipped = filter_placements_for_rect(
+        [
+            PlannedEmotePlacement { emote_id: "inside", kitty_id: 1, row_1based: ry + 2, col_1based: rx + 2, cols: 2, rows: 1 },
+            PlannedEmotePlacement { emote_id: "outside", kitty_id: 2, row_1based: 1, col_1based: 2, cols: 2, rows: 1 },
+        ],
+        rx,
+        ry,
+        rw,
+        rh,
+    )
+    assert clipped.len() == 1 && clipped[0].emote_id == "outside"
+}

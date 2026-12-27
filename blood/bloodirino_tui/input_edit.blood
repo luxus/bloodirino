@@ -1,5 +1,53 @@
 namespace bloodirino_tui
 
+/// Computes terminal cell display width matching `pkg/tui`'s active `WidthMethod`.
+pub fn display_col_len_with(s: str, wm: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.str_width_with(s, wm)
+}
+
+/// Computes terminal cell display width under the default Unicode width method.
+pub fn display_col_len(s: str) -> u64 {
+    ui.tokens.str_width_with(s, .Unicode)
+}
+
+/// Truncates `s` on grapheme-cluster boundaries so its terminal cell width stays `<= max_cols`.
+pub fn truncate_chars_with(s: str, max_cols: u64, wm: ui.tokens.WidthMethod) -> str {
+    if max_cols == 0 {
+        return ""
+    }
+    if ui.tokens.str_width_with(s, wm) <= max_cols {
+        return s.clone()
+    }
+    let budget = if max_cols > 1 { max_cols - 1 } else { 1 }
+    let out = ""
+    let pos: u64 = 0
+    let n = s.len()
+    let used: u64 = 0
+    while pos < n {
+        let ce = std.text.cluster_bounded(s, pos, n).end
+        if ce <= pos { break }
+        let cw = ui.tokens.cluster_width_with(s, pos, ce, wm)
+        if used + cw > budget {
+            break
+        }
+        out.push(s[pos..ce])
+        used += cw
+        pos = ce
+    }
+    if max_cols > 1 { "$out…" } else { out }
+}
+
+/// Truncates `s` to `max_cols` terminal cells under the default Unicode width method.
+pub fn truncate_chars(s: str, max_cols: u64) -> str {
+    truncate_chars_with(s, max_cols, .Unicode)
+}
+
+/// Returns true if `code` is a printable Unicode scalar safe for text input (allowing Korean,
+/// Japanese, Chinese, accented letters, and emoji while excluding controls and Kitty PUA keys).
+pub fn is_printable_input_scalar(code: u32) -> bool {
+    code >= 32 && code != 127 && !(code >= 57344 && code <= 63743) && !ui.tokens.is_hidden_or_control(code)
+}
+
 /// Clamps `cur` to a valid UTF-8 codepoint boundary within `s`.
 pub fn clamp_cursor(s: str, cur: u64) -> u64 {
     let n = s.len()

@@ -455,7 +455,7 @@ priv fn handle_demo_key_event(mut state: TuiState, ev: terminal.Event) -> bool {
                 }
                 return false
             }
-            if (ctrl && (code == 114 || code == 82)) || (alt && code == terminal.KEY_UP) {
+            if ctrl && (code == 114 || code == 82 || code == terminal.KEY_UP) {
                 if state.active_tab < state.tabs.len() && !state.tabs[state.active_tab].messages.is_empty() {
                     let tab = state.tabs[state.active_tab]
                     let i = tab.messages.len()
@@ -473,10 +473,6 @@ priv fn handle_demo_key_event(mut state: TuiState, ev: terminal.Event) -> bool {
                         }
                     }
                 }
-                return false
-            }
-            if alt && code >= 49 && code <= 57 {
-                state.select_tab((code - 49).to_u64())
                 return false
             }
             if code == terminal.KEY_TAB {
@@ -546,7 +542,7 @@ priv fn handle_demo_key_event(mut state: TuiState, ev: terminal.Event) -> bool {
                 }
                 return false
             }
-            if !ctrl && !alt && code >= 32 && code < 127 {
+            if !ctrl && !alt && is_printable_input_scalar(code) {
                 input_insert_at(mut state, std.text.from_scalar(code))
             }
             false
@@ -585,6 +581,7 @@ priv fn apply_demo_ui_msg(mut state: TuiState, msg: UiMsg) {
                 state.tabs[state.active_tab].reply_target = .None
             }
         }
+        .ContextAction(_) => {}
         .Noop => {}
     }
 }

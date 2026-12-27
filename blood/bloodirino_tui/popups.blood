@@ -818,14 +818,14 @@ priv fn write_popup_file(path: str, content: str) needs { std.sys.Env, std.sys.F
     }
 }
 
-/// Launches the floating `/user <name>` popup inside Rex.
+/// Launches the floating `/user <name>` popup inside Rex. Returns `true` if opened.
 pub fn open_usercard_popup(
     app: bloodirino_core.AppState,
     login: str,
     rex_block: str,
     exe_path: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if rex_block.is_empty() { return }
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if rex_block.is_empty() { return false }
     let ch = app.active_channel() ?? ""
     let recent: Vec<str> = []
     let low_login = bloodirino_core.ascii_lower_str(login)
@@ -842,7 +842,7 @@ pub fn open_usercard_popup(
     write_popup_file(snap_path, encode_usercard_json(snap))
     let cmd: Vec<str> = [exe_path.clone(), "--usercard-pane", snap_path]
     let bounds: [str; 4] = ["0.18", "0.14", "0.64", "0.72"]
-    let _ = rex_open_floating_layer(rex_block, "Usercard — @$low_login", cmd.view_of(), bounds)
+    rex_open_floating_layer(rex_block, "Usercard — @$low_login", cmd.view_of(), bounds)
 }
 
 /// Launches the floating `/emotes [filter]` popup inside Rex.

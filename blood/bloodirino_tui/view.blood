@@ -8,6 +8,7 @@ pub enum UiMsg {
     ToggleScroll
     ReplyToMessage(u64)
     CancelReply
+    ContextAction(u64)
     Noop
 }
 
@@ -60,6 +61,8 @@ pub struct TuiState {
     pub comp_word_end: u64 = 0
     pub search_mode: bool = false
     pub search_query: str = ""
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    pub context_menu: Option<UserContextMenu> = .None
 }
 
 /// Direct Kitty Graphics Protocol placement emitted by `render_tui` for post-flush overlay writes.
@@ -593,35 +596,6 @@ priv fn spaces_of(count: u16) -> str {
     }
 }
 
-priv fn display_col_len(s: str) -> u64 {
-    std.text.char_count(s)
-}
-
-priv fn truncate_chars(s: str, max_chars: u64) -> str {
-    if max_chars == 0 {
-        return ""
-    }
-    let total = std.text.char_count(s)
-    if total <= max_chars {
-        return s.clone()
-    }
-    let keep = if max_chars > 1 { max_chars - 1 } else { 1 }
-    let out = ""
-    let pos: u64 = 0
-    let count: u64 = 0
-    while pos < s.len() && count < keep {
-        let dec = std.text.decode_char(s, pos)
-        std.text.push_char(mut out, dec.c)
-        pos += dec.len
-        count += 1
-    }
-    if max_chars > 1 {
-        "$out…"
-    } else {
-        out
-    }
-}
-
 priv fn author_color(color: Option<bloodirino_core.Rgb>) -> tui.Color {
     match color {
         .Some(c) => tui.Color.rgb(c.r, c.g, c.b)
@@ -655,16 +629,16 @@ priv fn new_wrapped_line() -> WrappedLine {
     }
 }
 
-priv fn push_span_u(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool, underline: bool) {
+priv fn push_span_u(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool, underline: bool, wm: ui.tokens.WidthMethod) {
     if text.is_empty() {
         return
     }
-    line.col_width += display_col_len(text)
+    line.col_width += display_col_len_with(text, wm)
     line.spans.push(StyledSpan { text: text.clone(), fg, bg, bold, dim, italic, underline })
 }
 
-priv fn push_span(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool) {
-    push_span_u(mut line, text, fg, bg, bold, dim, italic, false)
+priv fn push_span(mut line: WrappedLine, text: str, fg: tui.Color, bg: tui.Color, bold: bool, dim: bool, italic: bool, wm: ui.tokens.WidthMethod) {
+    push_span_u(mut line, text, fg, bg, bold, dim, italic, false, wm)
 }
 
 priv fn push_token_wrapped(
@@ -684,12 +658,16 @@ priv fn push_token_wrapped(
         lines.push(move cur)
         cur = new_wrapped_line()
         if indent_cols > 0 && max_cols > indent_cols + 8 {
-            push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false)
+            push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false, .Unicode)
         }
     }
     cur.col_width += width
     cur.spans.push(StyledSpan { text: token.clone(), fg, bg, bold, dim, italic })
     cur
+}
+
+priv fn wm_is_unicode(wm: ui.tokens.WidthMethod) -> bool {
+    wm is .Unicode
 }
 
 /// Word-wraps one `ChatMessage` into styled terminal lines bounded by `max_cols`, computing exact
@@ -700,7 +678,7 @@ pub fn wrap_message_lines(
     emotes: Map<str, TuiEmoteInfo>,
     kitty_mode: bloodirino_core.KittyMode,
 ) -> Vec<WrappedLine> {
-    wrap_message_lines_opts(msg, max_cols, emotes, kitty_mode, true)
+    wrap_message_lines_full(msg, max_cols, emotes, kitty_mode, true, .Unicode)
 }
 
 /// Word-wraps one `ChatMessage` with optional `HH:MM` clock prefix toggle.
@@ -710,6 +688,18 @@ pub fn wrap_message_lines_opts(
     emotes: Map<str, TuiEmoteInfo>,
     kitty_mode: bloodirino_core.KittyMode,
     show_clock: bool,
+) -> Vec<WrappedLine> {
+    wrap_message_lines_full(msg, max_cols, emotes, kitty_mode, show_clock, .Unicode)
+}
+
+/// Word-wraps one `ChatMessage` using the terminal's exact `WidthMethod` for CJK/Korean/emoji widths.
+pub fn wrap_message_lines_full(
+    msg: bloodirino_core.ChatMessage,
+    max_cols: u64,
+    emotes: Map<str, TuiEmoteInfo>,
+    kitty_mode: bloodirino_core.KittyMode,
+    show_clock: bool,
+    wm: ui.tokens.WidthMethod,
 ) -> Vec<WrappedLine> {
     let eff_max = if max_cols < 16 { 16 } else { max_cols }
     let lines: Vec<WrappedLine> = []
@@ -723,18 +713,18 @@ pub fn wrap_message_lines_opts(
         let prefix = "  ↳ Replying to @$rep_user"
         let clean_body = sanitize_control_chars(rep.parent_body)
         let header = if clean_body.is_empty() {
-            truncate_chars(prefix, eff_max)
+            truncate_chars_with(prefix, eff_max, wm)
         } else {
-            let prefix_len = display_col_len(prefix)
+            let prefix_len = display_col_len_with(prefix, wm)
             if eff_max > prefix_len + 4 {
                 let avail = eff_max - prefix_len - 2
-                let preview = truncate_chars(clean_body, avail)
+                let preview = truncate_chars_with(clean_body, avail, wm)
                 "$prefix: $preview"
             } else {
-                truncate_chars(prefix, eff_max)
+                truncate_chars_with(prefix, eff_max, wm)
             }
         }
-        push_span(mut rep_line, header, rep_fg, tui.Color.default(), false, true, true)
+        push_span(mut rep_line, header, rep_fg, tui.Color.default(), false, true, true, wm)
         lines.push(move rep_line)
     }
 
@@ -743,7 +733,7 @@ pub fn wrap_message_lines_opts(
     let ts_fg = tui.Color.rgb(120, 120, 134)
     if show_clock {
         let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
-        push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false)
+        push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false, wm)
     }
 
     let mention_bg = if msg.is_highlight {
@@ -769,14 +759,14 @@ pub fn wrap_message_lines_opts(
             ("", tui.Color.rgb(44, 28, 66), tui.Color.rgb(190, 165, 235))
         }
         if !ev_tag.is_empty() {
-            push_span(mut cur, ev_tag, ev_fg, ev_bg, !hist_dim, hist_dim, false)
+            push_span(mut cur, ev_tag, ev_fg, ev_bg, !hist_dim, hist_dim, false, wm)
         }
         let body = sanitize_control_chars(msg.raw_text)
         let words = body.split(" ")
         for i in 0..words.len() {
             let w = words[i].clone()
             let piece = if i + 1 < words.len() { "$w " } else { w }
-            let pw = display_col_len(piece)
+            let pw = display_col_len_with(piece, wm)
             cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, ev_fg, ev_bg, false, hist_dim, true, 2)
         }
         lines.push(move cur)
@@ -790,7 +780,7 @@ pub fn wrap_message_lines_opts(
         for i in 0..words.len() {
             let w = words[i].clone()
             let piece = if i + 1 < words.len() { "$w " } else { w }
-            let pw = display_col_len(piece)
+            let pw = display_col_len_with(piece, wm)
             cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, notice_fg, tui.Color.default(), false, true, true, 2)
         }
         lines.push(move cur)
@@ -798,12 +788,12 @@ pub fn wrap_message_lines_opts(
     }
 
     if msg.is_first_msg {
-        push_span(mut cur, "[1st] ", tui.Color.rgb(190, 140, 255), mention_bg, true, false, false)
+        push_span(mut cur, "[1st] ", tui.Color.rgb(190, 140, 255), mention_bg, true, false, false, wm)
     }
 
     for i in 0..msg.badges.len() {
         if i > 0 {
-            push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false)
+            push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
         }
         let b = msg.badges[i]
         let ckey = "badge:${msg.channel}:${b.name}/${b.version}"
@@ -846,24 +836,24 @@ pub fn wrap_message_lines_opts(
                 }
             } else {
                 // Pending decode: reserve exact 2-cell width so text never shifts on load-in.
-                push_span(mut cur, badge_stub_2col(b), badge_color(b), mention_bg, true, true, false)
+                push_span(mut cur, badge_stub_2col(b), badge_color(b), mention_bg, true, true, false, wm)
             }
         } else {
-            push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false)
+            push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false, wm)
         }
     }
     if !msg.badges.is_empty() {
-        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false)
+        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
     }
 
     let name_raw = if msg.display_name.is_empty() { msg.author } else { msg.display_name }
     let name = sanitize_control_chars(name_raw)
     let ucol = author_color(msg.color)
     let suffix = if msg.kind == .Action { " " } else { ": " }
-    push_span(mut cur, "$name$suffix", ucol, mention_bg, !hist_dim, hist_dim, false)
+    push_span(mut cur, "$name$suffix", ucol, mention_bg, !hist_dim, hist_dim, false, wm)
 
     if msg.deleted {
-        push_span(mut cur, "<message deleted>", ts_fg, mention_bg, false, true, true)
+        push_span(mut cur, "<message deleted>", ts_fg, mention_bg, false, true, true, wm)
         lines.push(move cur)
         return lines
     }
@@ -884,9 +874,9 @@ pub fn wrap_message_lines_opts(
                             sp_end += 1
                         }
                         let sp = clean[start..sp_end].clone()
-                        let sp_w = display_col_len(sp)
+                        let sp_w = display_col_len_with(sp, wm)
                         if cur.col_width + sp_w <= eff_max {
-                            push_span(mut cur, sp, body_fg, mention_bg, false, hist_dim, body_italic)
+                            push_span(mut cur, sp, body_fg, mention_bg, false, hist_dim, body_italic, wm)
                         }
                         start = sp_end
                     } else {
@@ -895,7 +885,7 @@ pub fn wrap_message_lines_opts(
                             w_end += 1
                         }
                         let word = clean[start..w_end].clone()
-                        let ww = display_col_len(word)
+                        let ww = display_col_len_with(word, wm)
                         cur = push_token_wrapped(mut lines, move cur, word, ww, eff_max, body_fg, mention_bg, false, hist_dim, body_italic, 2)
                         start = w_end
                     }
@@ -904,7 +894,7 @@ pub fn wrap_message_lines_opts(
             .Mention(raw) => {
                 let clean = sanitize_control_chars(raw)
                 let tok = if clean.starts_with("@") { clean } else { "@$clean" }
-                let tw = display_col_len(tok)
+                let tw = display_col_len_with(tok, wm)
                 cur = push_token_wrapped(
                     mut lines,
                     move cur,
@@ -921,13 +911,13 @@ pub fn wrap_message_lines_opts(
             }
             .Link(raw_url) => {
                 let clean_url = sanitize_control_chars(raw_url)
-                let lw = display_col_len(clean_url)
+                let lw = display_col_len_with(clean_url, wm)
                 if cur.col_width > 0 && cur.col_width + lw > eff_max {
                     lines.push(move cur)
                     cur = new_wrapped_line()
-                    push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false)
+                    push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false, wm)
                 }
-                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, hist_dim, false, true)
+                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, hist_dim, false, true, wm)
             }
             .Emote { id, code, .. } => {
                 let use_kitty = kitty_mode == .Direct || kitty_mode == .Unicode
@@ -938,7 +928,7 @@ pub fn wrap_message_lines_opts(
                     if cur.col_width > 0 && cur.col_width + cols_u64 > eff_max {
                         lines.push(move cur)
                         cur = new_wrapped_line()
-                        push_span(mut cur, "  ", tui.Color.default(), mention_bg, false, false, false)
+                        push_span(mut cur, "  ", tui.Color.default(), mention_bg, false, false, false, wm)
                     }
                     if info.decoded && info.kitty_id > 0 {
                         let col_off = cur.col_width.to_u16()
@@ -988,7 +978,7 @@ pub fn wrap_message_lines_opts(
                 } else {
                     let clean_code = sanitize_control_chars(code)
                     let badge = ":$clean_code:"
-                    let bw = display_col_len(badge)
+                    let bw = display_col_len_with(badge, wm)
                     cur = push_token_wrapped(
                         mut lines,
                         move cur,
@@ -1049,10 +1039,14 @@ pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
         if has_filter && !bloodirino_core.message_matches_search(msgs[i], state.search_query) {
             continue
         }
-        total_lines += if show_clock {
-            wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
+        total_lines += if wm_is_unicode(state.width_method) {
+            if show_clock {
+                wrap_message_lines(msgs[i], wrap_cols, state.emotes, state.kitty_mode).len()
+            } else {
+                wrap_message_lines_opts(msgs[i], wrap_cols, state.emotes, state.kitty_mode, false).len()
+            }
         } else {
-            wrap_message_lines_opts(msgs[i], wrap_cols, state.emotes, state.kitty_mode, false).len()
+            wrap_message_lines_full(msgs[i], wrap_cols, state.emotes, state.kitty_mode, show_clock, state.width_method).len()
         }
     }
     if total_lines > chat_height { total_lines - chat_height } else { 0 }
@@ -1117,10 +1111,14 @@ pub fn render_tui(
             }
             let is_sel = !active_reply_id.is_empty() && m.id == active_reply_id
             let clickable = !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice)
-            let wrapped = if show_clock {
-                wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
+            let wrapped = if wm_is_unicode(v.width_method) {
+                if show_clock {
+                    wrap_message_lines(m, wrap_cols, state.emotes, state.kitty_mode)
+                } else {
+                    wrap_message_lines_opts(m, wrap_cols, state.emotes, state.kitty_mode, false)
+                }
             } else {
-                wrap_message_lines_opts(m, wrap_cols, state.emotes, state.kitty_mode, false)
+                wrap_message_lines_full(m, wrap_cols, state.emotes, state.kitty_mode, show_clock, v.width_method)
             }
             for j in 0..wrapped.len() {
                 let wl = wrapped[j].clone()
@@ -1197,7 +1195,7 @@ pub fn render_tui(
                 v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
                 used_cols += 2
                 v.span(tab.name, tui.Style { foreground: name_fg, background: bg, bold: is_active })
-                used_cols += display_col_len(tab.name)
+                used_cols += display_col_len_with(tab.name, v.width_method)
                 if tab.mentions > 0 {
                     let badge = " (!${tab.mentions})"
                     v.span(badge, tui.Style {
@@ -1205,14 +1203,14 @@ pub fn render_tui(
                         background: bg,
                         bold: true,
                     })
-                    used_cols += display_col_len(badge)
+                    used_cols += display_col_len_with(badge, v.width_method)
                 } else if tab.unread > 0 {
                     let badge = " (${tab.unread})"
                     v.span(badge, tui.Style {
                         foreground: tui.Color.rgb(145, 180, 255),
                         background: bg,
                     })
-                    used_cols += display_col_len(badge)
+                    used_cols += display_col_len_with(badge, v.width_method)
                 }
             }
             v.end(move tg)
@@ -1253,7 +1251,7 @@ pub fn render_tui(
         let ev_max = if cols.to_u64() > 16 { cols.to_u64() - 16 } else { 16 }
         v.rich(tui.TextOptions { background: ev_bg }) { mut v =>
             v.span(ev_badge, tui.Style { foreground: ev_fg, background: ev_bg, bold: true })
-            v.span(truncate_chars(sanitize_control_chars(ev_line), ev_max), tui.Style { foreground: tui.Color.rgb(238, 238, 245), background: ev_bg })
+            v.span(truncate_chars_with(sanitize_control_chars(ev_line), ev_max, v.width_method), tui.Style { foreground: tui.Color.rgb(238, 238, 245), background: ev_bg })
         }
         v.end(move ev_g)
     }
@@ -1354,14 +1352,14 @@ pub fn render_tui(
         let rbody = sanitize_control_chars(rt.parent_body)
         let max_left = if cols.to_u64() > 20 { cols.to_u64() - 18 } else { 16 }
         let rlabel = if rbody.is_empty() {
-            truncate_chars(rprefix, max_left)
+            truncate_chars_with(rprefix, max_left, v.width_method)
         } else {
-            let plen = display_col_len(rprefix)
+            let plen = display_col_len_with(rprefix, v.width_method)
             if max_left > plen + 4 {
-                let pview = truncate_chars(rbody, max_left - plen - 2)
+                let pview = truncate_chars_with(rbody, max_left - plen - 2, v.width_method)
                 "$rprefix: $pview"
             } else {
-                truncate_chars(rprefix, max_left)
+                truncate_chars_with(rprefix, max_left, v.width_method)
             }
         }
         v.text(rlabel, tui.TextOptions {
@@ -1465,6 +1463,12 @@ pub fn render_tui(
             background: input_bg,
         })
         v.end(move input_g)
+    }
+
+    if state.context_menu is .Some(menu) {
+        let (rx, ry, rw, rh) = context_menu_rect(menu, cols, rows)
+        placements = filter_placements_for_rect(placements, rx, ry, rw, rh)
+        render_context_menu(menu, cols, rows, mut v)
     }
 
     v.end(move root)

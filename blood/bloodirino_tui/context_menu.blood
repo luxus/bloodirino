@@ -1,0 +1,176 @@
+namespace bloodirino_tui
+
+/// Number of entries in the right-click user context menu.
+pub const CONTEXT_MENU_ITEM_COUNT: u64 = 7
+
+/// Right-click user context menu state anchored to a terminal cell coordinate.
+@derive(Eq, Show)
+pub struct UserContextMenu {
+    pub msg_index: u64
+    pub msg_id: str
+    pub channel: str
+    pub author: str
+    pub display_name: str
+    pub raw_text: str
+    pub anchor_col: u16
+    pub anchor_row: u16
+    pub selected: u64 = 0
+    pub is_ignored: bool = false
+}
+
+/// Computes the clamped 0-based `(x, y, w, h)` cell rectangle for `menu` inside a `(cols, rows)`
+/// terminal viewport, shifting left or upward when opened near an edge.
+pub fn context_menu_rect(menu: UserContextMenu, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+    let want_w: u16 = 32
+    let want_h: u16 = 11 // border(2) + header(1) + divider(1) + items(7)
+    let rw = if cols < want_w { if cols > 4 { cols } else { 4 } } else { want_w }
+    let rh = if rows < want_h { if rows > 4 { rows } else { 4 } } else { want_h }
+    let max_x: u16 = if cols > rw { cols - rw } else { 0 }
+    let max_y: u16 = if rows > rh { rows - rh } else { 0 }
+    let rx: u16 = if menu.anchor_col > max_x { max_x } else { menu.anchor_col }
+    let ry: u16 = if menu.anchor_row > max_y { max_y } else { menu.anchor_row }
+    (rx, ry, rw, rh)
+}
+
+/// Drops any 1-based direct Kitty placement that overlaps the 0-based menu rectangle
+/// `(rx, ry, rw, rh)` so emotes and badges never render on top of the popup menu.
+pub fn filter_placements_for_rect(
+    placements: Vec<PlannedEmotePlacement>,
+    rx: u16,
+    ry: u16,
+    rw: u16,
+    rh: u16,
+) -> Vec<PlannedEmotePlacement> {
+    let min_row: u64 = ry.to_u64() + 1
+    let max_row: u64 = min_row + rh.to_u64()
+    let min_col: u64 = rx.to_u64() + 1
+    let max_col: u64 = min_col + rw.to_u64()
+    let out: Vec<PlannedEmotePlacement> = []
+    for i in 0..placements.len() {
+        let p = placements[i]
+        let p_top = p.row_1based.to_u64()
+        let p_bot = p_top + p.rows.to_u64()
+        let p_left = p.col_1based.to_u64()
+        let p_right = p_left + p.cols.to_u64()
+        let overlaps = p_top < max_row && p_bot > min_row && p_left < max_col && p_right > min_col
+        if !overlaps {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn context_menu_label(menu: UserContextMenu, idx: u64) -> str {
+    match idx {
+        0 => "1. Profile & messages"
+        1 => "2. Reply to message"
+        2 => "3. Mention @${menu.author}"
+        3 => "4. Filter @${menu.author} in chat"
+        4 => if menu.is_ignored { "5. Unignore @${menu.author}" } else { "5. Ignore @${menu.author}" }
+        5 => "6. Timeout 10m"
+        _ => "7. Delete message"
+    }
+}
+
+priv fn menu_divider_text(inner_w: u64) -> str {
+    let out = ""
+    let count = if inner_w > 0 { inner_w } else { 1 }
+    let i: u64 = 0
+    while i < count {
+        out.push("─")
+        i += 1
+    }
+    out
+}
+
+/// Renders the pure right-click user context menu overlay at its clamped anchor coordinate.
+pub fn render_context_menu(
+    menu: UserContextMenu,
+    cols: u16,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) {
+    let (rx, ry, rw, rh) = context_menu_rect(menu, cols, rows)
+    let menu_bg = tui.Color.rgb(26, 23, 36)
+    let sel_bg = tui.Color.rgb(58, 44, 88)
+    let hover_bg = tui.Color.rgb(48, 38, 72)
+    let border_col = tui.Color.rgb(145, 70, 255)
+    let inner_w: u64 = if rw > 4 { (rw - 4).to_u64() } else { 4 }
+
+    let g = v.open_overlay("user_ctx_menu", tui.Overlay {
+        anchor: .Absolute,
+        offset_x: rx.to_i16(),
+        offset_y: ry.to_i16(),
+        width: .Fixed { cells: rw },
+        height: .Fixed { cells: rh },
+        background: menu_bg,
+        border: .Rounded,
+        border_color: border_col,
+        backdrop: true,
+        trap_focus: true,
+    })
+
+    let dn = if menu.display_name.is_empty() { menu.author } else { menu.display_name }
+    let raw_hdr = if !menu.author.is_empty() && !std.text.eq_fold(dn, menu.author) {
+        "@$dn (@${menu.author})"
+    } else {
+        "@$dn"
+    }
+    let hdr_text = truncate_chars_with(sanitize_control_chars(raw_hdr), inner_w, v.width_method)
+    let hdr_g = v.open_row_keyed("ctx_hdr", tui.Box {
+        background: menu_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text(hdr_text, tui.TextOptions {
+        foreground: tui.Color.rgb(215, 185, 255),
+        background: menu_bg,
+        bold: true,
+    })
+    v.end(move hdr_g)
+
+    let div_g = v.open_row_keyed("ctx_div", tui.Box {
+        background: menu_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text(menu_divider_text(inner_w), tui.TextOptions {
+        foreground: tui.Color.rgb(74, 62, 102),
+        background: menu_bg,
+    })
+    v.end(move div_g)
+
+    let max_items = if rh > 4 { (rh - 4).to_u64() } else { 0 }
+    let show_count = if max_items < CONTEXT_MENU_ITEM_COUNT { max_items } else { CONTEXT_MENU_ITEM_COUNT }
+    for i in 0..show_count {
+        let is_sel = i == menu.selected
+        let row_bg = if is_sel { sel_bg } else { menu_bg }
+        let is_mod = i == 5 || i == 6
+        let fg = if is_mod {
+            if is_sel { tui.Color.rgb(255, 175, 175) } else { tui.Color.rgb(235, 130, 130) }
+        } else if is_sel {
+            tui.Color.rgb(255, 255, 255)
+        } else {
+            tui.Color.rgb(225, 222, 238)
+        }
+        let label = truncate_chars_with(sanitize_control_chars(context_menu_label(menu, i)), inner_w, v.width_method)
+        let ig = v.open_row_keyed("ctx_item_$i", tui.Box {
+            background: row_bg,
+            hover_background: hover_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        v.text(label, tui.TextOptions {
+            foreground: fg,
+            background: row_bg,
+            bold: is_sel,
+        })
+        v.end(move ig)
+        v.on_click(UiMsg.ContextAction(i))
+    }
+
+    v.end(move g)
+}
