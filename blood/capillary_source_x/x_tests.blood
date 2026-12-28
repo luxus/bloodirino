@@ -1,0 +1,308 @@
+namespace capillary_source_x
+
+test "x_caps enforces unicode-only emotes, 280 chars, no mod, and auth gating" {
+    let unauth_no_ws = x_caps(XCapsOptions { authenticated: false, has_broadcast_chat: false })
+    assert(!unauth_no_ws.can_read_anon())
+    assert(!unauth_no_ws.can_send())
+    assert(!unauth_no_ws.can_reply())
+    assert(!unauth_no_ws.can_moderate())
+    assert(unauth_no_ws.limits.max_chars == 280)
+    assert(unauth_no_ws.emotes.has(capillary_caps.EMOTE_UNICODE))
+    assert(!unauth_no_ws.emotes.supports_any_image())
+    assert(!unauth_no_ws.emotes.supports_third_party())
+
+    let unauth_ws = x_caps(XCapsOptions { authenticated: false, has_broadcast_chat: true })
+    assert(unauth_ws.can_read_anon())
+    assert(!unauth_ws.can_send())
+    assert(!unauth_ws.can_reply())
+    assert(!unauth_ws.can_moderate())
+
+    let authed = x_caps(XCapsOptions { authenticated: true, has_broadcast_chat: false })
+    assert(authed.can_read_anon())
+    assert(authed.can_send())
+    assert(authed.can_reply())
+    assert(!authed.can_moderate())
+    assert(authed.limits.max_chars == 280)
+    assert(authed.emotes.has(capillary_caps.EMOTE_UNICODE))
+    assert(!authed.emotes.supports_any_image())
+}
+
+test "chatman auth, join, and chat framing encode nested JSON strings" {
+    let auth_frame = format_chatman_auth("tok\"abc")
+    let .Ok(ar) = try std.json.Value.parse(auth_frame) else {
+        assert(false)
+        return
+    }
+    assert(json_u64_or_zero(ar, "kind") == 3)
+    let auth_payload_str = json_str_or_empty(ar, "payload")
+    let .Ok(ap) = try std.json.Value.parse(auth_payload_str) else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(ap, "access_token") == "tok\"abc")
+
+    let join_frame = format_chatman_join("room-42")
+    let .Ok(jr) = try std.json.Value.parse(join_frame) else {
+        assert(false)
+        return
+    }
+    assert(json_u64_or_zero(jr, "kind") == 2)
+    let join_payload_str = json_str_or_empty(jr, "payload")
+    let .Ok(jp) = try std.json.Value.parse(join_payload_str) else {
+        assert(false)
+        return
+    }
+    assert(json_u64_or_zero(jp, "kind") == 1)
+    let join_body_str = json_str_or_empty(jp, "body")
+    let .Ok(jb) = try std.json.Value.parse(join_body_str) else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(jb, "room") == "room-42")
+
+    let chat_frame = format_chatman_chat("room-42", "hello \"world\"")
+    let .Ok(cr) = try std.json.Value.parse(chat_frame) else {
+        assert(false)
+        return
+    }
+    assert(json_u64_or_zero(cr, "kind") == 1)
+    let chat_payload_str = json_str_or_empty(cr, "payload")
+    let .Ok(cp) = try std.json.Value.parse(chat_payload_str) else {
+        assert(false)
+        return
+    }
+    let chat_body_str = json_str_or_empty(cp, "body")
+    let .Ok(cb) = try std.json.Value.parse(chat_body_str) else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(cb, "room") == "room-42")
+    assert(json_str_or_empty(cb, "body") == "hello \"world\"")
+}
+
+test "parse_chatman_frame parses nested chat, join, heart, ban, and invalid frames" {
+    let chat_json = "{\"kind\":1,\"payload\":\"{\\\"kind\\\":1,\\\"uuid\\\":\\\"m-1\\\",\\\"timestamp\\\":1700000000,\\\"sender\\\":{\\\"username\\\":\\\"alice\\\",\\\"display_name\\\":\\\"Alice\\\",\\\"verified\\\":true},\\\"body\\\":\\\"{\\\\\\\"body\\\\\\\":\\\\\\\"hello live\\\\\\\"}\\\"}\"}"
+    match parse_chatman_frame("1abc23", chat_json) {
+        .ChatMessage(msg) => {
+            assert(msg.id == "m-1")
+            assert(msg.source.platform == .X)
+            assert(msg.source.channel == "1abc23")
+            assert(msg.author == "alice")
+            assert(msg.display_name == "Alice")
+            assert(msg.raw_text == "hello live")
+            assert(msg.timestamp_ms == 1700000000000)
+            assert(msg.badges.len() == 1)
+            assert(msg.badges[0].name == "verified")
+            assert(msg.badges[0].version == "1")
+        }
+        _ => assert(false)
+    }
+
+    let join_json = "{\"kind\":2,\"payload\":\"{\\\"kind\\\":1,\\\"sender\\\":{\\\"username\\\":\\\"bob\\\"}}\"}"
+    assert(parse_chatman_frame("room1", join_json) == .Join { user: "bob" })
+
+    let heart_json = "{\"kind\":1,\"payload\":\"{\\\"kind\\\":2,\\\"sender\\\":{\\\"username\\\":\\\"carol\\\"}}\"}"
+    assert(parse_chatman_frame("room1", heart_json) == .Heart { user: "carol" })
+
+    let ban_json = "{\"kind\":1,\"payload\":\"{\\\"kind\\\":23,\\\"sender\\\":{\\\"username\\\":\\\"spammer\\\"}}\"}"
+    assert(parse_chatman_frame("room1", ban_json) == .Ban { user: "spammer" })
+
+    let sys_json = "{\"kind\":3,\"payload\":\"{\\\"ok\\\":true}\"}"
+    match parse_chatman_frame("room1", sys_json) {
+        .System(msg) => assert(msg.contains("accepted"))
+        _ => assert(false)
+    }
+
+    assert(parse_chatman_frame("room1", "not-json") == .Unknown)
+    assert(parse_chatman_frame("room1", "{}") == .Unknown)
+}
+
+test "parse_x_v2_search_response joins includes.users and reply references" {
+    let sample = """
+{
+  "data": [
+    {
+      "id": "1900000000000000002",
+      "text": "@host great stream!",
+      "author_id": "u1",
+      "created_at": "2025-01-02T03:04:05.250Z",
+      "conversation_id": "1900000000000000000",
+      "referenced_tweets": [
+        { "type": "replied_to", "id": "1900000000000000000" }
+      ]
+    },
+    {
+      "id": "1900000000000000001",
+      "text": "hello world",
+      "author_id": "u_missing"
+    }
+  ],
+  "includes": {
+    "users": [
+      { "id": "u1", "username": "alice_x", "name": "Alice X", "verified": true }
+    ]
+  },
+  "meta": { "newest_id": "1900000000000000002" }
+}
+"""
+    let page = parse_x_v2_search_response("1900000000000000000", sample)
+    assert(page.newest_id == "1900000000000000002")
+    assert(page.messages.len() == 2)
+
+    let m0 = page.messages[0]
+    assert(m0.id == "1900000000000000002")
+    assert(m0.source.platform == .X)
+    assert(m0.source.channel == "1900000000000000000")
+    assert(m0.author == "alice_x")
+    assert(m0.display_name == "Alice X")
+    assert(m0.raw_text == "@host great stream!")
+    assert(m0.badges.len() == 1)
+    assert(m0.badges[0].name == "verified")
+    assert(m0.badges[0].version == "1")
+    assert(m0.timestamp_ms > 0)
+    match m0.reply {
+        .Some(r) => {
+            assert(r.parent_msg_id == "1900000000000000000")
+            assert(r.thread_parent_msg_id == "1900000000000000000")
+            assert(r.source.platform == .X)
+        }
+        .None => assert(false)
+    }
+
+    let m1 = page.messages[1]
+    assert(m1.author == "u_missing")
+    assert(m1.badges.is_empty())
+    assert(m1.reply.is_none())
+
+    let bad = parse_x_v2_search_response("123", "{bad")
+    assert(bad.newest_id.is_empty())
+    assert(bad.messages.is_empty())
+}
+
+test "build_x_v2_reply_json and is_x_tweet_id" {
+    assert(is_x_tweet_id("1234567890"))
+    assert(!is_x_tweet_id(""))
+    assert(!is_x_tweet_id("123abc"))
+    assert(!is_x_tweet_id("-123"))
+
+    let plain = build_x_v2_reply_json("hi", .None)
+    let .Ok(pr) = try std.json.Value.parse(plain) else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(pr, "text") == "hi")
+    assert(pr.get_view("reply").is_none())
+
+    let reply = build_x_v2_reply_json("hey \"you\"", .Some("987654321"))
+    let .Ok(rr) = try std.json.Value.parse(reply) else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(rr, "text") == "hey \"you\"")
+    let .Some(r_obj) = rr.get_view("reply") else {
+        assert(false)
+        return
+    }
+    assert(json_str_or_empty(r_obj, "in_reply_to_tweet_id") == "987654321")
+}
+
+test "validate_chatman_endpoint and build_x_v2_search_url" {
+    assert((try validate_chatman_endpoint("wss://chat.pscp.tv/chatapi/v1/chatnow")) is .Ok(_))
+    assert((try validate_chatman_endpoint("ws://chat.pscp.tv/chatapi/v1/chatnow")) is .Err(.InvalidInput(_)))
+    assert((try validate_chatman_endpoint("https://chat.pscp.tv/")) is .Err(.InvalidInput(_)))
+    assert((try validate_chatman_endpoint("wss://")) is .Err(.InvalidInput(_)))
+    assert((try validate_chatman_endpoint("")) is .Err(.InvalidInput(_)))
+    assert((try validate_chatman_endpoint("wss://example.com/\r\n")) is .Err(.InvalidInput(_)))
+
+    let id_url = try build_x_v2_search_url("123456789", "123456780")
+    assert(id_url is .Ok(_))
+    let .Ok(iu) = id_url else {
+        assert(false)
+        return
+    }
+    assert(iu.contains("conversation_id%3A123456789"))
+    assert(iu.contains("&since_id=123456780"))
+
+    let handle_url = try build_x_v2_search_url("@capillary", "")
+    assert(handle_url is .Ok(_))
+    let .Ok(hu) = handle_url else {
+        assert(false)
+        return
+    }
+    assert(hu.contains("to%3Acapillary"))
+    assert(hu.contains("from%3Acapillary"))
+}
+
+test "fetch_x_v2_replies handles HTTP status codes cleanly via Client.Stub" {
+    let body_ok = std.bytes.of_str("{\"data\":[{\"id\":\"42\",\"text\":\"yo\",\"author_id\":\"u1\"}],\"includes\":{\"users\":[{\"id\":\"u1\",\"username\":\"dev\",\"name\":\"Dev\",\"verified\":false}]},\"meta\":{\"newest_id\":\"42\"}}")
+    let cfg_ok = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 200, body: body_ok }),
+    }
+    provide { http.Client.Stub(move cfg_ok) } {
+        let res = try fetch_x_v2_replies("42", "secret-token", "")
+        match res {
+            .Ok(page) => {
+                assert(page.newest_id == "42")
+                assert(page.messages.len() == 1)
+                assert(page.messages[0].author == "dev")
+            }
+            .Err(_) => assert(false)
+        }
+    }
+
+    let cfg_401 = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 401 }),
+    }
+    provide { http.Client.Stub(move cfg_401) } {
+        assert((try fetch_x_v2_replies("42", "bad", "")) is .Err(.Unauthorized(_)))
+    }
+
+    let cfg_429 = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 429 }),
+    }
+    provide { http.Client.Stub(move cfg_429) } {
+        assert((try fetch_x_v2_replies("42", "tok", "")) is .Err(.RateLimited(_)))
+    }
+
+    let cfg_500 = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 500 }),
+    }
+    provide { http.Client.Stub(move cfg_500) } {
+        assert((try fetch_x_v2_replies("42", "tok", "")) is .Err(.Http(_)))
+    }
+}
+
+test "post_x_v2_message enforces 280 char cap and handles API replies" {
+    let too_long = ""
+    for _ in 0..281 {
+        too_long.push("a")
+    }
+    let ok_body = std.bytes.of_str("{\"data\":{\"id\":\"999\",\"text\":\"ok\"}}")
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 201, body: ok_body }),
+    }
+    provide { http.Client.Stub(move cfg) } {
+        assert((try post_x_v2_message("tok", too_long, .None)) is .Err(.InvalidInput(_)))
+        assert((try post_x_v2_message("tok", "   ", .None)) is .Err(.InvalidInput(_)))
+        assert((try post_x_v2_message("tok", "hi", .Some("not-digits"))) is .Err(.InvalidInput(_)))
+        assert((try post_x_v2_message("", "hi", .None)) is .Err(.Unauthorized(_)))
+        assert((try post_x_v2_message("tok", "hello", .Some("123"))) is .Ok("999"))
+    }
+}
+
+test "connect_chatman_ws rejects non-wss scheme before dialing" {
+    let rejected = false
+    provide { std.sys.Host, http.DnsLookup } {
+        let res = try connect_chatman_ws("ws://example.com/chat", "tok", "room", 1000)
+        match move res {
+            .Ok(conn) => {
+                conn.abort()
+            }
+            .Err(.InvalidInput(_)) => {
+                rejected = true
+            }
+            .Err(_) => {}
+        }
+    }
+    assert(rejected)
+}

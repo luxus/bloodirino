@@ -1,0 +1,33 @@
+namespace capillary_source_x
+
+/// Configuration flags for computing effective X.com source capabilities.
+@derive(Copy, Eq, Show)
+pub struct XCapsOptions {
+    pub authenticated: bool = false
+    pub has_broadcast_chat: bool = false
+}
+
+/// Returns effective X.com source capabilities for the current authentication
+/// and live broadcast Chatman WebSocket configuration.
+///
+/// X supports Unicode emoji only (`EMOTE_UNICODE`), up to 280 characters per
+/// message, native replies when authenticated, and no moderation actions.
+/// When neither authenticated nor connected to a live broadcast chat endpoint,
+/// `CAP_READ_ANON` is cleared because X API v2 search requires a bearer token.
+pub fn x_caps(opts: XCapsOptions) -> capillary_caps.SourceCaps {
+    let base = capillary_caps.default_source_caps(.X)
+    let features = if !opts.authenticated && !opts.has_broadcast_chat {
+        base.features.without(capillary_caps.CAP_READ_ANON)
+    } else {
+        base.features
+    }
+    let adjusted = capillary_caps.SourceCaps {
+        platform: base.platform,
+        features,
+        emotes: base.emotes,
+        moderation: base.moderation,
+        limits: base.limits,
+        auth_kind: base.auth_kind,
+    }
+    adjusted.effective_for_auth(opts.authenticated)
+}

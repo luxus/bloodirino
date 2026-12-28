@@ -1,0 +1,603 @@
+namespace capillary_source_x
+
+/// Parsed event decoded from a Chatman (X Live Broadcast / Periscope) WebSocket frame.
+@derive(Eq)
+pub enum XChatEvent {
+    ChatMessage(capillary_core.ChatMessage)
+    Join { user: str }
+    Heart { user: str }
+    Ban { user: str }
+    System(str)
+    Unknown
+}
+
+/// One page of messages returned by X API v2 recent conversation/reply search.
+@derive(Eq)
+pub struct XPollPage {
+    pub newest_id: str
+    pub messages: Vec<capillary_core.ChatMessage>
+}
+
+priv struct XUserInfo {
+    username: str
+    display_name: str
+    verified: bool
+}
+
+priv fn json_str_or_empty(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_bool_or_false(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn json_u64_or_zero(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn parse_nested_json_field(obj: view std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    if field.is_object() {
+        return .Some(field.to_owned())
+    }
+    if field.as_str() is .Some(raw) && !raw.is_empty() {
+        if (try std.json.Value.parse(raw)) is .Ok(parsed) && parsed.is_object() {
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn extract_sender_identity(
+    payload: view std.json.Value,
+    body_opt: Option<view std.json.Value>,
+) -> (str, str, bool) {
+    let username = ""
+    let display_name = ""
+    let verified = false
+
+    if payload.get_view("sender") is .Some(sender) && sender.is_object() {
+        username = json_str_or_empty(sender, "username")
+        display_name = json_str_or_empty(sender, "display_name")
+        if display_name.is_empty() {
+            display_name = json_str_or_empty(sender, "name")
+        }
+        verified = json_bool_or_false(sender, "verified")
+        if !verified {
+            let vtype = json_str_or_empty(sender, "verified_type")
+            if !vtype.is_empty() && vtype != "none" {
+                verified = true
+            }
+        }
+    }
+
+    if body_opt is .Some(body) {
+        if username.is_empty() {
+            username = json_str_or_empty(body, "username")
+        }
+        if display_name.is_empty() {
+            display_name = json_str_or_empty(body, "displayName")
+        }
+        if display_name.is_empty() {
+            display_name = json_str_or_empty(body, "display_name")
+        }
+        if !verified && json_bool_or_false(body, "verified") {
+            verified = true
+        }
+    }
+
+    if username.is_empty() {
+        username = json_str_or_empty(payload, "username")
+    }
+    if username.is_empty() && !display_name.is_empty() {
+        username = display_name.clone()
+    }
+    if display_name.is_empty() {
+        display_name = username.clone()
+    }
+    (username, display_name, verified)
+}
+
+priv fn extract_chatman_timestamp_ms(
+    payload: view std.json.Value,
+    body_opt: Option<view std.json.Value>,
+) -> u64 {
+    let ts = json_u64_or_zero(payload, "timestamp")
+    if ts == 0 && body_opt is .Some(body) {
+        ts = json_u64_or_zero(body, "timestamp")
+        if ts == 0 {
+            ts = json_u64_or_zero(body, "ntpForLiveFrame")
+        }
+    }
+    // Normalize seconds and nanoseconds to milliseconds when unambiguous.
+    if ts > 0 && ts < 100000000000 {
+        ts * 1000
+    } else if ts > 100000000000000000 {
+        ts / 1000000
+    } else {
+        ts
+    }
+}
+
+priv fn x_source_id(channel_key: str) -> capillary_core.ChannelId {
+    let normalized = capillary_core.normalize_channel_for_platform(.X, channel_key)
+    let channel = if normalized.is_empty() {
+        channel_key.trim()
+    } else {
+        normalized
+    }
+    capillary_core.ChannelId {
+        platform: .X,
+        channel,
+    }
+}
+
+/// Returns `true` if `s` is non-empty and contains only ASCII digits (`0`..`9`).
+pub fn is_x_tweet_id(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats a Chatman WebSocket authentication frame (`kind: 3`).
+pub fn format_chatman_auth(access_token: str) -> str {
+    let inner = std.json.Writer.new()
+    inner.begin_object()
+    inner.field_str("access_token", access_token)
+    inner.end_object()
+    let payload = inner.finish()
+
+    let outer = std.json.Writer.new()
+    outer.begin_object()
+    outer.field_u64("kind", 3)
+    outer.field_str("payload", payload)
+    outer.end_object()
+    outer.finish()
+}
+
+/// Formats a Chatman WebSocket room join control frame (`kind: 2`, inner `kind: 1`).
+pub fn format_chatman_join(room: str) -> str {
+    let body_w = std.json.Writer.new()
+    body_w.begin_object()
+    body_w.field_str("room", room)
+    body_w.end_object()
+    let body_json = body_w.finish()
+
+    let payload_w = std.json.Writer.new()
+    payload_w.begin_object()
+    payload_w.field_str("body", body_json)
+    payload_w.field_u64("kind", 1)
+    payload_w.end_object()
+    let payload_json = payload_w.finish()
+
+    let outer = std.json.Writer.new()
+    outer.begin_object()
+    outer.field_u64("kind", 2)
+    outer.field_str("payload", payload_json)
+    outer.end_object()
+    outer.finish()
+}
+
+/// Formats a Chatman WebSocket chat message frame (`kind: 1`).
+pub fn format_chatman_chat(room: str, body: str) -> str {
+    let body_w = std.json.Writer.new()
+    body_w.begin_object()
+    body_w.field_str("body", body)
+    body_w.field_str("room", room)
+    body_w.end_object()
+    let body_json = body_w.finish()
+
+    let payload_w = std.json.Writer.new()
+    payload_w.begin_object()
+    payload_w.field_str("body", body_json)
+    payload_w.field_u64("kind", 1)
+    payload_w.end_object()
+    let payload_json = payload_w.finish()
+
+    let outer = std.json.Writer.new()
+    outer.begin_object()
+    outer.field_u64("kind", 1)
+    outer.field_str("payload", payload_json)
+    outer.end_object()
+    outer.finish()
+}
+
+priv struct ChatmanMsgFields {
+    channel_key: str
+    id: str
+    author: str
+    display_name: str
+    verified: bool
+    timestamp_ms: u64
+    text: str
+}
+
+priv fn make_chatman_message(move f: ChatmanMsgFields) -> capillary_core.ChatMessage {
+    let badges: Vec<capillary_core.Badge> = []
+    if f.verified {
+        badges.push(capillary_core.Badge { name: "verified", version: "1" })
+    }
+    let color = capillary_core.default_user_color(f.author)
+    capillary_core.ChatMessage {
+        id: f.id,
+        source: x_source_id(f.channel_key),
+        timestamp_ms: f.timestamp_ms,
+        author: f.author,
+        display_name: f.display_name,
+        color: .Some(color),
+        badges,
+        raw_text: f.text.clone(),
+        segments: [.Text(f.text)],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+}
+
+priv fn classify_body_type(body_opt: Option<view std.json.Value>) -> str {
+    let .Some(body) = body_opt else { return "" }
+    capillary_core.ascii_lower_str(json_str_or_empty(body, "type"))
+}
+
+/// Parses a single Chatman (X Live Broadcast / Periscope) WebSocket JSON frame.
+/// Handles double-encoded `payload` and `body` JSON strings as well as direct objects.
+pub fn parse_chatman_frame(channel_key: str, raw_json: str) -> XChatEvent {
+    let .Ok(root) = try std.json.Value.parse(raw_json) else { return .Unknown }
+    if !root.is_object() {
+        return .Unknown
+    }
+    let outer_kind = json_u64_or_zero(root, "kind")
+    let payload_opt = parse_nested_json_field(root, "payload")
+    let .Some(payload) = payload_opt else { return .Unknown }
+
+    let inner_kind = json_u64_or_zero(payload, "kind")
+    let body_opt = parse_nested_json_field(payload, "body")
+    let body_view: Option<view std.json.Value> = match body_opt {
+        .Some(b) => .Some(b)
+        .None => .None
+    }
+    let (username, display_name, verified) = extract_sender_identity(payload, body_view)
+    let actor = if username.is_empty() { "unknown" } else { username.clone() }
+    let body_type = classify_body_type(body_view)
+
+    // Control frames (outer kind == 2) carry join, leave, ban, or system notices.
+    if outer_kind == 2 {
+        if body_type == "ban" || inner_kind == 2 || inner_kind == 23 || inner_kind == 40 {
+            return .Ban { user: actor }
+        }
+        if inner_kind == 1 || body_type == "join" {
+            if username.is_empty() {
+                if body_view is .Some(b) {
+                    let room = json_str_or_empty(b, "room")
+                    if !room.is_empty() {
+                        return .System("Joined room $room")
+                    }
+                }
+            }
+            return .Join { user: actor }
+        }
+        if body_view is .Some(b) {
+            let msg = json_str_or_empty(b, "body")
+            if !msg.is_empty() {
+                return .System(msg)
+            }
+        }
+        return .Unknown
+    }
+
+    // Auth frames (outer kind == 3).
+    if outer_kind == 3 {
+        let ok = json_bool_or_false(payload, "ok")
+        let msg = json_str_or_empty(payload, "message")
+        if !msg.is_empty() {
+            return .System(msg)
+        }
+        if ok {
+            return .System("Chatman authentication accepted")
+        }
+        return .System("Chatman authentication frame received")
+    }
+
+    // Chat/event frames (outer kind == 1).
+    if outer_kind == 1 {
+        if body_type == "ban" || inner_kind == 23 || inner_kind == 40 {
+            return .Ban { user: actor }
+        }
+        if body_type == "heart" || inner_kind == 2 {
+            return .Heart { user: actor }
+        }
+        if body_type == "join" || inner_kind == 3 {
+            return .Join { user: actor }
+        }
+        if body_type == "system" || inner_kind == 4 {
+            let sys_text = if body_view is .Some(b) {
+                let t = json_str_or_empty(b, "body")
+                if t.is_empty() { json_str_or_empty(b, "message") } else { t }
+            } else {
+                ""
+            }
+            return .System(sys_text)
+        }
+
+        let text = if body_view is .Some(b) {
+            json_str_or_empty(b, "body")
+        } else {
+            json_str_or_empty(payload, "body")
+        }
+        if !text.is_empty() {
+            let id = if body_view is .Some(b) {
+                let bid = json_str_or_empty(b, "uuid")
+                if bid.is_empty() { json_str_or_empty(b, "id") } else { bid }
+            } else {
+                ""
+            }
+            if id.is_empty() {
+                id = json_str_or_empty(payload, "uuid")
+            }
+            if id.is_empty() {
+                id = json_str_or_empty(payload, "id")
+            }
+            let ts_ms = extract_chatman_timestamp_ms(payload, body_view)
+            return .ChatMessage(make_chatman_message(ChatmanMsgFields {
+                channel_key: channel_key.clone(),
+                id,
+                author: actor,
+                display_name: if display_name.is_empty() { username } else { display_name },
+                verified,
+                timestamp_ms: ts_ms,
+                text,
+            }))
+        }
+    }
+
+    .Unknown
+}
+
+priv fn parse_iso_digit_pair(s: str, pos: u64) -> Option<u64> {
+    if pos + 2 > s.len() {
+        return .None
+    }
+    let b0 = s.byte(pos)
+    let b1 = s.byte(pos + 1)
+    if b0 < '0' || b0 > '9' || b1 < '0' || b1 > '9' {
+        return .None
+    }
+    .Some((b0 - '0').to_u64() * 10 + (b1 - '0').to_u64())
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        _ => 30
+    }
+}
+
+priv fn parse_rfc3339_ms(s: str) -> u64 {
+    // Expects prefix "YYYY-MM-DDTHH:MM:SS"
+    if s.len() < 19 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(13) != ':' || s.byte(16) != ':' {
+        return 0
+    }
+    let sep = s.byte(10)
+    if sep != 'T' && sep != ' ' {
+        return 0
+    }
+    let .Some(yh) = parse_iso_digit_pair(s, 0) else { return 0 }
+    let .Some(yl) = parse_iso_digit_pair(s, 2) else { return 0 }
+    let year = yh * 100 + yl
+    if year < 1970 {
+        return 0
+    }
+    let .Some(month) = parse_iso_digit_pair(s, 5) else { return 0 }
+    let .Some(day) = parse_iso_digit_pair(s, 8) else { return 0 }
+    let .Some(hour) = parse_iso_digit_pair(s, 11) else { return 0 }
+    let .Some(min) = parse_iso_digit_pair(s, 14) else { return 0 }
+    let .Some(sec) = parse_iso_digit_pair(s, 17) else { return 0 }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+        return 0
+    }
+    let days: u64 = 0
+    for y in 1970..year {
+        days += if is_leap_year(y) { 366 } else { 365 }
+    }
+    for m in 1..month {
+        days += days_in_month(year, m)
+    }
+    days += day - 1
+    let millis: u64 = 0
+    if s.len() > 20 && s.byte(19) == '.' {
+        let scale: u64 = 100
+        let pos: u64 = 20
+        while pos < s.len() && scale > 0 {
+            let d = s.byte(pos)
+            if d < '0' || d > '9' {
+                break
+            }
+            millis += (d - '0').to_u64() * scale
+            scale = scale / 10
+            pos += 1
+        }
+    }
+    ((days * 86400 + hour * 3600 + min * 60 + sec) * 1000) + millis
+}
+
+priv fn parse_includes_users(root: view std.json.Value) -> Map<str, XUserInfo> {
+    let users: Map<str, XUserInfo> = Map.new()
+    let .Some(includes) = root.get_view("includes") else { return users }
+    if !includes.is_object() {
+        return users
+    }
+    let .Some(arr) = includes.get_view("users") else { return users }
+    if !arr.is_array() {
+        return users
+    }
+    for i in 0..arr.len() {
+        let .Some(u) = arr.at_view(i) else { continue }
+        if !u.is_object() {
+            continue
+        }
+        let uid = json_str_or_empty(u, "id")
+        if uid.is_empty() {
+            continue
+        }
+        let username = json_str_or_empty(u, "username")
+        let name = json_str_or_empty(u, "name")
+        let verified = json_bool_or_false(u, "verified")
+        if !verified {
+            let vtype = json_str_or_empty(u, "verified_type")
+            if !vtype.is_empty() && vtype != "none" {
+                verified = true
+            }
+        }
+        users.insert(uid, XUserInfo {
+            username,
+            display_name: if name.is_empty() { username.clone() } else { name },
+            verified,
+        })
+    }
+    users
+}
+
+priv fn parse_reply_parent(
+    source: capillary_core.ChannelId,
+    tweet: view std.json.Value,
+) -> Option<capillary_core.ReplyInfo> {
+    let conv_id = json_str_or_empty(tweet, "conversation_id")
+    let .Some(refs) = tweet.get_view("referenced_tweets") else { return .None }
+    if !refs.is_array() {
+        return .None
+    }
+    for i in 0..refs.len() {
+        let .Some(rt) = refs.at_view(i) else { continue }
+        if !rt.is_object() {
+            continue
+        }
+        if json_str_or_empty(rt, "type") == "replied_to" {
+            let parent_id = json_str_or_empty(rt, "id")
+            if !parent_id.is_empty() {
+                return .Some(capillary_core.ReplyInfo {
+                    source: source.clone(),
+                    parent_msg_id: parent_id,
+                    parent_user_login: "",
+                    parent_display_name: "",
+                    parent_body: "",
+                    thread_parent_msg_id: conv_id,
+                    thread_parent_user_login: "",
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Parses an X API v2 recent search JSON payload (`data[]` + `includes.users[]` + `meta.newest_id`)
+/// into an `XPollPage` of normalized `capillary_core.ChatMessage` values.
+pub fn parse_x_v2_search_response(channel_key: str, json_str: str) -> XPollPage {
+    let empty = XPollPage { newest_id: "", messages: [] }
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return empty }
+    if !root.is_object() {
+        return empty
+    }
+    let newest_id = ""
+    if root.get_view("meta") is .Some(meta) && meta.is_object() {
+        newest_id = json_str_or_empty(meta, "newest_id")
+    }
+    let users = parse_includes_users(root)
+    let source = x_source_id(channel_key)
+    let messages: Vec<capillary_core.ChatMessage> = []
+
+    if root.get_view("data") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let .Some(tw) = arr.at_view(i) else { continue }
+            if !tw.is_object() {
+                continue
+            }
+            let id = json_str_or_empty(tw, "id")
+            let text = json_str_or_empty(tw, "text")
+            if id.is_empty() {
+                continue
+            }
+            if newest_id.is_empty() {
+                newest_id = id.clone()
+            }
+            let author_id = json_str_or_empty(tw, "author_id")
+            let (author, display_name, verified) = match users.get_view(author_id) {
+                .Some(u) => {
+                    let login = if u.username.is_empty() { author_id.clone() } else { u.username.clone() }
+                    let disp = if u.display_name.is_empty() { login.clone() } else { u.display_name.clone() }
+                    (login, disp, u.verified)
+                }
+                .None => {
+                    let fallback = if author_id.is_empty() { "x_user" } else { author_id.clone() }
+                    (fallback.clone(), fallback, false)
+                }
+            }
+            let badges: Vec<capillary_core.Badge> = []
+            if verified {
+                badges.push(capillary_core.Badge { name: "verified", version: "1" })
+            }
+            let created_at = json_str_or_empty(tw, "created_at")
+            let timestamp_ms = parse_rfc3339_ms(created_at)
+            let reply = parse_reply_parent(source, tw)
+            let color = capillary_core.default_user_color(author)
+
+            messages.push(capillary_core.ChatMessage {
+                id,
+                source: source.clone(),
+                timestamp_ms,
+                author,
+                display_name,
+                color: .Some(color),
+                badges,
+                raw_text: text.clone(),
+                segments: [.Text(text)],
+                kind: .Chat,
+                deleted: false,
+                is_mention: false,
+                reply,
+            })
+        }
+    }
+
+    XPollPage {
+        newest_id,
+        messages,
+    }
+}
+
+/// Builds the JSON request body for `POST /2/tweets` with an optional reply target.
+pub fn build_x_v2_reply_json(text: str, reply_to_tweet_id: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", text)
+    if reply_to_tweet_id is .Some(parent_id) && !parent_id.is_empty() {
+        w.key("reply")
+        w.begin_object()
+        w.field_str("in_reply_to_tweet_id", parent_id)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
