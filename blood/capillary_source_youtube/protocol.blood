@@ -1,0 +1,478 @@
+namespace capillary_source_youtube
+
+/// Maximum Unicode scalar characters accepted by YouTube Live Chat messages.
+pub const YT_MAX_MESSAGE_CHARS: u64 = 200
+/// Minimum polling interval enforced for YouTube Live Chat polls (ms).
+pub const YT_MIN_POLL_MS: u64 = 1500
+/// Maximum polling interval enforced for YouTube Live Chat polls (ms).
+pub const YT_MAX_POLL_MS: u64 = 30000
+/// Default polling interval when the API omits or zeroes the hint (ms).
+pub const YT_DEFAULT_POLL_MS: u64 = 5000
+/// Fallback InnerTube WEB client version when omitted from bootstrap HTML.
+pub const YT_DEFAULT_CLIENT_VERSION: str = "2.20250101.00.00"
+
+/// Live broadcast metadata resolved from YouTube Data API v3 `/videos`.
+@derive(Eq, Show)
+pub struct YtVideoLiveInfo {
+    pub video_id: str
+    pub live_chat_id: str
+    pub stream_status: capillary_core.StreamStatus
+}
+
+/// One page of normalized YouTube Live Chat messages and deletions.
+@derive(Eq)
+pub struct YtPollPage {
+    pub next_token: str
+    pub polling_interval_ms: u64
+    pub messages: Vec<capillary_core.ChatMessage>
+    pub deleted_ids: Vec<str>
+}
+
+/// Bootstrap credentials scraped from public YouTube `live_chat`/`watch` HTML.
+@derive(Eq, Show)
+pub struct YtInnerTubeBootstrap {
+    pub api_key: str
+    pub continuation: str
+    pub client_version: str
+}
+
+/// Clamps a polling interval hint to `[YT_MIN_POLL_MS..YT_MAX_POLL_MS]`.
+pub fn clamp_yt_poll_interval(ms: u64) -> u64 {
+    if ms == 0 {
+        return YT_DEFAULT_POLL_MS
+    }
+    if ms < YT_MIN_POLL_MS {
+        return YT_MIN_POLL_MS
+    }
+    if ms > YT_MAX_POLL_MS {
+        return YT_MAX_POLL_MS
+    }
+    ms
+}
+
+priv fn yt_source(channel_key: str) -> capillary_core.ChannelId {
+    capillary_core.ChannelId { platform: .YouTube, channel: channel_key.clone() }
+}
+
+priv fn j_str(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn j_bool(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn j_u64(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n
+            .None => match x.as_str() {
+                .Some(s) => parse_ascii_u64(s)
+                .None => 0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_ascii_u64(s: str) -> u64 {
+    let out: u64 = 0
+    let seen = false
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= '0' && ch <= '9' {
+            out = out * 10 + (ch - '0').to_u64()
+            seen = true
+        } else if seen {
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_digits_slice(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() {
+        return .None
+    }
+    let val: i64 = 0
+    for i in 0..count {
+        let ch = s.byte(start + i)
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        val = val * 10 + (ch - '0').to_i64()
+    }
+    .Some(val)
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_rfc3339_ms(s: str) -> u64 {
+    if s.len() < 19 {
+        return 0
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(13) != ':' || s.byte(16) != ':' {
+        return 0
+    }
+    let .Some(yr) = parse_digits_slice(s, 0, 4) else { return 0 }
+    let .Some(mo) = parse_digits_slice(s, 5, 2) else { return 0 }
+    let .Some(dy) = parse_digits_slice(s, 8, 2) else { return 0 }
+    let .Some(hr) = parse_digits_slice(s, 11, 2) else { return 0 }
+    let .Some(mn) = parse_digits_slice(s, 14, 2) else { return 0 }
+    let .Some(sc) = parse_digits_slice(s, 17, 2) else { return 0 }
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 {
+        return 0
+    }
+    let days = days_from_civil(yr, mo, dy)
+    let secs = days * 86400 + hr * 3600 + mn * 60 + sc
+    if secs < 0 {
+        return 0
+    }
+    let ms: u64 = secs.to_u64() * 1000
+    if s.len() > 20 && s.byte(19) == '.' {
+        let frac: u64 = 0
+        let scale: u64 = 100
+        let pos: u64 = 20
+        while pos < s.len() && scale > 0 {
+            let ch = s.byte(pos)
+            if ch < '0' || ch > '9' {
+                break
+            }
+            frac += (ch - '0').to_u64() * scale
+            scale = scale / 10
+            pos += 1
+        }
+        ms += frac
+    }
+    ms
+}
+
+priv fn superchat_tier_color(tier: u64) -> str {
+    match tier {
+        1 => "#1565c0"
+        2 => "#00b8d4"
+        3 => "#00bfa5"
+        4 => "#ffb300"
+        5 => "#e65100"
+        6 => "#c2185b"
+        7 => "#d00000"
+        _ => "#1565c0"
+    }
+}
+
+priv fn parse_author_badges_data_api(author: view std.json.Value) -> Vec<capillary_core.Badge> {
+    let badges: Vec<capillary_core.Badge> = []
+    if j_bool(author, "isChatOwner") {
+        badges.push(capillary_core.Badge { name: "broadcaster", version: "1" })
+    }
+    if j_bool(author, "isChatModerator") {
+        badges.push(capillary_core.Badge { name: "moderator", version: "1" })
+    }
+    if j_bool(author, "isChatSponsor") {
+        badges.push(capillary_core.Badge { name: "subscriber", version: "1" })
+    }
+    if j_bool(author, "isVerified") {
+        badges.push(capillary_core.Badge { name: "verified", version: "1" })
+    }
+    badges
+}
+
+priv fn pick_https_thumbnail(thumbs: view std.json.Value) -> str {
+    let keys: [str; 3] = ["high", "medium", "default"]
+    for i in 0..3 {
+        if thumbs.get_view(keys[i]) is .Some(obj) && obj.is_object() {
+            let url = j_str(obj, "url")
+            if url.starts_with("https://") {
+                return url
+            }
+        }
+    }
+    ""
+}
+
+/// Parses YouTube Data API v3 `/videos?part=liveStreamingDetails,snippet` response JSON.
+pub fn parse_yt_video_live_info(video_id: str, json_str: str) -> Option<YtVideoLiveInfo> {
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return .None }
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(items) = root.get_view("items") else { return .None }
+    if !items.is_array() || items.len() == 0 {
+        return .None
+    }
+    let .Some(item) = items.at_view(0) else { return .None }
+    if !item.is_object() {
+        return .None
+    }
+    let resolved_id = j_str(item, "id")
+    if resolved_id.is_empty() {
+        resolved_id = video_id.clone()
+    }
+    let live_chat_id = ""
+    let viewer_count: u64 = 0
+    let actual_end = ""
+    if item.get_view("liveStreamingDetails") is .Some(details) && details.is_object() {
+        live_chat_id = j_str(details, "activeLiveChatId")
+        viewer_count = j_u64(details, "concurrentViewers")
+        actual_end = j_str(details, "actualEndTime")
+    }
+    let title = ""
+    let game = ""
+    let logo_url = ""
+    let is_live = false
+    if item.get_view("snippet") is .Some(snippet) && snippet.is_object() {
+        title = j_str(snippet, "title")
+        game = j_str(snippet, "channelTitle")
+        let lbc = capillary_core.ascii_lower_str(j_str(snippet, "liveBroadcastContent"))
+        is_live = lbc == "live"
+        if snippet.get_view("thumbnails") is .Some(thumbs) && thumbs.is_object() {
+            logo_url = pick_https_thumbnail(thumbs)
+        }
+    }
+    if !is_live && !live_chat_id.is_empty() && actual_end.is_empty() {
+        is_live = true
+    }
+    .Some(YtVideoLiveInfo {
+        video_id: resolved_id,
+        live_chat_id,
+        stream_status: capillary_core.StreamStatus {
+            is_live,
+            viewer_count,
+            title,
+            game,
+            logo_url,
+        },
+    })
+}
+
+priv fn make_yt_message(
+    channel_key: str
+    move id: str
+    timestamp_ms: u64
+    author_name: str
+    move badges: Vec<capillary_core.Badge>
+    move raw_text: str
+    move segments: Vec<capillary_core.MessageSegment>
+    kind: capillary_core.MessageKind
+    move native_emotes: Vec<capillary_core.NativeEmoteRange>
+    move monetary: Option<capillary_core.MonetaryInfo>
+    move event_kind: str
+) -> capillary_core.ChatMessage {
+    let display = if author_name.is_empty() { "YouTube" } else { author_name.clone() }
+    let color = capillary_core.default_user_color(display)
+    capillary_core.ChatMessage {
+        id,
+        source: yt_source(channel_key),
+        timestamp_ms,
+        author: display.clone(),
+        display_name: display,
+        color: .Some(color),
+        badges,
+        raw_text,
+        segments,
+        kind,
+        deleted: false,
+        is_mention: false,
+        native_emotes,
+        reply: .None,
+        monetary,
+        is_highlight: false,
+        is_first_msg: false,
+        event_kind,
+        is_historical: false,
+    }
+}
+
+priv fn parse_data_api_item(channel_key: str, item: view std.json.Value, mut page: YtPollPage) {
+    if !item.is_object() {
+        return
+    }
+    let msg_id = j_str(item, "id")
+    let .Some(snippet) = item.get_view("snippet") else { return }
+    if !snippet.is_object() {
+        return
+    }
+    let kind_str = j_str(snippet, "type")
+    if kind_str == "messageDeletedEvent" {
+        if snippet.get_view("messageDeletedDetails") is .Some(det) && det.is_object() {
+            let del_id = j_str(det, "deletedMessageId")
+            if !del_id.is_empty() {
+                page.deleted_ids.push(del_id)
+            }
+        }
+        return
+    }
+    let display_msg = j_str(snippet, "displayMessage")
+    let ts_ms = parse_rfc3339_ms(j_str(snippet, "publishedAt"))
+    let author_name = ""
+    let badges: Vec<capillary_core.Badge> = []
+    if item.get_view("authorDetails") is .Some(author) && author.is_object() {
+        author_name = j_str(author, "displayName")
+        badges = parse_author_badges_data_api(author)
+    }
+
+    let msg_kind: capillary_core.MessageKind = .Chat
+    let text = display_msg.clone()
+    let monetary: Option<capillary_core.MonetaryInfo> = .None
+    let event_kind = ""
+
+    if kind_str == "textMessageEvent" {
+        if snippet.get_view("textMessageDetails") is .Some(det) && det.is_object() {
+            let t = j_str(det, "messageText")
+            if !t.is_empty() {
+                text = t
+            }
+        }
+    } else if kind_str == "superChatEvent" {
+        msg_kind = .UserNotice
+        event_kind = "super_chat"
+        if snippet.get_view("superChatDetails") is .Some(det) && det.is_object() {
+            let amount_label = j_str(det, "amountDisplayString")
+            let currency = j_str(det, "currency")
+            let tier = j_u64(det, "tier")
+            monetary = .Some(capillary_core.MonetaryInfo {
+                amount_label,
+                currency,
+                tier: if tier > 0 { "$tier" } else { "" },
+                color_hex: superchat_tier_color(tier),
+            })
+            let comment = j_str(det, "userComment")
+            if !comment.is_empty() {
+                text = comment
+            }
+        }
+    } else if kind_str == "superStickerEvent" {
+        msg_kind = .UserNotice
+        event_kind = "super_sticker"
+        if snippet.get_view("superStickerDetails") is .Some(det) && det.is_object() {
+            let amount_label = j_str(det, "amountDisplayString")
+            let currency = j_str(det, "currency")
+            let tier = j_u64(det, "tier")
+            monetary = .Some(capillary_core.MonetaryInfo {
+                amount_label,
+                currency,
+                tier: if tier > 0 { "$tier" } else { "" },
+                color_hex: superchat_tier_color(tier),
+            })
+            if det.get_view("superStickerMetadata") is .Some(meta) && meta.is_object() {
+                let alt = j_str(meta, "altText")
+                if !alt.is_empty() {
+                    text = alt
+                }
+            }
+        }
+    } else if kind_str == "newSponsorEvent" {
+        msg_kind = .UserNotice
+        event_kind = "new_sponsor"
+        if text.is_empty() {
+            text = "New member joined"
+        }
+    } else if kind_str == "memberMilestoneChatEvent" {
+        msg_kind = .UserNotice
+        event_kind = "member_milestone"
+        if snippet.get_view("memberMilestoneChatDetails") is .Some(det) && det.is_object() {
+            let comment = j_str(det, "userComment")
+            if !comment.is_empty() {
+                text = comment
+            }
+        }
+    } else {
+        if text.is_empty() {
+            return
+        }
+        msg_kind = .Notice
+        event_kind = kind_str
+    }
+
+    let segs: Vec<capillary_core.MessageSegment> = []
+    if !text.is_empty() {
+        segs.push(.Text(text.clone()))
+    }
+    let no_emotes: Vec<capillary_core.NativeEmoteRange> = []
+    page.messages.push(make_yt_message(
+        channel_key,
+        move msg_id,
+        ts_ms,
+        author_name,
+        move badges,
+        move text,
+        move segs,
+        msg_kind,
+        move no_emotes,
+        move monetary,
+        move event_kind,
+    ))
+}
+
+/// Parses YouTube Data API v3 `/liveChat/messages` response JSON into a `YtPollPage`.
+pub fn parse_yt_data_api_messages(channel_key: str, json_str: str) -> YtPollPage {
+    let page = YtPollPage {
+        next_token: "",
+        polling_interval_ms: YT_DEFAULT_POLL_MS,
+        messages: [],
+        deleted_ids: [],
+    }
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return page }
+    if !root.is_object() {
+        return page
+    }
+    page.next_token = j_str(root, "nextPageToken")
+    page.polling_interval_ms = clamp_yt_poll_interval(j_u64(root, "pollingIntervalMillis"))
+    if root.get_view("items") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                parse_data_api_item(channel_key, item, mut page)
+            }
+        }
+    }
+    page
+}
+
+/// Builds the JSON body for YouTube Data API v3 `POST /liveChat/messages`.
+pub fn build_yt_send_message_json(live_chat_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("snippet")
+    w.begin_object()
+    w.field_str("liveChatId", live_chat_id)
+    w.field_str("type", "textMessageEvent")
+    w.key("textMessageDetails")
+    w.begin_object()
+    w.field_str("messageText", text)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the JSON body for YouTube InnerTube `POST /youtubei/v1/live_chat/get_live_chat`.
+pub fn build_yt_innertube_request_json(continuation: str, client_version: str) -> str {
+    let ver = if client_version.is_empty() { YT_DEFAULT_CLIENT_VERSION } else { client_version }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    w.begin_object()
+    w.key("client")
+    w.begin_object()
+    w.field_str("clientName", "WEB")
+    w.field_str("clientVersion", ver)
+    w.end_object()
+    w.end_object()
+    w.field_str("continuation", continuation)
+    w.end_object()
+    w.finish()
+}

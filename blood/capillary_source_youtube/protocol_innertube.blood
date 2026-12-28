@@ -1,0 +1,421 @@
+namespace capillary_source_youtube
+
+priv fn format_argb_hex(argb: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = "#"
+    let shifts: [u64; 6] = [20, 16, 12, 8, 4, 0]
+    for i in 0..6 {
+        let nib = (argb >> shifts[i]) & 15u64
+        std.text.push_byte(mut out, hex.byte(nib) & 127u8)
+    }
+    out
+}
+
+priv fn extract_simple_or_runs_text(v: view std.json.Value) -> str {
+    let simple = j_str(v, "simpleText")
+    if !simple.is_empty() {
+        return simple
+    }
+    let out = ""
+    if v.get_view("runs") is .Some(runs) && runs.is_array() {
+        for i in 0..runs.len() {
+            if runs.at_view(i) is .Some(run) && run.is_object() {
+                let t = j_str(run, "text")
+                if !t.is_empty() {
+                    out.push(t)
+                } else if run.get_view("emoji") is .Some(em) && em.is_object() {
+                    let eid = j_str(em, "emojiId")
+                    if !eid.is_empty() {
+                        out.push(eid)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_quoted_value_after_key(haystack: str, key: str, start_offset: u64) -> Option<str> {
+    if start_offset >= haystack.len() {
+        return .None
+    }
+    let slice = haystack[start_offset..haystack.len()]
+    let patterns: [str; 2] = ["\"$key\"", "\\\"$key\\\""]
+    for pi in 0..2 {
+        let pat = patterns[pi]
+        let escaped = pi == 1
+        let .Ok(found) = try slice.find(pat) else { continue }
+        let pos = found + pat.len()
+        while pos < slice.len() {
+            let b = slice.byte(pos)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= slice.len() || slice.byte(pos) != ':' {
+            continue
+        }
+        pos += 1
+        while pos < slice.len() {
+            let b = slice.byte(pos)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        let val_start: u64 = 0
+        if escaped && pos + 1 < slice.len() && slice.byte(pos) == '\\' && slice.byte(pos + 1) == '"' {
+            val_start = pos + 2
+        } else if pos < slice.len() && slice.byte(pos) == '"' {
+            val_start = pos + 1
+        } else {
+            continue
+        }
+        let cur = val_start
+        while cur < slice.len() {
+            let ch = slice.byte(cur)
+            if escaped && ch == '\\' && cur + 1 < slice.len() && slice.byte(cur + 1) == '"' {
+                if cur > val_start {
+                    return .Some(slice[val_start..cur].clone())
+                }
+                break
+            }
+            if !escaped && ch == '"' {
+                if cur > val_start {
+                    return .Some(slice[val_start..cur].clone())
+                }
+                break
+            }
+            if ch == '\\' && cur + 1 < slice.len() {
+                cur += 2
+            } else {
+                cur += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_innertube_continuation(html_body: str) -> str {
+    let base_offset: u64 = match (try html_body.find("liveChatRenderer")) {
+        .Ok(idx) => idx
+        .Err(_) => 0
+    }
+    let markers: [str; 4] = [
+        "invalidationContinuationData",
+        "timedContinuationData",
+        "reloadContinuationData",
+        "liveChatReplayContinuationData",
+    ]
+    for mi in 0..4 {
+        if base_offset < html_body.len() {
+            let sub = html_body[base_offset..html_body.len()]
+            if (try sub.find(markers[mi])) is .Ok(m_idx) {
+                if extract_quoted_value_after_key(html_body, "continuation", base_offset + m_idx) is .Some(tok) {
+                    return tok
+                }
+            }
+        }
+    }
+    if extract_quoted_value_after_key(html_body, "continuation", base_offset) is .Some(tok) {
+        return tok
+    }
+    ""
+}
+
+/// Extracts `INNERTUBE_API_KEY`, `INNERTUBE_CLIENT_VERSION`, and initial chat continuation token from YouTube HTML.
+pub fn extract_innertube_bootstrap(html_body: str) -> Option<YtInnerTubeBootstrap> {
+    if html_body.is_empty() {
+        return .None
+    }
+    let .Some(api_key) = extract_quoted_value_after_key(html_body, "INNERTUBE_API_KEY", 0) else {
+        return .None
+    }
+    let continuation = extract_innertube_continuation(html_body)
+    if continuation.is_empty() {
+        return .None
+    }
+    let client_version = match extract_quoted_value_after_key(html_body, "INNERTUBE_CLIENT_VERSION", 0) {
+        .Some(ver) => ver
+        .None => YT_DEFAULT_CLIENT_VERSION
+    }
+    .Some(YtInnerTubeBootstrap {
+        api_key,
+        continuation,
+        client_version,
+    })
+}
+
+priv fn parse_innertube_badges(renderer: view std.json.Value) -> Vec<capillary_core.Badge> {
+    let badges: Vec<capillary_core.Badge> = []
+    if renderer.get_view("authorBadges") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let .Some(entry) = arr.at_view(i) else { continue }
+            let .Some(b) = entry.get_view("liveChatAuthorBadgeRenderer") else { continue }
+            if !b.is_object() { continue }
+            let icon_type = ""
+            if b.get_view("icon") is .Some(ic) && ic.is_object() {
+                icon_type = capillary_core.ascii_upper_str(j_str(ic, "iconType"))
+            }
+            let tip = capillary_core.ascii_lower_str(j_str(b, "tooltip"))
+            if icon_type == "OWNER" || tip.contains("owner") {
+                badges.push(capillary_core.Badge { name: "broadcaster", version: "1" })
+            } else if icon_type == "MODERATOR" || tip.contains("moderator") {
+                badges.push(capillary_core.Badge { name: "moderator", version: "1" })
+            } else if icon_type == "VERIFIED" || tip.contains("verified") {
+                badges.push(capillary_core.Badge { name: "verified", version: "1" })
+            } else if tip.contains("member") || b.get_view("customThumbnail") is .Some(_) {
+                badges.push(capillary_core.Badge { name: "subscriber", version: "1" })
+            }
+        }
+    }
+    badges
+}
+
+priv fn parse_innertube_runs(
+    msg_obj: view std.json.Value,
+) -> (str, Vec<capillary_core.MessageSegment>, Vec<capillary_core.NativeEmoteRange>) {
+    let raw_text = ""
+    let segments: Vec<capillary_core.MessageSegment> = []
+    let native_emotes: Vec<capillary_core.NativeEmoteRange> = []
+    let char_pos: u64 = 0
+    if msg_obj.get_view("runs") is .Some(runs) && runs.is_array() {
+        for i in 0..runs.len() {
+            let .Some(run) = runs.at_view(i) else { continue }
+            if !run.is_object() { continue }
+            let text_part = j_str(run, "text")
+            if !text_part.is_empty() {
+                segments.push(.Text(text_part.clone()))
+                raw_text.push(text_part)
+                char_pos += capillary_core.utf8_char_count(text_part)
+                continue
+            }
+            if run.get_view("emoji") is .Some(em) && em.is_object() {
+                let emoji_id = j_str(em, "emojiId")
+                let is_custom = j_bool(em, "isCustomEmoji") || emoji_id.contains("/")
+                let shortcut = emoji_id.clone()
+                if em.get_view("shortcuts") is .Some(sc) && sc.is_array() && sc.len() > 0 {
+                    if sc.at_view(0) is .Some(s0) {
+                        let candidate = s0.as_str() ?? ""
+                        if !candidate.is_empty() {
+                            shortcut = candidate
+                        }
+                    }
+                }
+                let thumb_url = ""
+                if em.get_view("image") is .Some(img) && img.is_object() {
+                    if img.get_view("thumbnails") is .Some(th) && th.is_array() && th.len() > 0 {
+                        if th.at_view(0) is .Some(t0) && t0.is_object() {
+                            let u = j_str(t0, "url")
+                            if u.starts_with("https://") {
+                                thumb_url = u
+                            }
+                        }
+                    }
+                }
+                if is_custom && !shortcut.is_empty() {
+                    let eid = if emoji_id.is_empty() { shortcut.clone() } else { emoji_id }
+                    let char_len = capillary_core.utf8_char_count(shortcut)
+                    let end_pos = if char_len > 0 { char_pos + char_len - 1 } else { char_pos }
+                    segments.push(.Emote {
+                        id: eid.clone(),
+                        code: shortcut.clone(),
+                        provider: .YouTube,
+                        zero_width: false,
+                    })
+                    native_emotes.push(capillary_core.NativeEmoteRange {
+                        id: eid,
+                        start: char_pos,
+                        end: end_pos,
+                        provider: .YouTube,
+                        url: thumb_url,
+                    })
+                    raw_text.push(shortcut)
+                    char_pos += char_len
+                } else {
+                    let fallback = if !emoji_id.is_empty() { emoji_id } else { shortcut }
+                    if !fallback.is_empty() {
+                        segments.push(.Text(fallback.clone()))
+                        raw_text.push(fallback)
+                        char_pos += capillary_core.utf8_char_count(fallback)
+                    }
+                }
+            }
+        }
+    }
+    (raw_text, segments, native_emotes)
+}
+
+priv fn parse_innertube_message_runs(
+    renderer: view std.json.Value,
+) -> (str, Vec<capillary_core.MessageSegment>, Vec<capillary_core.NativeEmoteRange>) {
+    if renderer.get_view("message") is .Some(m) && m.is_object() {
+        return parse_innertube_runs(m)
+    }
+    ("", [], [])
+}
+
+priv fn parse_innertube_ts_ms(renderer: view std.json.Value) -> u64 {
+    let usec = j_u64(renderer, "timestampUsec")
+    usec / 1000
+}
+
+priv fn parse_innertube_item(channel_key: str, item: view std.json.Value, mut page: YtPollPage) {
+    if !item.is_object() {
+        return
+    }
+    if item.get_view("liveChatTextMessageRenderer") is .Some(r) && r.is_object() {
+        let msg_id = j_str(r, "id")
+        let author = if r.get_view("authorName") is .Some(a) { j_str(a, "simpleText") } else { "" }
+        let badges = parse_innertube_badges(r)
+        let ts_ms = parse_innertube_ts_ms(r)
+        let (raw_text, segs, emotes) = parse_innertube_message_runs(r)
+        let none_money: Option<capillary_core.MonetaryInfo> = .None
+        page.messages.push(make_yt_message(
+            channel_key,
+            move msg_id,
+            ts_ms,
+            author,
+            move badges,
+            move raw_text,
+            move segs,
+            .Chat,
+            move emotes,
+            move none_money,
+            "",
+        ))
+        return
+    }
+    if item.get_view("liveChatPaidMessageRenderer") is .Some(r) && r.is_object() {
+        let msg_id = j_str(r, "id")
+        let author = if r.get_view("authorName") is .Some(a) { j_str(a, "simpleText") } else { "" }
+        let badges = parse_innertube_badges(r)
+        let ts_ms = parse_innertube_ts_ms(r)
+        let amount_label = if r.get_view("purchaseAmountText") is .Some(p) { j_str(p, "simpleText") } else { "" }
+        let bg_color = j_u64(r, "headerBackgroundColor")
+        let color_hex = if bg_color > 0 { format_argb_hex(bg_color) } else { "#1565c0" }
+        let monetary: Option<capillary_core.MonetaryInfo> = .Some(capillary_core.MonetaryInfo {
+            amount_label,
+            currency: "",
+            tier: "",
+            color_hex,
+        })
+        let (raw_text, segs, emotes) = parse_innertube_message_runs(r)
+        page.messages.push(make_yt_message(
+            channel_key,
+            move msg_id,
+            ts_ms,
+            author,
+            move badges,
+            move raw_text,
+            move segs,
+            .UserNotice,
+            move emotes,
+            move monetary,
+            "super_chat",
+        ))
+        return
+    }
+    if item.get_view("liveChatMembershipItemRenderer") is .Some(r) && r.is_object() {
+        let msg_id = j_str(r, "id")
+        let author = if r.get_view("authorName") is .Some(a) { j_str(a, "simpleText") } else { "" }
+        let badges = parse_innertube_badges(r)
+        let ts_ms = parse_innertube_ts_ms(r)
+        let header = match r.get_view("headerSubtext") {
+            .Some(h) if h.is_object() => extract_simple_or_runs_text(h)
+            _ => ""
+        }
+        let (body, body_segs, emotes) = parse_innertube_message_runs(r)
+        let raw_text = if !header.is_empty() && !body.is_empty() {
+            "$header: $body"
+        } else if !body.is_empty() {
+            body.clone()
+        } else if !header.is_empty() {
+            header.clone()
+        } else {
+            "New member joined"
+        }
+        let segs: Vec<capillary_core.MessageSegment> = if !body_segs.is_empty() && header.is_empty() {
+            body_segs
+        } else {
+            [.Text(raw_text.clone())]
+        }
+        let none_money: Option<capillary_core.MonetaryInfo> = .None
+        page.messages.push(make_yt_message(
+            channel_key,
+            move msg_id,
+            ts_ms,
+            author,
+            move badges,
+            move raw_text,
+            move segs,
+            .UserNotice,
+            move emotes,
+            move none_money,
+            "membership",
+        ))
+    }
+}
+
+priv fn parse_innertube_continuation_entry(entry: view std.json.Value, mut page: YtPollPage) {
+    let keys: [str; 4] = [
+        "invalidationContinuationData",
+        "timedContinuationData",
+        "liveChatReplayContinuationData",
+        "reloadContinuationData",
+    ]
+    for ki in 0..4 {
+        if entry.get_view(keys[ki]) is .Some(cd) && cd.is_object() {
+            let tok = j_str(cd, "continuation")
+            if !tok.is_empty() {
+                page.next_token = tok
+            }
+            let timeout = j_u64(cd, "timeoutMs")
+            if timeout > 0 {
+                page.polling_interval_ms = clamp_yt_poll_interval(timeout)
+            }
+            return
+        }
+    }
+}
+
+/// Parses a YouTube InnerTube `get_live_chat` JSON payload into a `YtPollPage`.
+pub fn parse_yt_innertube_chat(channel_key: str, json_str: str) -> YtPollPage {
+    let page = YtPollPage {
+        next_token: "",
+        polling_interval_ms: YT_DEFAULT_POLL_MS,
+        messages: [],
+        deleted_ids: [],
+    }
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return page }
+    let .Some(cc) = root.get_view("continuationContents") else { return page }
+    let .Some(lcc) = cc.get_view("liveChatContinuation") else { return page }
+    if !lcc.is_object() {
+        return page
+    }
+    if lcc.get_view("continuations") is .Some(conts) && conts.is_array() && conts.len() > 0 {
+        if conts.at_view(0) is .Some(c0) && c0.is_object() {
+            parse_innertube_continuation_entry(c0, mut page)
+        }
+    }
+    if lcc.get_view("actions") is .Some(actions) && actions.is_array() {
+        for i in 0..actions.len() {
+            let .Some(action) = actions.at_view(i) else { continue }
+            if !action.is_object() { continue }
+            if action.get_view("addChatItemAction") is .Some(add) && add.is_object() {
+                if add.get_view("item") is .Some(item) {
+                    parse_innertube_item(channel_key, item, mut page)
+                }
+            } else if action.get_view("markChatItemAsDeletedAction") is .Some(del) && del.is_object() {
+                let target = j_str(del, "targetItemId")
+                if !target.is_empty() {
+                    page.deleted_ids.push(target)
+                }
+            }
+        }
+    }
+    page
+}
