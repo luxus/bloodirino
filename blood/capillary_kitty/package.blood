@@ -1,0 +1,14 @@
+Package {
+    name: "capillary_kitty"
+    caps: []
+    deps: [
+        Dep {
+            name: "capillary_caps"
+            caps: []
+        }
+        Dep {
+            name: "capillary_core"
+            caps: []
+        }
+    ]
+}

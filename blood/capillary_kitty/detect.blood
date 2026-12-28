@@ -1,0 +1,108 @@
+namespace capillary_kitty
+
+/// Returns `true` when `haystack` contains `needle` using ASCII case-insensitive comparison.
+priv fn contains_ascii_icase(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let last = hlen - nlen
+    for i in 0..=last {
+        let matched = for j in 0..nlen {
+            let hb = haystack.byte(i + j)
+            let nb = needle.byte(j)
+            let hl = if hb >= 65 && hb <= 90 { hb + 32 } else { hb }
+            let nl = if nb >= 65 && nb <= 90 { nb + 32 } else { nb }
+            if hl != nl {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `s` identifies a multiplexer (`tmux` or `screen`) where direct Kitty
+/// placement escapes are typically swallowed without passthrough.
+priv fn is_multiplexer_term(s: str) -> bool {
+    contains_ascii_icase(s, "tmux") || contains_ascii_icase(s, "screen")
+}
+
+/// Returns `true` when `s` names a terminal emulator known to implement the Kitty Graphics Protocol.
+priv fn is_kitty_capable_name(s: str) -> bool {
+    contains_ascii_icase(s, "kitty")
+        || contains_ascii_icase(s, "ghostty")
+        || contains_ascii_icase(s, "wezterm")
+        || contains_ascii_icase(s, "iterm")
+        || contains_ascii_icase(s, "konsole")
+        || contains_ascii_icase(s, "rex")
+        || contains_ascii_icase(s, "rio")
+        || contains_ascii_icase(s, "warp")
+}
+
+/// Resolves the effective Kitty Graphics Protocol mode from explicit configuration and terminal
+/// environment hints (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`).
+///
+/// Explicit modes (`.Direct`, `.Unicode`, `.Off`) always win. `.Auto` selects `.Direct` on known
+/// Kitty-compatible terminals, `.Off` under `tmux`/`screen`, and `.Off` otherwise.
+pub fn resolve_kitty_mode(
+    configured: capillary_core.KittyMode,
+    kitty_window_id: Option<str>,
+    term: Option<str>,
+    term_program: Option<str>,
+) -> capillary_core.KittyMode {
+    match configured {
+        .Direct => .Direct
+        .Unicode => .Unicode
+        .Off => .Off
+        .Auto => {
+            if term is .Some(t) && is_multiplexer_term(t) {
+                return .Off
+            }
+            if kitty_window_id is .Some(w) && !w.trim().is_empty() {
+                return .Direct
+            }
+            if term is .Some(t) && is_kitty_capable_name(t) {
+                return .Direct
+            }
+            if term_program is .Some(tp) && is_kitty_capable_name(tp) {
+                return .Direct
+            }
+            .Off
+        }
+    }
+}
+
+/// Parses a CLI `--kitty=` value (`auto`, `direct`, `unicode`, `off`).
+pub fn parse_kitty_mode(value: str) -> Option<capillary_core.KittyMode> {
+    let lower = value.trim()
+    if contains_ascii_icase(lower, "auto") && lower.len() == 4 {
+        .Some(.Auto)
+    } else if contains_ascii_icase(lower, "direct") && lower.len() == 6 {
+        .Some(.Direct)
+    } else if contains_ascii_icase(lower, "unicode") && lower.len() == 7 {
+        .Some(.Unicode)
+    } else if contains_ascii_icase(lower, "off") && lower.len() == 3 {
+        .Some(.Off)
+    } else {
+        .None
+    }
+}
+
+/// Short lowercase label for UI status footers and diagnostics.
+pub fn kitty_mode_label(mode: capillary_core.KittyMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Direct => "direct"
+        .Unicode => "unicode"
+        .Off => "off"
+    }
+}

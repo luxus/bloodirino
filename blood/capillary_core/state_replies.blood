@@ -1,0 +1,258 @@
+namespace capillary_core
+
+priv fn reply_info_from_msg(m: ChatMessage) -> Option<ReplyInfo> {
+    if m.id.is_empty() || (m.kind != .Chat && m.kind != .Action && m.kind != .UserNotice) {
+        return .None
+    }
+    let pdn = if !m.display_name.is_empty() { m.display_name.clone() } else { m.author.clone() }
+    let (thread_id, thread_login) = match m.reply {
+        .Some(prev) => {
+            if !prev.thread_parent_msg_id.is_empty() {
+                (prev.thread_parent_msg_id.clone(), prev.thread_parent_user_login.clone())
+            } else {
+                (prev.parent_msg_id.clone(), prev.parent_user_login.clone())
+            }
+        }
+        .None => ("", "")
+    }
+    .Some(ReplyInfo {
+        source: m.source.clone(),
+        parent_msg_id: m.id.clone(),
+        parent_user_login: m.author.clone(),
+        parent_display_name: pdn,
+        parent_body: m.raw_text.clone(),
+        thread_parent_msg_id: thread_id,
+        thread_parent_user_login: thread_login,
+    })
+}
+
+/// Selects message `msg_idx` in the active feed as the reply target.
+pub fn AppState.set_reply_by_msg_index(mut s: AppState, msg_idx: u64) -> bool {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() { return false }
+    let idx = s.active_idx
+    if msg_idx >= s.feeds[idx].messages.len() { return false }
+    if reply_info_from_msg(s.feeds[idx].messages[msg_idx]) is .Some(info) {
+        s.feeds[idx].reply_target = .Some(info)
+        return true
+    }
+    false
+}
+
+/// Toggles message `msg_idx` in the active feed as the reply target.
+pub fn AppState.toggle_reply_by_msg_index(mut s: AppState, msg_idx: u64) -> bool {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() { return false }
+    let idx = s.active_idx
+    if msg_idx >= s.feeds[idx].messages.len() { return false }
+    let mid = s.feeds[idx].messages[msg_idx].id
+    if !mid.is_empty() && s.feeds[idx].reply_target is .Some(cur) && cur.parent_msg_id == mid {
+        s.feeds[idx].reply_target = .None
+        return true
+    }
+    s.set_reply_by_msg_index(msg_idx)
+}
+
+/// Selects the newest reply-eligible message in the active feed, optionally filtered by username.
+pub fn AppState.set_reply_for_user(mut s: AppState, user_opt: Option<str>) -> bool {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() { return false }
+    let idx = s.active_idx
+    let n = s.feeds[idx].messages.len()
+    if n == 0 { return false }
+    if user_opt is .Some(target_user) {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let m = s.feeds[idx].messages[i]
+            if std.text.eq_fold(m.author, target_user) || std.text.eq_fold(m.display_name, target_user) {
+                if reply_info_from_msg(m) is .Some(info) {
+                    s.feeds[idx].reply_target = .Some(info)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let m = s.feeds[idx].messages[i]
+        if m.is_mention && !std.text.eq_fold(m.author, s.nick_for(m.source.platform)) {
+            if reply_info_from_msg(m) is .Some(info) {
+                s.feeds[idx].reply_target = .Some(info)
+                return true
+            }
+        }
+    }
+    let j = n
+    while j > 0 {
+        j -= 1
+        if reply_info_from_msg(s.feeds[idx].messages[j]) is .Some(info) {
+            s.feeds[idx].reply_target = .Some(info)
+            return true
+        }
+    }
+    false
+}
+
+/// Cycles the active feed's reply target to an older or newer eligible message.
+pub fn AppState.cycle_reply_target(mut s: AppState, older: bool) -> bool {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() { return false }
+    let idx = s.active_idx
+    let n = s.feeds[idx].messages.len()
+    if n == 0 { return false }
+    let cur_id = match s.feeds[idx].reply_target {
+        .Some(rt) => rt.parent_msg_id.clone()
+        .None => return s.set_reply_for_user(.None)
+    }
+    let cur_idx_opt: Option<u64> = .None
+    for i in 0..n {
+        if s.feeds[idx].messages[i].id == cur_id {
+            cur_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(cur_idx) = cur_idx_opt else { return s.set_reply_for_user(.None) }
+    if older {
+        let p = cur_idx
+        while p > 0 {
+            p -= 1
+            if reply_info_from_msg(s.feeds[idx].messages[p]) is .Some(info) {
+                s.feeds[idx].reply_target = .Some(info)
+                return true
+            }
+        }
+    } else {
+        let p = cur_idx + 1
+        while p < n {
+            if reply_info_from_msg(s.feeds[idx].messages[p]) is .Some(info) {
+                s.feeds[idx].reply_target = .Some(info)
+                return true
+            }
+            p += 1
+        }
+    }
+    false
+}
+
+/// Clears the active feed's reply target.
+pub fn AppState.clear_reply_target(mut s: AppState) {
+    if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+        s.feeds[s.active_idx].reply_target = .None
+    }
+}
+
+priv fn echo_local_message(
+    mut s: AppState,
+    feed_idx: u64,
+    source: ChannelId,
+    body: str,
+    kind: MessageKind,
+    now_ms: u64,
+    reply: Option<ReplyInfo>,
+    mut cmds: Vec<EngineCmd>,
+) {
+    let nick = s.nick_for(source.platform)
+    let display_name = nick.clone()
+    let color: Option<capillary_caps.Rgb> = .Some(default_user_color(nick))
+    let badges: Vec<Badge> = []
+    if s.source_state(source) is .Some(rt) {
+        if rt.self_display_name is .Some(dn) {
+            display_name = dn.clone()
+        }
+        if rt.self_color is .Some(c) {
+            color = .Some(c)
+        }
+        badges = rt.self_badges.clone()
+    }
+    let caps = s.source_caps_for(source.platform)
+    let (segments, _) = tokenize_message(body, source, s.emotes, [], "", caps.emotes)
+    queue_missing_emotes(mut s, segments, caps.emotes, mut cmds)
+    if caps.has(capillary_caps.CAP_BADGES) {
+        queue_missing_badges(mut s, source, badges.view_of(), mut cmds)
+    }
+    let msg = ChatMessage {
+        id: "local-echo-${source.platform.key()}",
+        source: source.clone(),
+        timestamp_ms: now_ms,
+        author: nick,
+        display_name,
+        color,
+        badges,
+        raw_text: body.clone(),
+        segments,
+        kind,
+        deleted: false,
+        is_mention: false,
+        reply: reply.clone(),
+    }
+    push_message_to_feed(mut s, feed_idx, move msg)
+}
+
+priv fn populate_demo(mut s: AppState) {
+    let tw = ChannelId { platform: .Twitch, channel: "capillary" }
+    let kc = ChannelId { platform: .Kick, channel: "capillary" }
+    let yt = ChannelId { platform: .YouTube, channel: "dQw4w9WgXcQ" }
+    let x = ChannelId { platform: .X, channel: "capillary" }
+    let idx = s.open_merged_feed("all", [tw.clone(), kc.clone(), yt.clone(), x.clone()])
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage {
+            id: "demo-tw-1",
+            source: tw,
+            timestamp_ms: 1700000001000,
+            author: "alice",
+            display_name: "Alice",
+            color: .Some(default_user_color("alice")),
+            badges: [Badge { name: "moderator", version: "1" }],
+            raw_text: "welcome to capillary on Twitch!",
+            segments: [.Text("welcome to capillary on Twitch!")],
+            kind: .Chat,
+            deleted: false,
+            is_mention: false,
+        },
+        ChatMessage {
+            id: "demo-kc-1",
+            source: kc,
+            timestamp_ms: 1700000002000,
+            author: "bob",
+            display_name: "Bob",
+            color: .Some(default_user_color("bob")),
+            badges: [],
+            raw_text: "checking in from Kick",
+            segments: [.Text("checking in from Kick")],
+            kind: .Chat,
+            deleted: false,
+            is_mention: false,
+        },
+        ChatMessage {
+            id: "demo-yt-1",
+            source: yt,
+            timestamp_ms: 1700000003000,
+            author: "carol",
+            display_name: "Carol",
+            color: .Some(default_user_color("carol")),
+            badges: [],
+            raw_text: "Super Chat from YouTube!",
+            segments: [.Text("Super Chat from YouTube!")],
+            kind: .UserNotice,
+            deleted: false,
+            is_mention: false,
+            monetary: .Some(MonetaryInfo { amount_label: "$5.00", currency: "USD", tier: "blue", color_hex: "#1565C0" }),
+        },
+        ChatMessage {
+            id: "demo-x-1",
+            source: x,
+            timestamp_ms: 1700000004000,
+            author: "dave",
+            display_name: "Dave",
+            color: .Some(default_user_color("dave")),
+            badges: [],
+            raw_text: "replying from X broadcast",
+            segments: [.Text("replying from X broadcast")],
+            kind: .Chat,
+            deleted: false,
+            is_mention: false,
+        },
+    ]
+    for i in 0..msgs.len() {
+        push_message_to_feed(mut s, idx, msgs[i].clone())
+    }
+}

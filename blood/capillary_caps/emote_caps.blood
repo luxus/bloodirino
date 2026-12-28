@@ -1,0 +1,170 @@
+namespace capillary_caps
+
+/// Standard Unicode emoji characters.
+pub const EMOTE_UNICODE: u64 = 1u64 << 0
+/// Native Twitch emotes from IRCv3 `emotes` tag.
+pub const EMOTE_TWITCH_NATIVE: u64 = 1u64 << 1
+/// Native Kick emotes (`[emote:ID:name]`).
+pub const EMOTE_KICK_NATIVE: u64 = 1u64 << 2
+/// Custom YouTube channel/global emoji runs.
+pub const EMOTE_YOUTUBE_CUSTOM: u64 = 1u64 << 3
+/// Third-party 7TV emotes.
+pub const EMOTE_SEVENTV: u64 = 1u64 << 4
+/// Third-party BetterTTV emotes.
+pub const EMOTE_BTTV: u64 = 1u64 << 5
+/// Third-party FrankerFaceZ emotes.
+pub const EMOTE_FFZ: u64 = 1u64 << 6
+/// Animated multi-frame emotes.
+pub const EMOTE_ANIMATED: u64 = 1u64 << 7
+/// Zero-width overlay emotes.
+pub const EMOTE_ZERO_WIDTH: u64 = 1u64 << 8
+/// Monetary/animated stickers (e.g. YouTube Super Stickers).
+pub const EMOTE_STICKERS: u64 = 1u64 << 9
+/// Sending custom emote codes is accepted by the platform.
+pub const EMOTE_CUSTOM_SEND: u64 = 1u64 << 10
+
+priv const EMOTE_ALL_IMAGE_MASK: u64 = EMOTE_TWITCH_NATIVE
+    | EMOTE_KICK_NATIVE
+    | EMOTE_YOUTUBE_CUSTOM
+    | EMOTE_SEVENTV
+    | EMOTE_BTTV
+    | EMOTE_FFZ
+    | EMOTE_ANIMATED
+    | EMOTE_ZERO_WIDTH
+    | EMOTE_STICKERS
+
+priv const EMOTE_THIRD_PARTY_MASK: u64 = EMOTE_SEVENTV | EMOTE_BTTV | EMOTE_FFZ
+
+/// Emote capability profile for a platform, feed, or negotiated source/output pair.
+@derive(Copy, Eq, Show)
+pub struct EmoteCaps {
+    pub flags: CapSet
+    pub max_per_msg: u16 = 0
+}
+
+/// Returns default emote capabilities for `platform`.
+pub fn EmoteCaps.for_platform(p: Platform) -> EmoteCaps {
+    match p {
+        .Twitch => EmoteCaps {
+            flags: CapSet.from_bits(
+                EMOTE_UNICODE
+                    | EMOTE_TWITCH_NATIVE
+                    | EMOTE_SEVENTV
+                    | EMOTE_BTTV
+                    | EMOTE_FFZ
+                    | EMOTE_ANIMATED
+                    | EMOTE_ZERO_WIDTH
+                    | EMOTE_CUSTOM_SEND,
+            ),
+            max_per_msg: 0,
+        }
+        .Kick => EmoteCaps {
+            flags: CapSet.from_bits(
+                EMOTE_UNICODE
+                    | EMOTE_KICK_NATIVE
+                    | EMOTE_SEVENTV
+                    | EMOTE_ANIMATED
+                    | EMOTE_CUSTOM_SEND,
+            ),
+            max_per_msg: 0,
+        }
+        .YouTube => EmoteCaps {
+            flags: CapSet.from_bits(
+                EMOTE_UNICODE
+                    | EMOTE_YOUTUBE_CUSTOM
+                    | EMOTE_STICKERS
+                    | EMOTE_CUSTOM_SEND,
+            ),
+            max_per_msg: 0,
+        }
+        .X => EmoteCaps {
+            flags: CapSet.from_bits(EMOTE_UNICODE),
+            max_per_msg: 0,
+        }
+    }
+}
+
+/// Returns `true` when `bit` is enabled in `caps`.
+pub fn EmoteCaps.has(caps: EmoteCaps, bit: u64) -> bool {
+    caps.flags.has(bit)
+}
+
+/// Returns `true` when `caps` permits assets from `provider`.
+pub fn EmoteCaps.supports_provider(caps: EmoteCaps, provider: EmoteProvider) -> bool {
+    match provider {
+        .SevenTvGlobal | .SevenTvChannel => caps.has(EMOTE_SEVENTV)
+        .BttvGlobal | .BttvChannel => caps.has(EMOTE_BTTV)
+        .FfzGlobal | .FfzChannel => caps.has(EMOTE_FFZ)
+        .Twitch => caps.has(EMOTE_TWITCH_NATIVE)
+        .Kick => caps.has(EMOTE_KICK_NATIVE)
+        .YouTube => caps.has(EMOTE_YOUTUBE_CUSTOM)
+        .TwitchBadge | .TwitchAvatar | .KickBadge | .YouTubeBadge | .XBadge => true
+    }
+}
+
+/// Returns `true` when any raster image emote capability is enabled.
+pub fn EmoteCaps.supports_any_image(caps: EmoteCaps) -> bool {
+    caps.flags.has_any(EMOTE_ALL_IMAGE_MASK)
+}
+
+/// Returns `true` when any third-party emote provider (7TV/BTTV/FFZ) is enabled.
+pub fn EmoteCaps.supports_third_party(caps: EmoteCaps) -> bool {
+    caps.flags.has_any(EMOTE_THIRD_PARTY_MASK)
+}
+
+/// Negotiates effective emote capabilities between a `source` and an `output` surface.
+pub fn EmoteCaps.negotiate(source: EmoteCaps, output: OutputCaps) -> EmoteCaps {
+    let flags = source.flags
+    if !output.has(OUT_NATIVE_EMOJI) {
+        flags = flags.without(EMOTE_UNICODE)
+    }
+    if !output.has(OUT_INLINE_IMAGES) {
+        flags = flags.without(EMOTE_ALL_IMAGE_MASK)
+    } else if !output.has(OUT_ANIMATED_IMAGES) {
+        flags = flags.without(EMOTE_ANIMATED)
+    }
+    EmoteCaps { flags, max_per_msg: source.max_per_msg }
+}
+
+/// Computes the intersection of two emote capability profiles.
+pub fn EmoteCaps.intersect(a: EmoteCaps, b: EmoteCaps) -> EmoteCaps {
+    let max_per_msg: u16 = if a.max_per_msg == 0 {
+        b.max_per_msg
+    } else if b.max_per_msg == 0 {
+        a.max_per_msg
+    } else if a.max_per_msg < b.max_per_msg {
+        a.max_per_msg
+    } else {
+        b.max_per_msg
+    }
+    EmoteCaps {
+        flags: CapSet.intersect(a.flags, b.flags),
+        max_per_msg,
+    }
+}
+
+/// Computes the union of two emote capability profiles.
+pub fn EmoteCaps.union(a: EmoteCaps, b: EmoteCaps) -> EmoteCaps {
+    let max_per_msg: u16 = if a.max_per_msg > b.max_per_msg { a.max_per_msg } else { b.max_per_msg }
+    EmoteCaps {
+        flags: CapSet.union(a.flags, b.flags),
+        max_per_msg,
+    }
+}
+
+/// Returns stable short names for every set emote capability bit.
+pub fn emote_cap_names(flags: CapSet) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.has(EMOTE_UNICODE) { out.push("unicode") }
+    if flags.has(EMOTE_TWITCH_NATIVE) { out.push("twitch_native") }
+    if flags.has(EMOTE_KICK_NATIVE) { out.push("kick_native") }
+    if flags.has(EMOTE_YOUTUBE_CUSTOM) { out.push("youtube_custom") }
+    if flags.has(EMOTE_SEVENTV) { out.push("seventv") }
+    if flags.has(EMOTE_BTTV) { out.push("bttv") }
+    if flags.has(EMOTE_FFZ) { out.push("ffz") }
+    if flags.has(EMOTE_ANIMATED) { out.push("animated") }
+    if flags.has(EMOTE_ZERO_WIDTH) { out.push("zero_width") }
+    if flags.has(EMOTE_STICKERS) { out.push("stickers") }
+    if flags.has(EMOTE_CUSTOM_SEND) { out.push("custom_send") }
+    out
+}

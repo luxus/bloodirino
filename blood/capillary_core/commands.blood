@@ -1,0 +1,386 @@
+namespace capillary_core
+
+/// Parsed client slash command from chat input.
+@derive(Eq, Show)
+pub enum SlashCommand {
+    Join(ChannelId)
+    Part(Option<ChannelId>)
+    Split { source: ChannelId, direction: str }
+    Merge { name: str, sources: Vec<ChannelId> }
+    AddSource(ChannelId)
+    RemoveSource(ChannelId)
+    SetTarget(str)
+    ListSources
+    ShowCaps(Option<capillary_caps.Platform>)
+    Tab(u64)
+    Login(capillary_caps.Platform)
+    Auth { platform: capillary_caps.Platform, token: str }
+    Logout(capillary_caps.Platform)
+    Clear
+    Demo
+    Kitty(KittyMode)
+    Sound(str)
+    ReplySelect(Option<str>)
+    ReplySend { user: str, text: str }
+    CancelReply
+    Details
+    Settings
+    Search(str)
+    HighlightAdd(str)
+    HighlightRemove(str)
+    HighlightList
+    IgnoreAdd(str)
+    IgnoreRemove(str)
+    IgnoreList
+    Watch(Option<ChannelId>)
+    OpenLink
+    Timeout { user: str, duration_s: u64, reason: str }
+    Ban { user: str, reason: str }
+    Unban(str)
+    DeleteMsg(Option<str>)
+    UserCard(str)
+    EmotePicker(str)
+    Mentions
+    Clock { scope_global: bool, value: Option<bool>, toggle: bool }
+    HideInput { scope_global: bool, value: Option<bool>, toggle: bool }
+    ChannelSound { kind: str, value: Option<bool> }
+    MoveTab(bool)
+    SortTabs
+    Help
+    Quit
+    Unknown(str)
+}
+
+priv fn strip_at_lower(raw: str) -> str {
+    let t = raw.trim()
+    let u = if t.starts_with("@") { t[1..t.len()].clone() } else { t }
+    ascii_lower_str(u.trim())
+}
+
+priv fn parse_toggle_cmd(
+    rest: str,
+) -> Option<(bool, Option<bool>, bool)> {
+    let low = ascii_lower_str(rest)
+    if low.is_empty() {
+        return .Some((false, .None, true))
+    }
+    if low == "on" || low == "hide" || low == "true" {
+        return .Some((false, .Some(true), false))
+    }
+    if low == "off" || low == "show" || low == "false" {
+        return .Some((false, .Some(false), false))
+    }
+    if low == "inherit" || low == "default" {
+        return .Some((false, .None, false))
+    }
+    if low == "global on" || low == "global hide" || low == "global true" {
+        return .Some((true, .Some(true), false))
+    }
+    if low == "global off" || low == "global show" || low == "global false" {
+        return .Some((true, .Some(false), false))
+    }
+    .None
+}
+
+/// Parses a leading-`/` slash command string into a typed `SlashCommand`.
+pub fn parse_slash_command(input: str) -> SlashCommand {
+    let trimmed = input.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '/' {
+        return .Unknown(trimmed)
+    }
+    let body = trimmed[1..trimmed.len()].clone()
+    let cmd = ""
+    let rest = ""
+    if (try std.text.split_once(body, " ")) is .Ok(pair) {
+        cmd = ascii_lower_str(pair.before)
+        rest = pair.after.trim()
+    } else {
+        cmd = ascii_lower_str(body)
+        rest = ""
+    }
+
+    if cmd == "join" {
+        let .Some(src) = parse_channel_id(rest) else {
+            return .Unknown("usage: /join <[platform:]channel>")
+        }
+        return .Join(src)
+    }
+    if cmd == "part" {
+        if rest.is_empty() {
+            return .Part(.None)
+        }
+        return .Part(parse_channel_id(rest))
+    }
+    if cmd == "split" || cmd == "vsplit" || cmd == "hsplit" {
+        let default_dir = if cmd == "hsplit" { "below" } else { "right" }
+        let ch_raw = rest.clone()
+        let dir = default_dir
+        if cmd == "split" {
+            if (try std.text.split_once(rest, " ")) is .Ok(pair) {
+                ch_raw = pair.before.trim()
+                let d_s = ascii_lower_str(pair.after.trim())
+                if d_s == "right" || d_s == "left" || d_s == "above" || d_s == "below" {
+                    dir = d_s
+                } else {
+                    return .Unknown("usage: /split <[platform:]channel> [right|left|above|below]")
+                }
+            }
+        }
+        let .Some(src) = parse_channel_id(ch_raw) else {
+            return .Unknown("usage: /$cmd <[platform:]channel>")
+        }
+        return .Split { source: src, direction: dir }
+    }
+    if cmd == "merge" {
+        let parts = rest.split(" ")
+        let name = ""
+        let sources: Vec<ChannelId> = []
+        for i in 0..parts.len() {
+            let tok = parts[i].trim()
+            if tok.is_empty() { continue }
+            if name.is_empty() {
+                name = tok
+            } else if parse_channel_id(tok) is .Some(cid) {
+                sources.push(cid)
+            } else {
+                return .Unknown("usage: /merge <name> <src1> <src2> ...")
+            }
+        }
+        if name.is_empty() || sources.is_empty() {
+            return .Unknown("usage: /merge <name> <src1> <src2> ...")
+        }
+        return .Merge { name, sources }
+    }
+    if cmd == "add" || cmd == "addsrc" || cmd == "addsource" {
+        let .Some(src) = parse_channel_id(rest) else {
+            return .Unknown("usage: /add <[platform:]channel>")
+        }
+        return .AddSource(src)
+    }
+    if cmd == "remove" || cmd == "rmsrc" || cmd == "removesource" {
+        let .Some(src) = parse_channel_id(rest) else {
+            return .Unknown("usage: /remove <[platform:]channel>")
+        }
+        return .RemoveSource(src)
+    }
+    if cmd == "target" {
+        if rest.is_empty() {
+            return .Unknown("usage: /target <all|platform:channel|cycle>")
+        }
+        return .SetTarget(rest)
+    }
+    if cmd == "sources" {
+        return .ListSources
+    }
+    if cmd == "caps" {
+        if rest.is_empty() {
+            return .ShowCaps(.None)
+        }
+        let .Some(p) = capillary_caps.parse_platform(rest) else {
+            return .Unknown("usage: /caps [twitch|kick|youtube|x]")
+        }
+        return .ShowCaps(.Some(p))
+    }
+    if cmd == "tab" {
+        let parsed: Option<u64> = try { std.num.parse_u64(rest)? }
+        match parsed {
+            .Some(n) => return .Tab(n)
+            .None => return .Unknown("usage: /tab <n>")
+        }
+    }
+    if cmd == "login" {
+        if rest.is_empty() {
+            return .Login(.Twitch)
+        }
+        let .Some(p) = capillary_caps.parse_platform(rest) else {
+            return .Unknown("usage: /login [twitch|kick|youtube|x]")
+        }
+        return .Login(p)
+    }
+    if cmd == "auth" {
+        if rest.is_empty() {
+            return .Unknown("usage: /auth [platform] <token>")
+        }
+        if (try std.text.split_once(rest, " ")) is .Ok(pair) {
+            if capillary_caps.parse_platform(pair.before) is .Some(p) {
+                let tok = pair.after.trim()
+                if tok.is_empty() {
+                    return .Unknown("usage: /auth [platform] <token>")
+                }
+                return .Auth { platform: p, token: tok }
+            }
+        }
+        return .Auth { platform: .Twitch, token: rest }
+    }
+    if cmd == "logout" {
+        if rest.is_empty() {
+            return .Logout(.Twitch)
+        }
+        let .Some(p) = capillary_caps.parse_platform(rest) else {
+            return .Unknown("usage: /logout [twitch|kick|youtube|x]")
+        }
+        return .Logout(p)
+    }
+    if cmd == "sound" {
+        let mode_s = ascii_lower_str(rest)
+        if mode_s == "on" || mode_s == "off" || mode_s == "test" {
+            return .Sound(mode_s)
+        }
+        return .Unknown("usage: /sound <on|off|test>")
+    }
+    if cmd == "clear" { return .Clear }
+    if cmd == "demo" { return .Demo }
+    if cmd == "kitty" {
+        let mode_s = ascii_lower_str(rest)
+        if mode_s == "auto" { return .Kitty(.Auto) }
+        if mode_s == "direct" { return .Kitty(.Direct) }
+        if mode_s == "unicode" { return .Kitty(.Unicode) }
+        if mode_s == "off" { return .Kitty(.Off) }
+        return .Unknown("usage: /kitty <auto|direct|unicode|off>")
+    }
+    if cmd == "r" || cmd == "reply" {
+        if rest.is_empty() {
+            return .ReplySelect(.None)
+        }
+        if (try std.text.split_once(rest, " ")) is .Ok(pair) {
+            let raw_u = pair.before.trim()
+            let user = if raw_u.starts_with("@") { raw_u[1..raw_u.len()].clone() } else { raw_u }
+            let rbody = pair.after.trim()
+            if user.is_empty() {
+                return .Unknown("usage: /$cmd [@user] [message]")
+            }
+            if rbody.is_empty() {
+                return .ReplySelect(.Some(user))
+            }
+            return .ReplySend { user, text: rbody }
+        }
+        let user = if rest.starts_with("@") { rest[1..rest.len()].clone() } else { rest }
+        if user.is_empty() { return .ReplySelect(.None) }
+        return .ReplySelect(.Some(user))
+    }
+    if cmd == "cancel" { return .CancelReply }
+    if cmd == "details" || cmd == "detail" { return .Details }
+    if cmd == "settings" || cmd == "config" { return .Settings }
+    if cmd == "search" { return .Search(rest) }
+    if cmd == "highlight" {
+        if rest.is_empty() { return .HighlightList }
+        return .HighlightAdd(rest)
+    }
+    if cmd == "unhighlight" {
+        if rest.is_empty() { return .Unknown("usage: /unhighlight <word>") }
+        return .HighlightRemove(rest)
+    }
+    if cmd == "highlights" { return .HighlightList }
+    if cmd == "ignore" {
+        if rest.is_empty() { return .IgnoreList }
+        let norm = strip_at_lower(rest)
+        if norm.is_empty() { return .Unknown("usage: /ignore <user>") }
+        return .IgnoreAdd(norm)
+    }
+    if cmd == "unignore" {
+        let norm = strip_at_lower(rest)
+        if norm.is_empty() { return .Unknown("usage: /unignore <user>") }
+        return .IgnoreRemove(norm)
+    }
+    if cmd == "ignores" { return .IgnoreList }
+    if cmd == "watch" {
+        if rest.is_empty() { return .Watch(.None) }
+        return .Watch(parse_channel_id(rest))
+    }
+    if cmd == "open" { return .OpenLink }
+    if cmd == "timeout" {
+        if rest.is_empty() { return .Unknown("usage: /timeout <user> [seconds] [reason]") }
+        let user = ""
+        let duration_s: u64 = 600
+        let reason = ""
+        if (try std.text.split_once(rest, " ")) is .Ok(p1) {
+            user = strip_at_lower(p1.before)
+            let tail = p1.after.trim()
+            if !tail.is_empty() {
+                if (try std.text.split_once(tail, " ")) is .Ok(p2) {
+                    let dur_opt: Option<u64> = try { std.num.parse_u64(p2.before.trim())? }
+                    if dur_opt is .Some(d) {
+                        duration_s = if d == 0 { 1 } else { d }
+                        reason = p2.after.trim()
+                    } else {
+                        reason = tail
+                    }
+                } else {
+                    let dur_opt: Option<u64> = try { std.num.parse_u64(tail)? }
+                    if dur_opt is .Some(d) {
+                        duration_s = if d == 0 { 1 } else { d }
+                    } else {
+                        reason = tail
+                    }
+                }
+            }
+        } else {
+            user = strip_at_lower(rest)
+        }
+        if user.is_empty() { return .Unknown("usage: /timeout <user> [seconds] [reason]") }
+        return .Timeout { user, duration_s, reason }
+    }
+    if cmd == "ban" {
+        if rest.is_empty() { return .Unknown("usage: /ban <user> [reason]") }
+        if (try std.text.split_once(rest, " ")) is .Ok(pair) {
+            let user = strip_at_lower(pair.before)
+            if user.is_empty() { return .Unknown("usage: /ban <user> [reason]") }
+            return .Ban { user, reason: pair.after.trim() }
+        }
+        let user = strip_at_lower(rest)
+        if user.is_empty() { return .Unknown("usage: /ban <user> [reason]") }
+        return .Ban { user, reason: "" }
+    }
+    if cmd == "unban" {
+        let user = strip_at_lower(rest)
+        if user.is_empty() { return .Unknown("usage: /unban <user>") }
+        return .Unban(user)
+    }
+    if cmd == "delete" {
+        let id = rest.trim()
+        if id.is_empty() { return .DeleteMsg(.None) }
+        return .DeleteMsg(.Some(id))
+    }
+    if cmd == "user" || cmd == "u" {
+        let user = strip_at_lower(rest)
+        if user.is_empty() { return .Unknown("usage: /user <username>") }
+        return .UserCard(user)
+    }
+    if cmd == "emotes" { return .EmotePicker(rest.trim()) }
+    if cmd == "mentions" { return .Mentions }
+    if cmd == "clock" {
+        let .Some((scope_global, value, toggle)) = parse_toggle_cmd(rest) else {
+            return .Unknown("usage: /clock [on|off|inherit | global on|off]")
+        }
+        return .Clock { scope_global, value, toggle }
+    }
+    if cmd == "overlay" || cmd == "hideinput" || cmd == "input" {
+        let .Some((scope_global, value, toggle)) = parse_toggle_cmd(rest) else {
+            return .Unknown("usage: /overlay [on|off|inherit | global on|off]")
+        }
+        return .HideInput { scope_global, value, toggle }
+    }
+    if cmd == "chsound" {
+        if (try std.text.split_once(rest, " ")) is .Ok(pair) {
+            let kind = ascii_lower_str(pair.before.trim())
+            let vs = ascii_lower_str(pair.after.trim())
+            if kind != "mention" && kind != "live" {
+                return .Unknown("usage: /chsound <mention|live> <on|off|inherit>")
+            }
+            if vs == "on" || vs == "true" { return .ChannelSound { kind, value: .Some(true) } }
+            if vs == "off" || vs == "false" { return .ChannelSound { kind, value: .Some(false) } }
+            if vs == "inherit" || vs == "default" { return .ChannelSound { kind, value: .None } }
+        }
+        return .Unknown("usage: /chsound <mention|live> <on|off|inherit>")
+    }
+    if cmd == "move" {
+        let low = ascii_lower_str(rest)
+        if low == "left" || low == "l" { return .MoveTab(true) }
+        if low == "right" || low == "r" { return .MoveTab(false) }
+        return .Unknown("usage: /move <left|right>")
+    }
+    if cmd == "sort" { return .SortTabs }
+    if cmd == "help" { return .Help }
+    if cmd == "quit" { return .Quit }
+    .Unknown("/$cmd")
+}

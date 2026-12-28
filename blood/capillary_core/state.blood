@@ -1,0 +1,603 @@
+namespace capillary_core
+
+/// Dimensions of a decoded emote texture registered by the media/kitty layer.
+@derive(Copy, Eq, Show)
+pub struct DecodedEmoteSize {
+    pub width: u32
+    pub height: u32
+}
+
+/// Per-source live runtime metadata shared across any feeds viewing that source.
+@derive(Eq)
+pub struct SourceRuntimeState {
+    pub source: ChannelId
+    pub room_id: Option<str> = .None
+    pub conn_state: ChannelConnState = .Disconnected
+    pub self_display_name: Option<str> = .None
+    pub self_color: Option<capillary_caps.Rgb> = .None
+    pub self_badges: Vec<Badge> = []
+    pub stream_status: StreamStatus = StreamStatus {}
+    pub stream_status_known: bool = false
+    pub pinned_message: Option<PinnedMessage> = .None
+    pub live_event: Option<ChannelLiveEvent> = .None
+}
+
+/// UI-agnostic single- or multi-source feed state shared across TUI, overlay, stdio, and GUI.
+@derive(Eq)
+pub struct FeedState {
+    pub name: str
+    pub sources: Vec<ChannelId>
+    pub send_target: SendTarget
+    pub messages: Vec<ChatMessage>
+    pub scroll_offset: u64
+    pub auto_scroll: bool
+    pub unread_count: u64
+    pub mention_count: u64
+    pub recent_users: Vec<str>
+    pub reply_target: Option<ReplyInfo> = .None
+}
+
+/// Returns `true` when this feed merges two or more sources.
+pub fn FeedState.is_merged(f: FeedState) -> bool {
+    f.sources.len() > 1
+}
+
+/// Returns the first source in this feed, if any.
+pub fn FeedState.primary_source(f: FeedState) -> Option<ChannelId> {
+    if f.sources.is_empty() {
+        return .None
+    }
+    .Some(f.sources[0].clone())
+}
+
+/// Returns `true` when this feed contains two or more sources on `platform`.
+pub fn FeedState.has_same_platform_multi(f: FeedState, platform: capillary_caps.Platform) -> bool {
+    let count: u64 = 0
+    for i in 0..f.sources.len() {
+        if f.sources[i].platform == platform {
+            count += 1
+            if count >= 2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `source` is attached to this feed.
+pub fn FeedState.contains_source(f: FeedState, source: ChannelId) -> bool {
+    for i in 0..f.sources.len() {
+        if f.sources[i] == source {
+            return true
+        }
+    }
+    false
+}
+
+/// UI-agnostic multi-feed, multi-platform application state driven by `EngineEvent` and input.
+pub struct AppState {
+    pub config: AppConfig
+    pub feeds: Vec<FeedState>
+    pub active_idx: u64
+    pub source_states: Map<str, SourceRuntimeState>
+    pub source_caps: Map<u32, capillary_caps.SourceCaps>
+    pub platform_connected: Map<u32, bool>
+    pub platform_nicks: Map<u32, str>
+    pub platform_auth: Map<u32, bool>
+    pub auth_statuses: Map<u32, AuthStatus>
+    pub emotes: EmoteRegistry
+    pub badges: BadgeRegistry
+    pub decoded_emotes: Map<str, DecodedEmoteSize>
+    pub requested_emotes: Set<str>
+    pub failed_emotes: Set<str>
+    pub user_paints: Map<str, capillary_caps.Rgb>
+    pub system_log: Vec<str>
+    pub last_error: Option<str>
+}
+
+priv fn init_default_caps() -> Map<u32, capillary_caps.SourceCaps> {
+    let m: Map<u32, capillary_caps.SourceCaps> = Map.new()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        let p = all[i]
+        m.insert(p.to_u32(), capillary_caps.default_source_caps(p))
+    }
+    m
+}
+
+priv fn init_platform_auth() -> Map<u32, AuthStatus> {
+    let m: Map<u32, AuthStatus> = Map.new()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        let p = all[i]
+        let nick = if p == .Twitch { "justinfan0" } else { "anon" }
+        m.insert(p.to_u32(), .Anonymous { platform: p, nick })
+    }
+    m
+}
+
+priv fn init_platform_nicks() -> Map<u32, str> {
+    let m: Map<u32, str> = Map.new()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        let p = all[i]
+        m.insert(p.to_u32(), if p == .Twitch { "justinfan0" } else { "anon" })
+    }
+    m
+}
+
+/// Creates a new `AppState` populated from `cfg.feeds` (if any) and `cfg.channels`.
+pub fn AppState.new(cfg: AppConfig) -> AppState {
+    let s = AppState {
+        config: cfg.clone(),
+        feeds: [],
+        active_idx: 0,
+        source_states: Map.new(),
+        source_caps: init_default_caps(),
+        platform_connected: Map.new(),
+        platform_nicks: init_platform_nicks(),
+        platform_auth: Map.new(),
+        auth_statuses: init_platform_auth(),
+        emotes: EmoteRegistry.new(),
+        badges: BadgeRegistry.new(),
+        decoded_emotes: Map.new(),
+        requested_emotes: Set.new(),
+        failed_emotes: Set.new(),
+        user_paints: Map.new(),
+        system_log: [],
+        last_error: .None,
+    }
+    for fi in 0..cfg.feeds.len() {
+        let fc = cfg.feeds[fi]
+        let srcs: Vec<ChannelId> = []
+        for si in 0..fc.sources.len() {
+            if parse_channel_id(fc.sources[si]) is .Some(cid) {
+                srcs.push(cid)
+            }
+        }
+        if !srcs.is_empty() {
+            let _ = s.open_merged_feed(fc.name, srcs)
+        }
+    }
+    for ci in 0..cfg.channels.len() {
+        if parse_channel_id(cfg.channels[ci]) is .Some(cid) {
+            if find_single_feed_idx(s.feeds, cid).is_none() {
+                let _ = s.open_feed(cid)
+            }
+        }
+    }
+    s.active_idx = 0
+    clear_active_unread(mut s)
+    s
+}
+
+/// Registers or overrides the capability contract for a platform.
+pub fn AppState.register_source_caps(mut s: AppState, caps: capillary_caps.SourceCaps) {
+    s.source_caps.insert(caps.platform.to_u32(), caps)
+}
+
+/// Returns the raw registered capability contract for `platform`.
+pub fn AppState.source_caps_for(s: AppState, platform: capillary_caps.Platform) -> capillary_caps.SourceCaps {
+    s.source_caps.lookup(platform.to_u32()) ?? capillary_caps.default_source_caps(platform)
+}
+
+/// Returns effective capabilities for `platform` taking current authentication into account.
+pub fn AppState.effective_caps_for(s: AppState, platform: capillary_caps.Platform) -> capillary_caps.SourceCaps {
+    let base = s.source_caps_for(platform)
+    base.effective_for_auth(s.is_platform_authenticated(platform))
+}
+
+/// Returns `true` when `platform` is currently connected.
+pub fn AppState.is_platform_connected(s: AppState, platform: capillary_caps.Platform) -> bool {
+    s.platform_connected.lookup(platform.to_u32()) ?? false
+}
+
+/// Returns `true` when `platform` has an authenticated session.
+pub fn AppState.is_platform_authenticated(s: AppState, platform: capillary_caps.Platform) -> bool {
+    s.platform_auth.lookup(platform.to_u32()) ?? false
+}
+
+/// Returns the current nick/login for `platform`.
+pub fn AppState.nick_for(s: AppState, platform: capillary_caps.Platform) -> str {
+    match s.platform_nicks.get_cloned(platform.to_u32()) {
+        .Some(n) => n
+        .None => if platform == .Twitch { "justinfan0" } else { "anon" }
+    }
+}
+
+/// Returns the auth status for `platform`.
+pub fn AppState.auth_status_for(s: AppState, platform: capillary_caps.Platform) -> AuthStatus {
+    match s.auth_statuses.get_cloned(platform.to_u32()) {
+        .Some(st) => st
+        .None => .Anonymous { platform, nick: s.nick_for(platform) }
+    }
+}
+
+/// Returns aggregated `FeedCaps` for the active feed.
+pub fn AppState.active_feed_caps(s: AppState) -> capillary_caps.FeedCaps {
+    let .Some(feed) = s.active_feed() else {
+        return capillary_caps.FeedCaps.compute([])
+    }
+    let list: Vec<capillary_caps.SourceCaps> = []
+    for i in 0..feed.sources.len() {
+        list.push(s.source_caps_for(feed.sources[i].platform))
+    }
+    capillary_caps.FeedCaps.compute(list.view_of())
+}
+
+/// Returns effective `FeedCaps` for outbound sending from the active feed's `send_target`.
+pub fn AppState.active_send_caps(s: AppState) -> capillary_caps.FeedCaps {
+    let .Some(feed) = s.active_feed() else {
+        return capillary_caps.FeedCaps.compute([])
+    }
+    let list: Vec<capillary_caps.SourceCaps> = []
+    match feed.send_target {
+        .Single(cid) => {
+            list.push(s.effective_caps_for(cid.platform))
+        }
+        .AllWritable => {
+            for i in 0..feed.sources.len() {
+                list.push(s.effective_caps_for(feed.sources[i].platform))
+            }
+        }
+    }
+    capillary_caps.FeedCaps.compute(list.view_of())
+}
+
+/// Returns a borrowed view of runtime state for `source`, if registered.
+pub fn AppState.source_state(s: AppState, source: ChannelId) -> Option<view SourceRuntimeState> {
+    s.source_states.get_view(source.key())
+}
+
+/// Returns the number of feeds currently referencing `source`.
+pub fn AppState.source_ref_count(s: AppState, source: ChannelId) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.feeds.len() {
+        if s.feeds[i].contains_source(source) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Returns all unique sources currently attached to any open feed.
+pub fn AppState.all_sources(s: AppState) -> Vec<ChannelId> {
+    let out: Vec<ChannelId> = []
+    let seen: Set<str> = Set.new()
+    for fi in 0..s.feeds.len() {
+        for si in 0..s.feeds[fi].sources.len() {
+            let cid = s.feeds[fi].sources[si].clone()
+            if seen.insert(cid.key()) {
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+/// Opens a single-source feed for `source` (or focuses an existing single-source feed for it).
+pub fn AppState.open_feed(mut s: AppState, source: ChannelId) -> u64 {
+    if source.channel.is_empty() {
+        return s.active_idx
+    }
+    if find_single_feed_idx(s.feeds, source) is .Some(idx) {
+        s.switch_feed(idx)
+        return idx
+    }
+    let _ = ensure_source_state(mut s, source)
+    let idx = s.feeds.len()
+    s.feeds.push(new_feed(source.display_label(), [source.clone()], .Single(source.clone())))
+    s.active_idx = idx
+    clear_active_unread(mut s)
+    idx
+}
+
+/// Opens a merged feed combining multiple unique `sources` under `name`.
+pub fn AppState.open_merged_feed(mut s: AppState, name: str, sources: Vec<ChannelId>) -> u64 {
+    let dedup: Vec<ChannelId> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..sources.len() {
+        let cid = sources[i].clone()
+        if !cid.channel.is_empty() && seen.insert(cid.key()) {
+            let _ = ensure_source_state(mut s, cid)
+            dedup.push(cid)
+        }
+    }
+    if dedup.is_empty() {
+        return s.active_idx
+    }
+    let clean_name = name.trim()
+    let label = if clean_name.is_empty() { dedup[0].display_label() } else { clean_name }
+    for fi in 0..s.feeds.len() {
+        if s.feeds[fi].name == label {
+            s.feeds[fi].sources = dedup
+            s.switch_feed(fi)
+            return fi
+        }
+    }
+    let target: SendTarget = if dedup.len() == 1 {
+        .Single(dedup[0].clone())
+    } else {
+        .AllWritable
+    }
+    let idx = s.feeds.len()
+    s.feeds.push(new_feed(label, dedup, target))
+    s.active_idx = idx
+    clear_active_unread(mut s)
+    idx
+}
+
+/// Attaches `source` to feed `feed_idx`, returning `true` if newly added.
+pub fn AppState.add_source_to_feed(mut s: AppState, feed_idx: u64, source: ChannelId) -> bool {
+    if feed_idx >= s.feeds.len() || source.channel.is_empty() {
+        return false
+    }
+    if s.feeds[feed_idx].contains_source(source) {
+        return false
+    }
+    let _ = ensure_source_state(mut s, source)
+    s.feeds[feed_idx].sources.push(source.clone())
+    true
+}
+
+/// Detaches `source` from feed `feed_idx`, returning `true` if it was removed.
+/// If the feed is left without sources, callers may close it explicitly.
+pub fn AppState.remove_source_from_feed(mut s: AppState, feed_idx: u64, source: ChannelId) -> bool {
+    if feed_idx >= s.feeds.len() {
+        return false
+    }
+    let kept: Vec<ChannelId> = []
+    let removed = false
+    for i in 0..s.feeds[feed_idx].sources.len() {
+        let cur = s.feeds[feed_idx].sources[i].clone()
+        if cur == source {
+            removed = true
+        } else {
+            kept.push(cur)
+        }
+    }
+    if !removed {
+        return false
+    }
+    s.feeds[feed_idx].sources = kept
+    if s.feeds[feed_idx].send_target is .Single(t) && t == source {
+        s.feeds[feed_idx].send_target = if s.feeds[feed_idx].sources.len() == 1 {
+            .Single(s.feeds[feed_idx].sources[0].clone())
+        } else {
+            .AllWritable
+        }
+    }
+    true
+}
+
+/// Closes feed `idx`, returning any sources that are no longer referenced by any remaining feed
+/// so workers can part them cleanly (ref-counted close).
+pub fn AppState.close_feed(mut s: AppState, idx: u64) -> Vec<ChannelId> {
+    let orphaned: Vec<ChannelId> = []
+    if idx >= s.feeds.len() {
+        return orphaned
+    }
+    let .Ok(removed) = try { s.feeds.remove(idx)? } else {
+        return orphaned
+    }
+    if s.feeds.is_empty() {
+        s.active_idx = 0
+    } else if s.active_idx >= s.feeds.len() {
+        s.active_idx = s.feeds.len() - 1
+    } else if idx < s.active_idx {
+        s.active_idx -= 1
+    }
+    for i in 0..removed.sources.len() {
+        let src = removed.sources[i].clone()
+        if s.source_ref_count(src) == 0 {
+            let _ = s.source_states.remove(src.key())
+            orphaned.push(src)
+        }
+    }
+    clear_active_unread(mut s)
+    orphaned
+}
+
+/// Switches to feed `idx`, clearing its unread and mention counters.
+pub fn AppState.switch_feed(mut s: AppState, idx: u64) -> bool {
+    if idx >= s.feeds.len() {
+        return false
+    }
+    s.active_idx = idx
+    clear_active_unread(mut s)
+    true
+}
+
+/// Advances to the next feed (wrapping around).
+pub fn AppState.next_feed(mut s: AppState) {
+    let n = s.feeds.len()
+    if n == 0 {
+        s.active_idx = 0
+        return
+    }
+    s.active_idx = (s.active_idx + 1) % n
+    clear_active_unread(mut s)
+}
+
+/// Moves to the previous feed (wrapping around).
+pub fn AppState.prev_feed(mut s: AppState) {
+    let n = s.feeds.len()
+    if n == 0 {
+        s.active_idx = 0
+        return
+    }
+    if s.active_idx == 0 {
+        s.active_idx = n - 1
+    } else {
+        s.active_idx -= 1
+    }
+    clear_active_unread(mut s)
+}
+
+/// Moves the active feed one slot left or right, keeping focus on it.
+pub fn AppState.move_feed(mut s: AppState, move_left: bool) -> bool {
+    let n = s.feeds.len()
+    if n <= 1 || s.active_idx >= n {
+        return false
+    }
+    let idx = s.active_idx
+    if move_left {
+        if idx == 0 { return false }
+        let tmp = s.feeds[idx - 1].clone()
+        s.feeds[idx - 1] = s.feeds[idx].clone()
+        s.feeds[idx] = move tmp
+        s.active_idx = idx - 1
+        return true
+    }
+    if idx + 1 >= n { return false }
+    let tmp = s.feeds[idx + 1].clone()
+    s.feeds[idx + 1] = s.feeds[idx].clone()
+    s.feeds[idx] = move tmp
+    s.active_idx = idx + 1
+    true
+}
+
+priv fn feed_is_live(s: AppState, f: FeedState) -> bool {
+    for i in 0..f.sources.len() {
+        if s.source_states.get_view(f.sources[i].key()) is .Some(st) {
+            if st.stream_status.is_live {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resorts feeds with live feeds first, then alphabetically by name, preserving focus.
+pub fn AppState.sort_feeds(mut s: AppState) {
+    let n = s.feeds.len()
+    if n <= 1 {
+        return
+    }
+    let active_name = if s.active_idx < n { s.feeds[s.active_idx].name.clone() } else { "" }
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            let a_live = feed_is_live(s, s.feeds[i])
+            let b_live = feed_is_live(s, s.feeds[j])
+            let swap = if a_live != b_live {
+                b_live
+            } else {
+                ascii_lower_str(s.feeds[j].name) < ascii_lower_str(s.feeds[i].name)
+            }
+            if swap {
+                let tmp = s.feeds[i].clone()
+                s.feeds[i] = s.feeds[j].clone()
+                s.feeds[j] = move tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !active_name.is_empty() {
+        for k in 0..s.feeds.len() {
+            if s.feeds[k].name == active_name {
+                s.active_idx = k
+                break
+            }
+        }
+    }
+}
+
+/// Sets the outbound send target for the active feed.
+pub fn AppState.set_send_target(mut s: AppState, target: SendTarget) -> bool {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return false
+    }
+    let idx = s.active_idx
+    match target {
+        .AllWritable => {
+            s.feeds[idx].send_target = .AllWritable
+            true
+        }
+        .Single(cid) => {
+            if !s.feeds[idx].contains_source(cid) {
+                return false
+            }
+            s.feeds[idx].send_target = .Single(cid.clone())
+            true
+        }
+    }
+}
+
+/// Cycles the active feed's `send_target` across each attached source and `.AllWritable`.
+pub fn AppState.cycle_send_target(mut s: AppState) -> Option<SendTarget> {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return .None
+    }
+    let idx = s.active_idx
+    let n = s.feeds[idx].sources.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 {
+        let only = SendTarget.Single(s.feeds[idx].sources[0].clone())
+        s.feeds[idx].send_target = only.clone()
+        return .Some(only)
+    }
+    let next: SendTarget = match s.feeds[idx].send_target {
+        .AllWritable => .Single(s.feeds[idx].sources[0].clone())
+        .Single(cur) => {
+            let found_next: Option<SendTarget> = .None
+            for i in 0..n {
+                if s.feeds[idx].sources[i] == cur {
+                    if i + 1 < n {
+                        found_next = .Some(.Single(s.feeds[idx].sources[i + 1].clone()))
+                    } else {
+                        found_next = .Some(.AllWritable)
+                    }
+                    break
+                }
+            }
+            found_next ?? .AllWritable
+        }
+    }
+    s.feeds[idx].send_target = next.clone()
+    .Some(next)
+}
+
+/// Borrows the currently active feed, if any.
+pub fn AppState.active_feed(s: AppState) -> Option<view FeedState> {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return .None
+    }
+    s.feeds.get_view(s.active_idx)
+}
+
+/// Returns the primary `ChannelId` of the active feed, if any.
+pub fn AppState.active_primary_source(s: AppState) -> Option<ChannelId> {
+    match s.active_feed() {
+        .Some(f) => f.primary_source()
+        .None => .None
+    }
+}
+
+/// Associates a username paint color with `login` (case-insensitive).
+pub fn AppState.set_user_paint(mut s: AppState, login: str, color: capillary_caps.Rgb) {
+    let key = ascii_lower_str(login.trim())
+    if !key.is_empty() {
+        s.user_paints.insert(key, color)
+    }
+}
+
+/// Records the dimensions of a decoded emote texture.
+pub fn AppState.register_decoded_emote(mut s: AppState, id: str, width: u32, height: u32) {
+    s.decoded_emotes.insert(id.clone(), DecodedEmoteSize { width, height })
+}
+
+/// Total number of emotes registered in the catalog.
+pub fn AppState.emote_count(s: AppState) -> u64 {
+    s.emotes.emote_count()
+}
+
+/// Total number of decoded emote images registered.
+pub fn AppState.decoded_emote_count(s: AppState) -> u64 {
+    s.decoded_emotes.len()
+}
+

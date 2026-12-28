@@ -1,0 +1,108 @@
+namespace capillary_core
+
+/// One normalized message prepared for browser/OBS overlay rendering.
+@derive(Eq, Show)
+pub struct OverlayMessage {
+    pub id: str
+    pub platform: capillary_caps.Platform
+    pub channel: str
+    pub author: str
+    pub color_hex: str
+    pub text: str
+    pub timestamp_ms: u64
+    pub is_mention: bool
+    pub is_highlight: bool
+    pub is_action: bool
+    pub monetary_label: str
+    pub show_emotes: bool
+}
+
+/// Bounded snapshot frame emitted by overlay HTTP/SSE endpoints.
+@derive(Eq, Show)
+pub struct OverlayFrame {
+    pub feed_name: str
+    pub output_kind: capillary_caps.OutputKind
+    pub messages: Vec<OverlayMessage>
+}
+
+priv fn nibble_hex_char(n: u8) -> str {
+    match n & 15 {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn byte_to_hex_pair(b: u8) -> str {
+    "${nibble_hex_char(b >> 4)}${nibble_hex_char(b & 15)}"
+}
+
+/// Formats an `Rgb` value as `#rrggbb`.
+pub fn format_rgb_hex(c: capillary_caps.Rgb) -> str {
+    "#${byte_to_hex_pair(c.r)}${byte_to_hex_pair(c.g)}${byte_to_hex_pair(c.b)}"
+}
+
+/// Builds a bounded `OverlayFrame` for `feed_idx` negotiated against `output_caps`.
+pub fn build_overlay_frame(
+    app: AppState,
+    feed_idx: u64,
+    max_items: u64,
+    output_caps: capillary_caps.OutputCaps,
+) -> OverlayFrame {
+    if feed_idx >= app.feeds.len() {
+        return OverlayFrame {
+            feed_name: "",
+            output_kind: output_caps.kind,
+            messages: [],
+        }
+    }
+    let feed = app.feeds[feed_idx]
+    let total = feed.messages.len()
+    let start: u64 = if max_items > 0 && total > max_items { total - max_items } else { 0 }
+    let out: Vec<OverlayMessage> = []
+    for i in start..total {
+        let m = feed.messages[i]
+        if m.deleted {
+            continue
+        }
+        let color = resolve_user_color(m.color, m.author)
+        let src_caps = app.source_caps_for(m.source.platform)
+        let neg = capillary_caps.EmoteCaps.negotiate(src_caps.emotes, output_caps)
+        let monetary_label = match m.monetary {
+            .Some(mi) => mi.amount_label.clone()
+            .None => ""
+        }
+        out.push(OverlayMessage {
+            id: m.id.clone(),
+            platform: m.source.platform,
+            channel: m.source.channel.clone(),
+            author: if !m.display_name.is_empty() { m.display_name.clone() } else { m.author.clone() },
+            color_hex: format_rgb_hex(color),
+            text: m.raw_text.clone(),
+            timestamp_ms: m.timestamp_ms,
+            is_mention: m.is_mention,
+            is_highlight: m.is_highlight,
+            is_action: m.kind == .Action,
+            monetary_label,
+            show_emotes: neg.supports_any_image(),
+        })
+    }
+    OverlayFrame {
+        feed_name: feed.name.clone(),
+        output_kind: output_caps.kind,
+        messages: out,
+    }
+}

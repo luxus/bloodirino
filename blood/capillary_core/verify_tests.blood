@@ -1,0 +1,315 @@
+namespace capillary_core
+
+@derive(Copy, Eq, Hash)
+priv struct ModelFeed {
+    msg_count: u64
+    scroll_offset: u64
+    auto_scroll: bool
+    unread: u64
+    mentions: u64
+}
+
+@derive(Eq, Hash)
+priv struct MultiFeedState {
+    feeds: Vec<ModelFeed>
+    active_idx: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum FeedAction {
+    Open
+    CloseActive
+    Next
+    Prev
+    MsgOnFeed(u64)
+    ScrollUp
+    ScrollDown
+    ScrollBottom
+}
+
+@derive(Copy)
+priv struct MultiFeedModel {
+    max_feeds: u64
+    max_msgs: u64
+}
+
+priv fn model_clear_active(mut s: MultiFeedState) {
+    if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+        let idx = s.active_idx
+        s.feeds[idx].unread = 0
+        s.feeds[idx].mentions = 0
+    }
+}
+
+priv fn model_max_scroll(len: u64) -> u64 {
+    if len == 0 { 0 } else { len - 1 }
+}
+
+impl verify.Model<MultiFeedState, FeedAction> for MultiFeedModel {
+    fn init(_m: MultiFeedModel, mut out: Vec<MultiFeedState>) {
+        out.push(MultiFeedState { feeds: [], active_idx: 0 })
+    }
+
+    fn actions(m: MultiFeedModel, s: MultiFeedState, mut out: Vec<FeedAction>) {
+        if s.feeds.len() < m.max_feeds {
+            out.push(.Open)
+        }
+        if !s.feeds.is_empty() {
+            out.push(.CloseActive)
+            out.push(.Next)
+            out.push(.Prev)
+            out.push(.ScrollUp)
+            out.push(.ScrollDown)
+            out.push(.ScrollBottom)
+            for i in 0..s.feeds.len() {
+                out.push(.MsgOnFeed(i))
+            }
+        }
+    }
+
+    fn step(m: MultiFeedModel, s: MultiFeedState, a: FeedAction) -> Option<MultiFeedState> {
+        let next = MultiFeedState { feeds: s.feeds.clone(), active_idx: s.active_idx }
+        match a {
+            .Open => {
+                if next.feeds.len() >= m.max_feeds { return .None }
+                let idx = next.feeds.len()
+                next.feeds.push(ModelFeed { msg_count: 0, scroll_offset: 0, auto_scroll: true, unread: 0, mentions: 0 })
+                next.active_idx = idx
+                model_clear_active(mut next)
+                .Some(move next)
+            }
+            .CloseActive => {
+                if next.feeds.is_empty() { return .None }
+                let _ = try { next.feeds.remove(next.active_idx)? }
+                if next.feeds.is_empty() {
+                    next.active_idx = 0
+                } else if next.active_idx >= next.feeds.len() {
+                    next.active_idx = next.feeds.len() - 1
+                }
+                model_clear_active(mut next)
+                .Some(move next)
+            }
+            .Next => {
+                if next.feeds.is_empty() { return .None }
+                next.active_idx = (next.active_idx + 1) % next.feeds.len()
+                model_clear_active(mut next)
+                .Some(move next)
+            }
+            .Prev => {
+                if next.feeds.is_empty() { return .None }
+                next.active_idx = if next.active_idx == 0 { next.feeds.len() - 1 } else { next.active_idx - 1 }
+                model_clear_active(mut next)
+                .Some(move next)
+            }
+            .MsgOnFeed(idx) => {
+                if idx >= next.feeds.len() { return .None }
+                if next.feeds[idx].msg_count < m.max_msgs {
+                    next.feeds[idx].msg_count += 1
+                }
+                let max_off = model_max_scroll(next.feeds[idx].msg_count)
+                if !next.feeds[idx].auto_scroll {
+                    let s_next = next.feeds[idx].scroll_offset + 1
+                    next.feeds[idx].scroll_offset = if s_next > max_off { max_off } else { s_next }
+                } else {
+                    next.feeds[idx].scroll_offset = 0
+                }
+                if idx != next.active_idx {
+                    if next.feeds[idx].unread < 2 {
+                        next.feeds[idx].unread += 1
+                    }
+                } else {
+                    next.feeds[idx].unread = 0
+                    next.feeds[idx].mentions = 0
+                }
+                .Some(move next)
+            }
+            .ScrollUp => {
+                if next.feeds.is_empty() { return .None }
+                let idx = next.active_idx
+                let max_off = model_max_scroll(next.feeds[idx].msg_count)
+                if next.feeds[idx].scroll_offset < max_off {
+                    next.feeds[idx].scroll_offset += 1
+                }
+                if next.feeds[idx].scroll_offset > 0 {
+                    next.feeds[idx].auto_scroll = false
+                }
+                .Some(move next)
+            }
+            .ScrollDown => {
+                if next.feeds.is_empty() { return .None }
+                let idx = next.active_idx
+                if next.feeds[idx].scroll_offset <= 1 {
+                    next.feeds[idx].scroll_offset = 0
+                    next.feeds[idx].auto_scroll = true
+                } else {
+                    next.feeds[idx].scroll_offset -= 1
+                }
+                .Some(move next)
+            }
+            .ScrollBottom => {
+                if next.feeds.is_empty() { return .None }
+                let idx = next.active_idx
+                next.feeds[idx].scroll_offset = 0
+                next.feeds[idx].auto_scroll = true
+                .Some(move next)
+            }
+        }
+    }
+
+    fn check(m: MultiFeedModel, s: MultiFeedState, mut broken: Vec<verify.FailureId>) {
+        if s.feeds.is_empty() {
+            if s.active_idx != 0 {
+                broken.push(verify.FailureId.invariant("active_idx", .Custom("empty feeds must have active_idx == 0")))
+            }
+            return
+        }
+        if s.active_idx >= s.feeds.len() {
+            broken.push(verify.FailureId.invariant("active_idx", .Custom("active_idx out of bounds")))
+            return
+        }
+        let active = s.feeds[s.active_idx]
+        if active.unread != 0 || active.mentions != 0 {
+            broken.push(verify.FailureId.invariant("active_unread", .Custom("active feed unread/mention must be zero")))
+        }
+        for i in 0..s.feeds.len() {
+            let f = s.feeds[i]
+            if f.msg_count > m.max_msgs {
+                broken.push(verify.FailureId.invariant("scrollback", .Custom("msg_count exceeds max_msgs")))
+            }
+            if f.scroll_offset > model_max_scroll(f.msg_count) {
+                broken.push(verify.FailureId.invariant("scroll_offset", .Custom("scroll_offset exceeds history")))
+            }
+            if f.auto_scroll && f.scroll_offset != 0 {
+                broken.push(verify.FailureId.invariant("auto_scroll", .Custom("auto_scroll feed must have offset 0")))
+            }
+        }
+    }
+}
+
+impl verify.Named<FeedAction> for MultiFeedModel {
+    fn action_name(_m: MultiFeedModel, a: FeedAction) -> str {
+        match a {
+            .Open => "open"
+            .CloseActive => "close_active"
+            .Next => "next"
+            .Prev => "prev"
+            .MsgOnFeed(_) => "msg_on_feed"
+            .ScrollUp => "scroll_up"
+            .ScrollDown => "scroll_down"
+            .ScrollBottom => "scroll_bottom"
+        }
+    }
+}
+
+priv fn check_app_state_invariants(s: AppState) -> bool {
+    if s.feeds.is_empty() {
+        return s.active_idx == 0
+    }
+    if s.active_idx >= s.feeds.len() {
+        return false
+    }
+    let active = s.feeds[s.active_idx]
+    if active.unread_count != 0 || active.mention_count != 0 {
+        return false
+    }
+    for i in 0..s.feeds.len() {
+        let f = s.feeds[i]
+        let cap = s.config.max_scrollback
+        if cap > 0 && f.messages.len() > cap {
+            return false
+        }
+        let max_off = if f.messages.is_empty() { 0 } else { f.messages.len() - 1 }
+        if f.scroll_offset > max_off {
+            return false
+        }
+        if f.auto_scroll && f.scroll_offset != 0 {
+            return false
+        }
+    }
+    true
+}
+
+test "verify multi-feed state machine invariants exhaustively" {
+    let model = MultiFeedModel { max_feeds: 2, max_msgs: 2 }
+    let sp = verify.spec<MultiFeedModel, MultiFeedState, FeedAction>(model)
+    let _ = sp.explore(verify.ExploreOptions {
+        name: "multi_feed_invariants",
+        max_states: .Some(10000),
+        max_depth: .Some(12),
+        deadlock: false,
+    })
+}
+
+test "verify real AppState preserves multi-feed invariants across random traces" {
+    verify.property(seed: 1337, trials: 100) { mut t =>
+        let cfg = AppConfig {
+            channels: [],
+            kitty_mode: .Auto,
+            emote_scale: 2,
+            twitch_client_id: "cid",
+            max_scrollback: 4,
+        }
+        let s = AppState.new(cfg)
+        let steps = t.uint_span(1, 30)
+        for step in 0..steps {
+            let op = t.pick(8)
+            if op == 0 {
+                let ci = t.pick(3)
+                let src = if ci == 0 {
+                    ChannelId { platform: .Twitch, channel: "alpha" }
+                } else if ci == 1 {
+                    ChannelId { platform: .Kick, channel: "beta" }
+                } else {
+                    ChannelId { platform: .YouTube, channel: "gamma" }
+                }
+                let _ = s.open_feed(src)
+            } else if op == 1 {
+                if !s.feeds.is_empty() {
+                    let _ = s.close_feed(t.pick(s.feeds.len()))
+                }
+            } else if op == 2 {
+                if !s.feeds.is_empty() {
+                    let _ = s.switch_feed(t.pick(s.feeds.len()))
+                }
+            } else if op == 3 {
+                s.next_feed()
+            } else if op == 4 {
+                s.prev_feed()
+            } else if op == 5 {
+                let ci = t.pick(3)
+                let src = if ci == 0 {
+                    ChannelId { platform: .Twitch, channel: "alpha" }
+                } else if ci == 1 {
+                    ChannelId { platform: .Kick, channel: "beta" }
+                } else {
+                    ChannelId { platform: .YouTube, channel: "gamma" }
+                }
+                let msg = ChatMessage {
+                    id: "m-$step",
+                    source: src,
+                    timestamp_ms: step,
+                    author: "user$step",
+                    display_name: "user$step",
+                    color: .None,
+                    badges: [],
+                    raw_text: "hello $step",
+                    segments: [],
+                    kind: .Chat,
+                    deleted: false,
+                    is_mention: (step % 2) == 0,
+                }
+                let _ = s.apply_event(move EngineEvent.MessageReceived(msg))
+            } else if op == 6 {
+                s.scroll_up(t.uint_span(1, 6))
+            } else if (step % 2) == 0 {
+                s.scroll_down(t.uint_span(1, 6))
+            } else {
+                s.scroll_bottom()
+            }
+            if !check_app_state_invariants(s) {
+                return false
+            }
+        }
+        true
+    }
+}

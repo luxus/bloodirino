@@ -1,0 +1,97 @@
+namespace capillary_core
+
+/// Global (per-platform) and per-channel chat badge registry keyed by `ChannelId.key()`.
+pub struct BadgeRegistry {
+    pub global: Map<str, BadgeEntry>
+    pub channel: Map<str, Map<str, BadgeEntry>>
+    pub by_image_id: Map<str, BadgeEntry>
+}
+
+/// Creates an empty `BadgeRegistry`.
+pub fn BadgeRegistry.new() -> BadgeRegistry {
+    BadgeRegistry {
+        global: Map.new(),
+        channel: Map.new(),
+        by_image_id: Map.new(),
+    }
+}
+
+priv fn badge_key(name: str, version: str) -> str {
+    "$name/$version"
+}
+
+priv fn platform_badge_key(platform: capillary_caps.Platform, name: str, version: str) -> str {
+    "${platform.key()}:$name/$version"
+}
+
+/// Replaces the global badge table for `platform`.
+pub fn BadgeRegistry.set_global(mut r: BadgeRegistry, platform: capillary_caps.Platform, entries: [BadgeEntry]) {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = platform_badge_key(platform, e.set_id, e.version)
+        r.by_image_id.insert(e.image_id.clone(), e.clone())
+        r.global.insert(key, e.clone())
+    }
+}
+
+/// Replaces the badge table for a single `source` (`ChannelId`).
+pub fn BadgeRegistry.set_channel(mut r: BadgeRegistry, source: ChannelId, entries: [BadgeEntry]) {
+    let skey = source.key()
+    if source.channel.is_empty() {
+        return
+    }
+    let map: Map<str, BadgeEntry> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = badge_key(e.set_id, e.version)
+        r.by_image_id.insert(e.image_id.clone(), e.clone())
+        map.insert(key, e.clone())
+    }
+    r.channel.insert(skey, move map)
+}
+
+/// Resolves a badge by `(source, set_id, version)`, preferring channel overrides over platform global.
+pub fn BadgeRegistry.resolve(r: BadgeRegistry, source: ChannelId, name: str, version: str) -> Option<BadgeEntry> {
+    let local_key = badge_key(name, version)
+    let skey = source.key()
+    if r.channel.get_view(skey) is .Some(cmap) {
+        if cmap.get_cloned(local_key) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    let gkey = platform_badge_key(source.platform, name, version)
+    r.global.get_cloned(gkey)
+}
+
+/// Looks up badge metadata by its unique CDN `image_id`.
+pub fn BadgeRegistry.lookup_by_image_id(r: BadgeRegistry, image_id: str) -> Option<BadgeEntry> {
+    r.by_image_id.get_cloned(image_id)
+}
+
+/// Returns the total number of distinct badge assets tracked.
+pub fn BadgeRegistry.badge_count(r: BadgeRegistry) -> u64 {
+    r.by_image_id.len()
+}
+
+/// Wraps a `BadgeEntry` as an `EmoteEntry` so the shared image fetcher/cache/decoder handles it.
+pub fn badge_to_emote_entry(b: BadgeEntry, platform: capillary_caps.Platform) -> EmoteEntry {
+    let provider: capillary_caps.EmoteProvider = match platform {
+        .Twitch => .TwitchBadge
+        .Kick => .KickBadge
+        .YouTube => .YouTubeBadge
+        .X => .XBadge
+    }
+    EmoteEntry {
+        id: b.image_id.clone(),
+        code: "${b.set_id}/${b.version}",
+        provider,
+        zero_width: false,
+        asset: EmoteAsset {
+            url: b.url.clone(),
+            width: 36,
+            height: 36,
+            animated: false,
+            format: "png",
+        },
+    }
+}

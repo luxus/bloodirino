@@ -1,0 +1,60 @@
+namespace capillary_core
+
+/// Commands emitted from UI-agnostic state to background platform engine workers.
+@derive(Eq)
+pub enum EngineCmd {
+    Connect { platform: capillary_caps.Platform }
+    JoinChannel { source: ChannelId }
+    PartChannel { source: ChannelId }
+    SendMessage { source: ChannelId, text: str }
+    SendReply { source: ChannelId, parent_msg_id: str, text: str }
+    StartDeviceLogin { platform: capillary_caps.Platform, client_id: str }
+    LoginWithToken { platform: capillary_caps.Platform, token: str }
+    Logout { platform: capillary_caps.Platform }
+    FetchEmoteImage { emote: EmoteEntry }
+    LoadChannelEmotes { source: ChannelId, room_id: str }
+    RefreshStreamStatus { source: ChannelId }
+    PlayMentionSound
+    PlayLiveSound
+    ModBan {
+        source: ChannelId
+        room_id: str
+        target_login: str
+        duration_s: Option<u64>
+        reason: str
+    }
+    ModUnban { source: ChannelId, room_id: str, target_login: str }
+    ModDeleteMsg { source: ChannelId, room_id: str, msg_id: str }
+    Shutdown
+}
+
+/// Events emitted from background platform workers back to any frontend or daemon.
+@derive(Eq)
+pub enum EngineEvent {
+    SourceCapsRegistered { caps: capillary_caps.SourceCaps }
+    Connected { platform: capillary_caps.Platform, nick: str, authenticated: bool }
+    Disconnected { platform: capillary_caps.Platform, reason: str }
+    ChannelJoined { source: ChannelId }
+    ChannelRoomId { source: ChannelId, room_id: str }
+    UserStateUpdated {
+        source: ChannelId
+        display_name: Option<str>
+        color: Option<capillary_caps.Rgb>
+        badges: Vec<Badge>
+    }
+    MessageReceived(ChatMessage)
+    RecentMessagesLoaded { source: ChannelId, messages: Vec<ChatMessage> }
+    MessageDeleted { source: ChannelId, msg_id: str }
+    ChatCleared { source: ChannelId }
+    GlobalEmotesLoaded { platform: capillary_caps.Platform, emotes: Vec<EmoteEntry> }
+    ChannelEmotesLoaded { source: ChannelId, emotes: Vec<EmoteEntry> }
+    GlobalBadgesLoaded { platform: capillary_caps.Platform, badges: Vec<BadgeEntry> }
+    ChannelBadgesLoaded { source: ChannelId, badges: Vec<BadgeEntry> }
+    StreamStatusUpdated { source: ChannelId, status: StreamStatus }
+    PinnedMessageUpdated { source: ChannelId, pinned: Option<PinnedMessage> }
+    ChannelEventUpdated { source: ChannelId, event: Option<ChannelLiveEvent> }
+    EmoteImageReady(DecodedEmote)
+    EmoteImageFailed { id: str, error: str }
+    AuthUpdated(AuthStatus)
+    SystemNotice { source: Option<ChannelId>, text: str }
+}

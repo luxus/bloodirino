@@ -1,0 +1,356 @@
+namespace capillary_core
+
+/// Fully qualified source identifier pairing a platform with its normalized channel/video/post ID.
+@derive(Eq, Hash, Show)
+pub struct ChannelId {
+    pub platform: capillary_caps.Platform
+    pub channel: str
+}
+
+/// Canonical string key (`<platform>:<channel>`) used for maps, sets, and wire transport.
+pub fn ChannelId.key(id: ChannelId) -> str {
+    "${id.platform.key()}:${id.channel}"
+}
+
+/// Human-readable label (`#channel` for Twitch/Kick, `@handle`/`id` for YouTube/X).
+pub fn ChannelId.display_label(id: ChannelId) -> str {
+    match id.platform {
+        .Twitch | .Kick => "#${id.channel}"
+        .YouTube | .X => id.channel.clone()
+    }
+}
+
+/// Compact label with short platform prefix (`TW:#chan`, `KC:#chan`, `YT:id`, `X:id`).
+pub fn ChannelId.short_label(id: ChannelId) -> str {
+    "${id.platform.short_tag()}:${id.display_label()}"
+}
+
+/// Outbound send routing target for a feed.
+@derive(Eq, Show)
+pub enum SendTarget {
+    Single(ChannelId)
+    AllWritable
+}
+
+/// Currently pinned chat message in a channel.
+@derive(Eq, Show)
+pub struct PinnedMessage {
+    pub id: str = ""
+    pub author: str = ""
+    pub pinned_by: str = ""
+    pub text: str = ""
+}
+
+/// Catalog metadata for a downloadable chat badge icon.
+@derive(Eq, Show)
+pub struct BadgeEntry {
+    pub set_id: str
+    pub version: str
+    pub title: str
+    pub image_id: str
+    pub url: str
+}
+
+/// Native platform emote ID and inclusive Unicode scalar range inside raw message text.
+@derive(Eq, Show)
+pub struct NativeEmoteRange {
+    pub id: str
+    pub start: u64
+    pub end: u64
+    pub provider: capillary_caps.EmoteProvider = .Twitch
+    pub url: str = ""
+}
+
+/// Downloadable image metadata for an emote asset.
+@derive(Eq, Show)
+pub struct EmoteAsset {
+    pub url: str
+    pub width: u32
+    pub height: u32
+    pub animated: bool
+    pub format: str
+}
+
+/// Catalog metadata for a single emote entry.
+@derive(Eq, Show)
+pub struct EmoteEntry {
+    pub id: str
+    pub code: str
+    pub provider: capillary_caps.EmoteProvider
+    pub zero_width: bool
+    pub asset: EmoteAsset
+}
+
+/// One frame of a decoded animated emote (RGBA8 pixels + frame delay in milliseconds).
+@derive(Eq)
+pub struct EmoteFrame {
+    pub rgba: Vec<u8>
+    pub delay_ms: u32
+}
+
+/// Decoded RGBA8 pixel buffer ready for Kitty Graphics transmission or future GPU upload.
+@derive(Eq)
+pub struct DecodedEmote {
+    pub id: str
+    pub code: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub frames: Vec<EmoteFrame> = []
+}
+
+/// Chat badge identifier and version string (for example `moderator`/`1`).
+@derive(Eq, Show)
+pub struct Badge {
+    pub name: str
+    pub version: str
+}
+
+/// Monetary event metadata (bits, subs, gifted subs, Super Chats, Super Stickers, Kick gifts).
+@derive(Eq, Show)
+pub struct MonetaryInfo {
+    pub amount_label: str
+    pub currency: str = ""
+    pub tier: str = ""
+    pub color_hex: str = ""
+}
+
+/// Classification of a normalized chat line.
+@derive(Copy, Eq, Show)
+pub enum MessageKind {
+    Chat
+    Action
+    System
+    Notice
+    UserNotice
+}
+
+/// One tokenized segment inside a rendered chat message.
+@derive(Eq, Show)
+pub enum MessageSegment {
+    Text(str)
+    Emote { id: str, code: str, provider: capillary_caps.EmoteProvider, zero_width: bool }
+    Mention(str)
+    Link(str)
+}
+
+/// Native reply metadata carried across platforms.
+@derive(Eq, Show)
+pub struct ReplyInfo {
+    pub source: ChannelId
+    pub parent_msg_id: str
+    pub parent_user_login: str
+    pub parent_display_name: str
+    pub parent_body: str
+    pub thread_parent_msg_id: str = ""
+    pub thread_parent_user_login: str = ""
+}
+
+/// Normalized chat message shared across TUI, overlay, stdio, and future GUI frontends.
+@derive(Eq)
+pub struct ChatMessage {
+    pub id: str
+    pub source: ChannelId
+    pub timestamp_ms: u64
+    pub author: str
+    pub display_name: str
+    pub color: Option<capillary_caps.Rgb>
+    pub badges: Vec<Badge>
+    pub raw_text: str
+    pub segments: Vec<MessageSegment>
+    pub kind: MessageKind
+    pub deleted: bool
+    pub is_mention: bool
+    pub native_emotes: Vec<NativeEmoteRange> = []
+    pub reply: Option<ReplyInfo> = .None
+    pub monetary: Option<MonetaryInfo> = .None
+    pub is_highlight: bool = false
+    pub is_first_msg: bool = false
+    pub event_kind: str = ""
+    pub is_historical: bool = false
+}
+
+/// Connection authentication mode.
+@derive(Copy, Eq, Show)
+pub enum AuthMode {
+    Anonymous
+    Authenticated
+}
+
+/// Persisted credentials for a single platform stored with private `0600` permissions.
+@derive(Eq)
+pub struct AuthCredentials {
+    pub platform: capillary_caps.Platform = .Twitch
+    pub login: str
+    pub user_id: str
+    pub access_token: str
+    pub scopes: Vec<str>
+    pub refresh_token: str = ""
+    pub api_key: str = ""
+    pub client_id: str = ""
+}
+
+/// Multi-platform credential store keyed by platform.
+@derive(Eq)
+pub struct AuthStore {
+    pub accounts: Vec<AuthCredentials> = []
+}
+
+/// Creates an empty multi-platform credential store.
+pub fn AuthStore.new() -> AuthStore {
+    AuthStore { accounts: [] }
+}
+
+/// Looks up stored credentials for `platform`.
+pub fn AuthStore.get(store: AuthStore, platform: capillary_caps.Platform) -> Option<AuthCredentials> {
+    for i in 0..store.accounts.len() {
+        if store.accounts[i].platform == platform {
+            return .Some(store.accounts[i].clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or replaces credentials for `creds.platform`.
+pub fn AuthStore.set(mut store: AuthStore, creds: AuthCredentials) {
+    for i in 0..store.accounts.len() {
+        if store.accounts[i].platform == creds.platform {
+            store.accounts[i] = creds.clone()
+            return
+        }
+    }
+    store.accounts.push(creds.clone())
+}
+
+/// Removes stored credentials for `platform`, returning `true` if removed.
+pub fn AuthStore.remove(mut store: AuthStore, platform: capillary_caps.Platform) -> bool {
+    let kept: Vec<AuthCredentials> = []
+    let removed = false
+    for i in 0..store.accounts.len() {
+        if store.accounts[i].platform == platform {
+            removed = true
+        } else {
+            kept.push(store.accounts[i].clone())
+        }
+    }
+    if removed {
+        store.accounts = kept
+    }
+    removed
+}
+
+/// Current authentication state reported per platform to frontends.
+@derive(Eq, Show)
+pub enum AuthStatus {
+    Anonymous { platform: capillary_caps.Platform, nick: str }
+    DeviceCodePending {
+        platform: capillary_caps.Platform
+        user_code: str
+        verification_uri: str
+        expires_in: u64
+    }
+    Authenticated { platform: capillary_caps.Platform, login: str, user_id: str }
+    Error { platform: capillary_caps.Platform, message: str }
+}
+
+/// Per-source connection lifecycle state.
+@derive(Copy, Eq, Show)
+pub enum ChannelConnState {
+    Disconnected
+    Connecting
+    Joined
+    Reconnecting
+}
+
+/// Kitty Graphics Protocol rendering mode.
+@derive(Copy, Eq, Show)
+pub enum KittyMode {
+    Auto
+    Direct
+    Unicode
+    Off
+}
+
+/// Live broadcast status and viewer metadata for a channel/stream.
+@derive(Eq, Show)
+pub struct StreamStatus {
+    pub is_live: bool = false
+    pub viewer_count: u64 = 0
+    pub title: str = ""
+    pub game: str = ""
+    pub logo_url: str = ""
+}
+
+/// One startup window/tab with its layout (`tabs|splits|vsplits|grid`) and channel list.
+@derive(Eq, Show)
+pub struct StartupWindow {
+    pub layout: str = "tabs"
+    pub channels: Vec<str> = []
+}
+
+/// Active live channel event displayed as a banner above chat.
+@derive(Copy, Eq, Show)
+pub enum ChannelEventKind {
+    Poll
+    Prediction
+    HypeTrain
+}
+
+/// Snapshot of an active poll, prediction, or hype train for a channel.
+@derive(Eq, Show)
+pub struct ChannelLiveEvent {
+    pub kind: ChannelEventKind
+    pub id: str
+    pub title: str
+    pub summary: str
+}
+
+/// Optional per-channel overrides saved in `config.json`.
+@derive(Eq, Show)
+pub struct ChannelSettings {
+    pub channel: str
+    pub mention_sound: Option<bool> = .None
+    pub live_sound: Option<bool> = .None
+    pub show_clock: Option<bool> = .None
+    pub hide_input: Option<bool> = .None
+}
+
+/// Named merged or single-source feed declared in `config.json`.
+@derive(Eq, Show)
+pub struct FeedConfig {
+    pub name: str
+    pub sources: Vec<str> = []
+}
+
+/// Per-platform configuration overrides declared in `config.json`.
+@derive(Eq, Show)
+pub struct PlatformConfig {
+    pub platform: capillary_caps.Platform
+    pub enabled: bool = true
+    pub client_id: str = ""
+    pub api_key: str = ""
+    pub endpoint: str = ""
+}
+
+/// User configuration persisted in `config.json`.
+@derive(Eq, Show)
+pub struct AppConfig {
+    pub channels: Vec<str>
+    pub kitty_mode: KittyMode
+    pub emote_scale: u8
+    pub twitch_client_id: str
+    pub max_scrollback: u64
+    pub mention_sound: bool = true
+    pub live_sound: bool = true
+    pub startup_layout: str = "tabs"
+    pub startup_windows: Vec<StartupWindow> = []
+    pub highlight_words: Vec<str> = []
+    pub ignored_users: Vec<str> = []
+    pub stream_player: str = ""
+    pub show_clock: bool = true
+    pub hide_input: bool = false
+    pub channel_settings: Vec<ChannelSettings> = []
+    pub recent_messages_limit: u64 = 50
+    pub feeds: Vec<FeedConfig> = []
+    pub platform_configs: Vec<PlatformConfig> = []
+}

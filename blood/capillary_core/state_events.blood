@@ -1,0 +1,583 @@
+namespace capillary_core
+
+/// Applies an `EngineEvent` to state, fanning source events out to every matching feed,
+/// and returns follow-up commands for platform workers.
+pub fn AppState.apply_event(mut s: AppState, move ev: EngineEvent) -> Vec<EngineCmd> {
+    let cmds: Vec<EngineCmd> = []
+    match move ev {
+        .SourceCapsRegistered { caps } => {
+            s.register_source_caps(caps)
+        }
+        .Connected { platform, nick, authenticated } => {
+            s.platform_connected.insert(platform.to_u32(), true)
+            s.platform_nicks.insert(platform.to_u32(), nick.clone())
+            s.platform_auth.insert(platform.to_u32(), authenticated)
+            let label = if authenticated { "authenticated" } else { "anonymous" }
+            s.system_log.push("${platform.display_name()} connected as $nick ($label)")
+            let srcs = s.all_sources()
+            for i in 0..srcs.len() {
+                if srcs[i].platform == platform {
+                    let key = ensure_source_state(mut s, srcs[i])
+                    if s.source_states.get_cloned(key) is .Some(st) {
+                        st.conn_state = .Connecting
+                        s.source_states.insert(key, move st)
+                    }
+                    cmds.push(.JoinChannel { source: srcs[i].clone() })
+                }
+            }
+        }
+        .Disconnected { platform, reason } => {
+            s.platform_connected.insert(platform.to_u32(), false)
+            s.system_log.push("${platform.display_name()} disconnected: $reason")
+            let srcs = s.all_sources()
+            for i in 0..srcs.len() {
+                if srcs[i].platform == platform {
+                    let key = ensure_source_state(mut s, srcs[i])
+                    if s.source_states.get_cloned(key) is .Some(st) {
+                        st.conn_state = .Reconnecting
+                        s.source_states.insert(key, move st)
+                    }
+                }
+            }
+        }
+        .ChannelJoined { source } => {
+            let _ = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            if s.source_states.get_cloned(key) is .Some(st) {
+                st.conn_state = .Joined
+                s.source_states.insert(key, move st)
+            }
+        }
+        .ChannelRoomId { source, room_id } => {
+            let _ = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            if s.source_states.get_cloned(key) is .Some(st) {
+                st.room_id = .Some(room_id.clone())
+                s.source_states.insert(key, move st)
+            }
+            cmds.push(.LoadChannelEmotes { source, room_id })
+        }
+        .UserStateUpdated { source, display_name, color, badges } => {
+            let _ = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            if s.source_states.get_cloned(key) is .Some(st) {
+                if display_name is .Some(dn) && !dn.is_empty() {
+                    st.self_display_name = .Some(dn)
+                }
+                if color is .Some(c) {
+                    st.self_color = .Some(c)
+                }
+                st.self_badges = badges
+                s.source_states.insert(key, move st)
+            }
+        }
+        .StreamStatusUpdated { source, status } => {
+            let targets = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            let went_live = false
+            if s.source_states.get_cloned(key) is .Some(st) {
+                went_live = st.stream_status_known && !st.stream_status.is_live && status.is_live
+                st.stream_status_known = true
+                st.stream_status = status.clone()
+                s.source_states.insert(key.clone(), move st)
+            }
+            if !status.logo_url.is_empty() {
+                let avatar_id = "avatar_${source.platform.key()}_${source.channel}"
+                if !s.decoded_emotes.contains(avatar_id) && s.requested_emotes.insert(avatar_id.clone()) {
+                    cmds.push(.FetchEmoteImage {
+                        emote: EmoteEntry {
+                            id: avatar_id,
+                            code: source.channel.clone(),
+                            provider: .TwitchAvatar,
+                            zero_width: false,
+                            asset: EmoteAsset {
+                                url: status.logo_url.clone(),
+                                width: 70,
+                                height: 70,
+                                animated: false,
+                                format: "jpg",
+                            },
+                        },
+                    })
+                }
+            }
+            if went_live {
+                let detail = if !status.game.is_empty() && !status.title.is_empty() {
+                    " — ${status.game}: ${status.title}"
+                } else if !status.game.is_empty() {
+                    " — ${status.game}"
+                } else if !status.title.is_empty() {
+                    " — ${status.title}"
+                } else {
+                    ""
+                }
+                let text = "• ${source.short_label()} just went LIVE!$detail"
+                for ti in 0..targets.len() {
+                    let sys_msg = make_system_message(source, text)
+                    push_message_to_feed(mut s, targets[ti], move sys_msg)
+                }
+                if effective_live_sound(s.config, key) {
+                    cmds.push(.PlayLiveSound)
+                }
+            }
+        }
+        .PinnedMessageUpdated { source, pinned } => {
+            let _ = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            if s.source_states.get_cloned(key) is .Some(st) {
+                st.pinned_message = pinned
+                s.source_states.insert(key, move st)
+            }
+        }
+        .ChannelEventUpdated { source, event } => {
+            if source.channel.is_empty() {
+                return cmds
+            }
+            let _ = ensure_feed_no_steal(mut s, source)
+            let key = ensure_source_state(mut s, source)
+            if s.source_states.get_cloned(key) is .Some(st) {
+                st.live_event = event
+                s.source_states.insert(key, move st)
+            }
+        }
+        .MessageReceived(msg) => {
+            handle_message_received(mut s, move msg, mut cmds)
+        }
+        .RecentMessagesLoaded { source, messages } => {
+            handle_recent_messages(mut s, source, messages, mut cmds)
+        }
+        .MessageDeleted { source, msg_id } => {
+            let _ = s.delete_message(source, msg_id)
+        }
+        .ChatCleared { source } => {
+            s.clear_chat(source)
+        }
+        .GlobalEmotesLoaded { platform, emotes } => {
+            s.emotes.set_global(emotes)
+            for fi in 0..s.feeds.len() {
+                re_tokenize_feed_messages(mut s, fi, .Some(platform), mut cmds)
+            }
+        }
+        .ChannelEmotesLoaded { source, emotes } => {
+            s.emotes.set_channel(source, emotes)
+            let targets = find_feed_indices_for_source(s.feeds, source)
+            for ti in 0..targets.len() {
+                re_tokenize_feed_messages(mut s, targets[ti], .Some(source.platform), mut cmds)
+            }
+        }
+        .GlobalBadgesLoaded { platform, badges } => {
+            s.badges.set_global(platform, badges.view_of())
+            queue_feed_badges(mut s, .Some(platform), mut cmds)
+        }
+        .ChannelBadgesLoaded { source, badges } => {
+            s.badges.set_channel(source, badges.view_of())
+            queue_feed_badges(mut s, .Some(source.platform), mut cmds)
+        }
+        .EmoteImageReady(decoded) => {
+            let _ = s.failed_emotes.remove(decoded.id)
+            s.register_decoded_emote(decoded.id, decoded.width, decoded.height)
+        }
+        .EmoteImageFailed { id, error } => {
+            let _ = s.failed_emotes.insert(id.clone())
+            s.last_error = .Some(error.clone())
+            s.system_log.push("emote $id failed: $error")
+        }
+        .AuthUpdated(status) => {
+            let p = match status {
+                .Authenticated { platform, login, user_id: _ } => {
+                    s.platform_auth.insert(platform.to_u32(), true)
+                    s.platform_nicks.insert(platform.to_u32(), login.clone())
+                    platform
+                }
+                .Anonymous { platform, nick } => {
+                    s.platform_auth.insert(platform.to_u32(), false)
+                    s.platform_nicks.insert(platform.to_u32(), nick.clone())
+                    platform
+                }
+                .DeviceCodePending { platform, user_code: _, verification_uri: _, expires_in: _ } => platform
+                .Error { platform, message } => {
+                    s.last_error = .Some(message.clone())
+                    platform
+                }
+            }
+            s.auth_statuses.insert(p.to_u32(), move status)
+        }
+        .SystemNotice { source, text } => {
+            s.system_log.push(text.clone())
+            match source {
+                .Some(src) if !src.channel.is_empty() => {
+                    let targets = ensure_feed_no_steal(mut s, src)
+                    for ti in 0..targets.len() {
+                        let sys_msg = make_system_message(src, text)
+                        push_message_to_feed(mut s, targets[ti], move sys_msg)
+                    }
+                }
+                _ => {
+                    push_active_notice(mut s, text)
+                }
+            }
+        }
+    }
+    cmds
+}
+
+priv fn handle_message_received(mut s: AppState, move msg: ChatMessage, mut cmds: Vec<EngineCmd>) {
+    if msg.source.channel.is_empty() {
+        return
+    }
+    if (msg.kind == .Chat || msg.kind == .Action) && is_user_ignored(s.config.ignored_users.view_of(), msg.author) {
+        return
+    }
+    let src = msg.source.clone()
+    let skey = src.key()
+    let targets = ensure_feed_no_steal(mut s, src)
+    let caps = s.source_caps_for(src.platform)
+    let color: Option<capillary_caps.Rgb> = resolve_painted_color(s.user_paints, msg.author, msg.color)
+    let segments = msg.segments
+    let is_mention = msg.is_mention
+    let is_highlight = msg.is_highlight
+    let native_emotes = msg.native_emotes
+    if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+        let (tok_segs, tok_mention) = tokenize_message(
+            msg.raw_text,
+            src,
+            s.emotes,
+            native_emotes.view_of(),
+            s.nick_for(src.platform),
+            caps.emotes,
+        )
+        segments = tok_segs
+        if tok_mention {
+            is_mention = true
+        }
+    }
+    if !is_highlight && (msg.kind == .Chat || msg.kind == .Action) && text_matches_highlights(s.config.highlight_words.view_of(), msg.raw_text) {
+        is_highlight = true
+        is_mention = true
+    }
+    queue_missing_emotes(mut s, segments, caps.emotes, mut cmds)
+    if caps.has(capillary_caps.CAP_BADGES) {
+        queue_missing_badges(mut s, src, msg.badges.view_of(), mut cmds)
+    }
+    let delivered = false
+    let template = ChatMessage {
+        id: msg.id,
+        source: src.clone(),
+        timestamp_ms: msg.timestamp_ms,
+        author: msg.author,
+        display_name: msg.display_name,
+        color,
+        badges: msg.badges,
+        raw_text: msg.raw_text,
+        segments,
+        kind: msg.kind,
+        deleted: msg.deleted,
+        is_mention,
+        native_emotes,
+        reply: msg.reply,
+        monetary: msg.monetary,
+        is_highlight,
+        is_first_msg: msg.is_first_msg,
+        event_kind: msg.event_kind,
+        is_historical: msg.is_historical,
+    }
+    for ti in 0..targets.len() {
+        let fi = targets[ti]
+        if feed_has_msg_id(s.feeds[fi].messages.view_of(), src, template.id) {
+            continue
+        }
+        push_message_to_feed(mut s, fi, template.clone())
+        delivered = true
+    }
+    if delivered && is_mention && effective_mention_sound(s.config, skey) {
+        cmds.push(.PlayMentionSound)
+    }
+}
+
+priv fn handle_recent_messages(
+    mut s: AppState,
+    source: ChannelId,
+    messages: Vec<ChatMessage>,
+    mut cmds: Vec<EngineCmd>,
+) {
+    if source.channel.is_empty() || messages.is_empty() {
+        return
+    }
+    let targets = ensure_feed_no_steal(mut s, source)
+    let caps = s.source_caps_for(source.platform)
+    for ti in 0..targets.len() {
+        let fi = targets[ti]
+        let seen_ids: Set<str> = Set.new()
+        for ei in 0..s.feeds[fi].messages.len() {
+            let em = s.feeds[fi].messages[ei]
+            if !em.id.is_empty() {
+                let _ = seen_ids.insert("${em.source.key()}:${em.id}")
+            }
+        }
+        let hist_batch: Vec<ChatMessage> = []
+        for mi in 0..messages.len() {
+            let msg = messages[mi].clone()
+            if (msg.kind == .Chat || msg.kind == .Action) && is_user_ignored(s.config.ignored_users.view_of(), msg.author) {
+                continue
+            }
+            let dedup_key = "${source.key()}:${msg.id}"
+            if !msg.id.is_empty() && !seen_ids.insert(dedup_key) {
+                continue
+            }
+            let color = resolve_painted_color(s.user_paints, msg.author, msg.color)
+            let segments = msg.segments
+            let is_mention = msg.is_mention
+            let is_highlight = msg.is_highlight
+            let native_emotes = msg.native_emotes
+            if segments.is_empty() && !msg.raw_text.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+                let (tok_segs, tok_mention) = tokenize_message(
+                    msg.raw_text,
+                    source,
+                    s.emotes,
+                    native_emotes.view_of(),
+                    s.nick_for(source.platform),
+                    caps.emotes,
+                )
+                segments = tok_segs
+                if tok_mention { is_mention = true }
+            }
+            if !is_highlight && (msg.kind == .Chat || msg.kind == .Action) && text_matches_highlights(s.config.highlight_words.view_of(), msg.raw_text) {
+                is_highlight = true
+                is_mention = true
+            }
+            queue_missing_emotes(mut s, segments, caps.emotes, mut cmds)
+            if caps.has(capillary_caps.CAP_BADGES) {
+                queue_missing_badges(mut s, source, msg.badges.view_of(), mut cmds)
+            }
+            if !msg.author.is_empty() && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+                record_recent_user(mut s.feeds[fi].recent_users, msg.author)
+            }
+            hist_batch.push(ChatMessage {
+                id: msg.id,
+                source: source.clone(),
+                timestamp_ms: msg.timestamp_ms,
+                author: msg.author,
+                display_name: msg.display_name,
+                color,
+                badges: msg.badges,
+                raw_text: msg.raw_text,
+                segments,
+                kind: msg.kind,
+                deleted: msg.deleted,
+                is_mention,
+                native_emotes,
+                reply: msg.reply,
+                monetary: msg.monetary,
+                is_highlight,
+                is_first_msg: msg.is_first_msg,
+                event_kind: msg.event_kind,
+                is_historical: true,
+            })
+        }
+        if !hist_batch.is_empty() {
+            for ei in 0..s.feeds[fi].messages.len() {
+                hist_batch.push(s.feeds[fi].messages[ei].clone())
+            }
+            let cap = s.config.max_scrollback
+            if cap > 0 && hist_batch.len() > cap {
+                let len = hist_batch.len()
+                hist_batch = hist_batch.slice(len - cap, len)
+            }
+            s.feeds[fi].messages = move hist_batch
+            if s.feeds[fi].auto_scroll {
+                s.feeds[fi].scroll_offset = 0
+            }
+        }
+    }
+}
+
+priv fn push_message_to_feed(mut s: AppState, idx: u64, move msg: ChatMessage) {
+    let author = msg.author.clone()
+    let is_mention = msg.is_mention
+    let is_chat = msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice
+
+    if !author.is_empty() && is_chat {
+        record_recent_user(mut s.feeds[idx].recent_users, author)
+    }
+
+    s.feeds[idx].messages.push(move msg)
+    let cap = s.config.max_scrollback
+    if cap > 0 && s.feeds[idx].messages.len() > cap {
+        let len = s.feeds[idx].messages.len()
+        s.feeds[idx].messages = s.feeds[idx].messages.slice(len - cap, len)
+    }
+
+    let max_off = max_scroll_for_len(s.feeds[idx].messages.len())
+    if !s.feeds[idx].auto_scroll {
+        let next = saturating_add(s.feeds[idx].scroll_offset, 1)
+        s.feeds[idx].scroll_offset = if next > max_off { max_off } else { next }
+    } else {
+        s.feeds[idx].scroll_offset = 0
+    }
+
+    if idx != s.active_idx {
+        s.feeds[idx].unread_count += 1
+        if is_mention {
+            s.feeds[idx].mention_count += 1
+        }
+    } else {
+        s.feeds[idx].unread_count = 0
+        s.feeds[idx].mention_count = 0
+    }
+}
+
+priv fn record_recent_user(mut users: Vec<str>, user: str) {
+    for u in users {
+        if std.text.eq_fold(u, user) {
+            return
+        }
+    }
+    if users.len() >= 200 {
+        users = users.slice(1, users.len())
+    }
+    users.push(user.clone())
+}
+
+priv fn resolve_painted_color(
+    user_paints: Map<str, capillary_caps.Rgb>,
+    author: str,
+    msg_color: Option<capillary_caps.Rgb>,
+) -> Option<capillary_caps.Rgb> {
+    if user_paints.get_view(ascii_lower_str(author)) is .Some(pc) {
+        return .Some(capillary_caps.Rgb { r: pc.r, g: pc.g, b: pc.b })
+    }
+    match msg_color {
+        .Some(c) => .Some(c)
+        .None => if author.is_empty() { .None } else { .Some(default_user_color(author)) }
+    }
+}
+
+priv fn re_tokenize_feed_messages(
+    mut s: AppState,
+    idx: u64,
+    only_platform: Option<capillary_caps.Platform>,
+    mut cmds: Vec<EngineCmd>,
+) {
+    let len = s.feeds[idx].messages.len()
+    for i in 0..len {
+        let m = s.feeds[idx].messages[i]
+        if only_platform is .Some(p) && m.source.platform != p {
+            continue
+        }
+        if !m.raw_text.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice) {
+            let caps = s.source_caps_for(m.source.platform)
+            let (tok_segs, _) = tokenize_message(
+                m.raw_text,
+                m.source,
+                s.emotes,
+                m.native_emotes.view_of(),
+                s.nick_for(m.source.platform),
+                caps.emotes,
+            )
+            queue_missing_emotes(mut s, tok_segs, caps.emotes, mut cmds)
+            s.feeds[idx].messages[i].segments = tok_segs
+        }
+    }
+}
+
+priv fn queue_missing_emotes(
+    mut s: AppState,
+    segments: [MessageSegment],
+    emote_caps: capillary_caps.EmoteCaps,
+    mut cmds: Vec<EngineCmd>,
+) {
+    for seg in segments {
+        if seg is .Emote { id, code, provider, zero_width } {
+            if !emote_caps.supports_provider(provider) {
+                continue
+            }
+            if s.requested_emotes.insert(id.clone()) {
+                let entry = match s.emotes.lookup_by_id(id) {
+                    .Some(e) => e
+                    .None => {
+                        let (url, format) = match provider {
+                            .Twitch => ("https://static-cdn.jtvnw.net/emoticons/v2/$id/default/dark/2.0", "png")
+                            .SevenTvGlobal | .SevenTvChannel => ("https://cdn.7tv.app/emote/$id/2x.webp", "webp")
+                            .BttvGlobal | .BttvChannel => ("https://cdn.betterttv.net/emote/$id/2x.png", "png")
+                            .FfzGlobal | .FfzChannel => ("https://cdn.frankerfacez.com/emote/$id/2", "png")
+                            .Kick => ("https://files.kick.com/emotes/$id/fullsize", "png")
+                            _ => ("", "png")
+                        }
+                        EmoteEntry {
+                            id: id.clone(),
+                            code: code.clone(),
+                            provider,
+                            zero_width,
+                            asset: EmoteAsset {
+                                url,
+                                width: 56,
+                                height: 56,
+                                animated: false,
+                                format,
+                            },
+                        }
+                    }
+                }
+                if !entry.asset.url.is_empty() {
+                    cmds.push(.FetchEmoteImage { emote: move entry })
+                }
+            }
+        }
+    }
+}
+
+priv fn queue_missing_badges(mut s: AppState, source: ChannelId, badges: [Badge], mut cmds: Vec<EngineCmd>) {
+    for i in 0..badges.len() {
+        let b = badges[i]
+        if s.badges.resolve(source, b.name, b.version) is .Some(be) {
+            if !s.decoded_emotes.contains(be.image_id) && s.requested_emotes.insert(be.image_id.clone()) {
+                cmds.push(.FetchEmoteImage { emote: badge_to_emote_entry(be, source.platform) })
+            }
+        }
+    }
+}
+
+priv fn queue_feed_badges(mut s: AppState, only_platform: Option<capillary_caps.Platform>, mut cmds: Vec<EngineCmd>) {
+    for fi in 0..s.feeds.len() {
+        let len = s.feeds[fi].messages.len()
+        for mi in 0..len {
+            let src = s.feeds[fi].messages[mi].source
+            if only_platform is .Some(p) && src.platform != p {
+                continue
+            }
+            let caps = s.source_caps_for(src.platform)
+            if !caps.has(capillary_caps.CAP_BADGES) {
+                continue
+            }
+            let mb = s.feeds[fi].messages[mi].badges.clone()
+            queue_missing_badges(mut s, src, mb.view_of(), mut cmds)
+        }
+    }
+}
+
+priv fn make_system_message(source: ChannelId, text: str) -> ChatMessage {
+    ChatMessage {
+        id: "",
+        source: source.clone(),
+        timestamp_ms: 0,
+        author: "system",
+        display_name: "system",
+        color: .Some(capillary_caps.Rgb { r: 160, g: 160, b: 160 }),
+        badges: [],
+        raw_text: text.clone(),
+        segments: [.Text(text.clone())],
+        kind: .System,
+        deleted: false,
+        is_mention: false,
+    }
+}
+
+priv fn push_active_notice(mut s: AppState, text: str) {
+    s.system_log.push(text.clone())
+    if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+        let idx = s.active_idx
+        let src = s.feeds[idx].primary_source() ?? ChannelId { platform: .Twitch, channel: "system" }
+        let msg = make_system_message(src, text)
+        push_message_to_feed(mut s, idx, move msg)
+    }
+}

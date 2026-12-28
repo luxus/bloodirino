@@ -1,0 +1,164 @@
+namespace capillary_core
+
+/// Scrolls the active feed up (older messages) by `lines`.
+pub fn AppState.scroll_up(mut s: AppState, lines: u64) {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return
+    }
+    let idx = s.active_idx
+    let max_off = max_scroll_for_len(s.feeds[idx].messages.len())
+    let cur = s.feeds[idx].scroll_offset
+    let next = saturating_add(cur, lines)
+    s.feeds[idx].scroll_offset = if next > max_off { max_off } else { next }
+    if s.feeds[idx].scroll_offset > 0 {
+        s.feeds[idx].auto_scroll = false
+    }
+}
+
+/// Scrolls the active feed down (newer messages) by `lines`.
+pub fn AppState.scroll_down(mut s: AppState, lines: u64) {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return
+    }
+    let idx = s.active_idx
+    let cur = s.feeds[idx].scroll_offset
+    if lines >= cur {
+        s.feeds[idx].scroll_offset = 0
+        s.feeds[idx].auto_scroll = true
+    } else {
+        s.feeds[idx].scroll_offset = cur - lines
+    }
+}
+
+/// Jumps the active feed to the bottom and enables auto-scroll.
+pub fn AppState.scroll_bottom(mut s: AppState) {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return
+    }
+    let idx = s.active_idx
+    s.feeds[idx].scroll_offset = 0
+    s.feeds[idx].auto_scroll = true
+}
+
+/// Clamps the active feed's scroll offset to the real wrapped-line maximum computed by a view.
+pub fn AppState.clamp_active_scroll(mut s: AppState, max_scroll: u64) {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        return
+    }
+    let idx = s.active_idx
+    if s.feeds[idx].scroll_offset > max_scroll {
+        s.feeds[idx].scroll_offset = max_scroll
+    }
+    if s.feeds[idx].scroll_offset == 0 {
+        s.feeds[idx].auto_scroll = true
+    }
+}
+
+/// Marks all messages from `source` as deleted across every feed containing it.
+pub fn AppState.clear_chat(mut s: AppState, source: ChannelId) {
+    for fi in 0..s.feeds.len() {
+        if !s.feeds[fi].contains_source(source) {
+            continue
+        }
+        let len = s.feeds[fi].messages.len()
+        for mi in 0..len {
+            if s.feeds[fi].messages[mi].source == source {
+                s.feeds[fi].messages[mi].deleted = true
+            }
+        }
+    }
+}
+
+/// Marks a single message by `(source, msg_id)` as deleted across all matching feeds.
+pub fn AppState.delete_message(mut s: AppState, source: ChannelId, msg_id: str) -> bool {
+    let deleted_any = false
+    for fi in 0..s.feeds.len() {
+        if !s.feeds[fi].contains_source(source) {
+            continue
+        }
+        let len = s.feeds[fi].messages.len()
+        for mi in 0..len {
+            if s.feeds[fi].messages[mi].source == source && s.feeds[fi].messages[mi].id == msg_id {
+                s.feeds[fi].messages[mi].deleted = true
+                deleted_any = true
+            }
+        }
+    }
+    deleted_any
+}
+
+priv fn new_feed(name: str, sources: Vec<ChannelId>, target: SendTarget) -> FeedState {
+    FeedState {
+        name: name.clone(),
+        sources: sources.clone(),
+        send_target: target.clone(),
+        messages: [],
+        scroll_offset: 0,
+        auto_scroll: true,
+        unread_count: 0,
+        mention_count: 0,
+        recent_users: [],
+    }
+}
+
+priv fn find_single_feed_idx(feeds: [FeedState], source: ChannelId) -> Option<u64> {
+    for i in 0..feeds.len() {
+        if feeds[i].sources.len() == 1 && feeds[i].sources[0] == source {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_source_state(mut s: AppState, source: ChannelId) -> str {
+    let key = source.key()
+    if !s.source_states.contains(key) {
+        s.source_states.insert(key.clone(), SourceRuntimeState { source: source.clone() })
+    }
+    key
+}
+
+priv fn find_feed_indices_for_source(feeds: [FeedState], source: ChannelId) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..feeds.len() {
+        if feeds[i].contains_source(source) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn ensure_feed_no_steal(mut s: AppState, source: ChannelId) -> Vec<u64> {
+    let matches = find_feed_indices_for_source(s.feeds, source)
+    if !matches.is_empty() {
+        return matches
+    }
+    let _ = ensure_source_state(mut s, source)
+    let idx = s.feeds.len()
+    s.feeds.push(new_feed(source.display_label(), [source.clone()], .Single(source.clone())))
+    if idx == 0 {
+        s.active_idx = 0
+        clear_active_unread(mut s)
+    }
+    [idx]
+}
+
+priv fn clear_active_unread(mut s: AppState) {
+    if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+        let idx = s.active_idx
+        s.feeds[idx].unread_count = 0
+        s.feeds[idx].mention_count = 0
+    }
+}
+
+priv fn max_scroll_for_len(len: u64) -> u64 {
+    if len == 0 { 0 } else { len - 1 }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}

@@ -1,0 +1,169 @@
+namespace capillary_caps
+
+/// 24-bit RGB color used for platform accents, usernames, and badges.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Supported live chat platforms.
+@derive(Copy, Eq, Hash, Show)
+pub enum Platform {
+    Twitch
+    Kick
+    YouTube
+    X
+}
+
+/// Source provider of a chat emote, badge, or avatar asset.
+@derive(Copy, Eq, Show)
+pub enum EmoteProvider {
+    SevenTvGlobal
+    SevenTvChannel
+    BttvGlobal
+    BttvChannel
+    FfzGlobal
+    FfzChannel
+    Twitch
+    TwitchBadge
+    TwitchAvatar
+    Kick
+    KickBadge
+    YouTube
+    YouTubeBadge
+    XBadge
+}
+
+/// Authentication mechanism used by a chat source.
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    OAuthDeviceOrToken
+    OAuthBearer
+    OAuthOrApiKey
+    BearerOrSessionToken
+}
+
+/// Frontend output surface consuming normalized Capillary feeds.
+@derive(Copy, Eq, Show)
+pub enum OutputKind {
+    Tui
+    RexBlock
+    OverlayHttp
+    HeadlessStdio
+    Wasm
+    DesktopGui
+    MobileIos
+}
+
+/// Stable lowercase identifier for a platform.
+pub fn Platform.key(p: Platform) -> str {
+    match p {
+        .Twitch => "twitch"
+        .Kick => "kick"
+        .YouTube => "youtube"
+        .X => "x"
+    }
+}
+
+/// Compact 1-2 character tag for merged feed badges and prefixes.
+pub fn Platform.short_tag(p: Platform) -> str {
+    match p {
+        .Twitch => "TW"
+        .Kick => "KC"
+        .YouTube => "YT"
+        .X => "X"
+    }
+}
+
+/// Human-readable display name for a platform.
+pub fn Platform.display_name(p: Platform) -> str {
+    match p {
+        .Twitch => "Twitch"
+        .Kick => "Kick"
+        .YouTube => "YouTube"
+        .X => "X"
+    }
+}
+
+/// Signature brand accent color for a platform.
+pub fn Platform.accent_color(p: Platform) -> Rgb {
+    match p {
+        .Twitch => Rgb { r: 145, g: 70, b: 255 }
+        .Kick => Rgb { r: 83, g: 252, b: 24 }
+        .YouTube => Rgb { r: 255, g: 0, b: 0 }
+        .X => Rgb { r: 231, g: 233, b: 234 }
+    }
+}
+
+/// Stable numeric encoding for wire serialization and hashing.
+pub fn Platform.to_u32(p: Platform) -> u32 {
+    match p {
+        .Twitch => 0
+        .Kick => 1
+        .YouTube => 2
+        .X => 3
+    }
+}
+
+/// Decodes a numeric platform identifier back into `Platform`.
+pub fn Platform.from_u32(v: u32) -> Option<Platform> {
+    match v {
+        0 => .Some(.Twitch)
+        1 => .Some(.Kick)
+        2 => .Some(.YouTube)
+        3 => .Some(.X)
+        _ => .None
+    }
+}
+
+priv fn ascii_lower_eq(a: str, b_lower: str) -> bool {
+    if a.len() != b_lower.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ch = a.byte(i)
+        let low = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if low != b_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a platform name or short alias (`twitch`/`tw`, `kick`/`kc`, `youtube`/`yt`, `x`/`twitter`).
+pub fn parse_platform(raw: str) -> Option<Platform> {
+    let trimmed = raw.trim()
+    if ascii_lower_eq(trimmed, "twitch") || ascii_lower_eq(trimmed, "tw") {
+        return .Some(.Twitch)
+    }
+    if ascii_lower_eq(trimmed, "kick") || ascii_lower_eq(trimmed, "kc") {
+        return .Some(.Kick)
+    }
+    if ascii_lower_eq(trimmed, "youtube") || ascii_lower_eq(trimmed, "yt") {
+        return .Some(.YouTube)
+    }
+    if ascii_lower_eq(trimmed, "x") || ascii_lower_eq(trimmed, "twitter") {
+        return .Some(.X)
+    }
+    .None
+}
+
+/// Returns all supported platforms in canonical order.
+pub fn all_platforms() -> [Platform; 4] {
+    [.Twitch, .Kick, .YouTube, .X]
+}
+
+/// Stable lowercase identifier for an output frontend kind.
+pub fn OutputKind.key(k: OutputKind) -> str {
+    match k {
+        .Tui => "tui"
+        .RexBlock => "rex_block"
+        .OverlayHttp => "overlay_http"
+        .HeadlessStdio => "headless_stdio"
+        .Wasm => "wasm"
+        .DesktopGui => "desktop_gui"
+        .MobileIos => "mobile_ios"
+    }
+}

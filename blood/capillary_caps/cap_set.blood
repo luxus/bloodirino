@@ -1,0 +1,57 @@
+namespace capillary_caps
+
+/// Compact 64-bit capability bitset shared across platforms, sources, and outputs.
+@derive(Copy, Eq, Show)
+pub struct CapSet {
+    pub bits: u64 = 0
+}
+
+/// Returns an empty capability set with no flags enabled.
+pub fn CapSet.empty() -> CapSet {
+    CapSet { bits: 0 }
+}
+
+/// Constructs a capability set directly from raw flag bits.
+pub fn CapSet.from_bits(bits: u64) -> CapSet {
+    CapSet { bits }
+}
+
+/// Returns `true` when every bit in `bit` is present.
+pub fn CapSet.has(s: CapSet, bit: u64) -> bool {
+    (s.bits & bit) == bit
+}
+
+/// Returns `true` when every bit in `mask` is present.
+pub fn CapSet.has_all(s: CapSet, mask: u64) -> bool {
+    (s.bits & mask) == mask
+}
+
+/// Returns `true` when at least one bit in `mask` is present.
+pub fn CapSet.has_any(s: CapSet, mask: u64) -> bool {
+    (s.bits & mask) != 0
+}
+
+/// Returns a new capability set with `bit` enabled.
+pub fn CapSet.with(s: CapSet, bit: u64) -> CapSet {
+    CapSet { bits: s.bits | bit }
+}
+
+/// Returns a new capability set with `bit` cleared.
+pub fn CapSet.without(s: CapSet, bit: u64) -> CapSet {
+    CapSet { bits: s.bits & (bit ^ 0xFFFFFFFFFFFFFFFFu64) }
+}
+
+/// Returns the union of two capability sets.
+pub fn CapSet.union(a: CapSet, b: CapSet) -> CapSet {
+    CapSet { bits: a.bits | b.bits }
+}
+
+/// Returns the intersection of two capability sets.
+pub fn CapSet.intersect(a: CapSet, b: CapSet) -> CapSet {
+    CapSet { bits: a.bits & b.bits }
+}
+
+/// Returns `true` when no capability bits are enabled.
+pub fn CapSet.is_empty(s: CapSet) -> bool {
+    s.bits == 0
+}

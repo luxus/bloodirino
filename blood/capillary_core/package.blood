@@ -1,0 +1,20 @@
+Package {
+    name: "capillary_core"
+    caps: []
+    deps: [
+        Dep {
+            name: "capillary_caps"
+            caps: []
+        }
+    ]
+    test_deps: [
+        Dep {
+            name: "verify"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+                path: "pkg/verify"
+            }
+        }
+    ]
+}

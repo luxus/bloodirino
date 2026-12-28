@@ -1,0 +1,75 @@
+namespace capillary_core
+
+test "decode_client_cmd_json parses wire commands" {
+    assert decode_client_cmd_json("{\"cmd\":\"ping\"}") == .Ok(.Ping)
+    assert decode_client_cmd_json("{\"cmd\":\"snapshot\"}") == .Ok(.GetSnapshot)
+    assert decode_client_cmd_json("{\"cmd\":\"caps\"}") == .Ok(.GetCaps)
+    assert decode_client_cmd_json("{\"cmd\":\"shutdown\"}") == .Ok(.Shutdown)
+    assert decode_client_cmd_json("{\"cmd\":\"subscribe\",\"feed\":\"main\",\"sources\":[\"twitch:a\",\"kick:b\"]}") == .Ok(.Subscribe {
+        feed_name: "main",
+        sources: [
+            ChannelId { platform: .Twitch, channel: "a" },
+            ChannelId { platform: .Kick, channel: "b" },
+        ],
+    })
+    assert decode_client_cmd_json("{\"cmd\":\"send\",\"source\":\"yt:AbC123\",\"text\":\"hi\"}") == .Ok(.Send {
+        source: ChannelId { platform: .YouTube, channel: "AbC123" },
+        text: "hi",
+    })
+    assert decode_client_cmd_json("{\"cmd\":\"command\",\"text\":\"/sort\"}") == .Ok(.Command { text: "/sort" })
+    assert decode_client_cmd_json("not json").is_err()
+}
+
+test "wire encoders emit valid JSON payloads" {
+    let tw = ChannelId { platform: .Twitch, channel: "capillary" }
+    let cfg = AppConfig {
+        channels: ["twitch:capillary"],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "cid",
+        max_scrollback: 50,
+    }
+    let app = AppState.new(cfg)
+    let msg = ChatMessage {
+        id: "m1",
+        source: tw,
+        timestamp_ms: 42,
+        author: "alice",
+        display_name: "Alice",
+        color: .Some(capillary_caps.Rgb { r: 255, g: 0, b: 170 }),
+        badges: [],
+        raw_text: "hello",
+        segments: [.Text("hello")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        monetary: .Some(MonetaryInfo { amount_label: "$5.00" }),
+    }
+    let _ = app.apply_event(.MessageReceived(msg.clone()))
+
+    let msg_json = encode_chat_message_json(msg.clone())
+    assert msg_json.contains("\"platform\":\"twitch\"")
+    assert msg_json.contains("\"color\":\"#ff00aa\"")
+    assert msg_json.contains("\"monetary\":\"$5.00\"")
+
+    let ev_json = encode_engine_event_json(.MessageReceived(msg))
+    assert ev_json.contains("\"type\":\"message\"")
+
+    let caps_json = encode_all_caps_json(app)
+    assert caps_json.contains("\"twitch\"")
+    assert caps_json.contains("\"youtube\"")
+
+    let snap_json = encode_app_snapshot_json(app)
+    assert snap_json.contains("\"type\":\"snapshot\"")
+    assert snap_json.contains("\"message_count\":1")
+
+    let frame = build_overlay_frame(app, 0, 10, capillary_caps.OutputCaps.overlay_http())
+    assert frame.messages.len() == 1
+    assert frame.messages[0].show_emotes
+    let frame_json = encode_overlay_frame_json(frame)
+    assert frame_json.contains("\"output\":\"overlay_http\"")
+
+    let val_json = encode_send_validation_json(.MessageTooLong { platform: .YouTube, actual_chars: 250, max_chars: 200 })
+    assert val_json.contains("\"status\":\"message_too_long\"")
+    assert val_json.contains("\"max_chars\":200")
+}
