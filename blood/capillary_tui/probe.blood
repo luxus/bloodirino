@@ -1,0 +1,93 @@
+namespace capillary_tui
+
+/// Connects to Twitch IRC over TLS 1.2, fetches channel emotes, and prints a live probe summary.
+pub fn run_probe_live(
+    channel: str,
+    eff_kitty: capillary_core.KittyMode,
+    initial_auth: Option<capillary_core.AuthCredentials>,
+) -> u8
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let klabel = capillary_kitty.kitty_mode_label(eff_kitty)
+    let _ = write_stdout("kitty_mode=$klabel\n")
+    let nick = match initial_auth {
+        .Some(c) => c.login.clone()
+        .None => capillary_source_twitch.generate_anon_nick(std.sys.Clock.now())
+    }
+    let tok: Option<str> = match initial_auth {
+        .Some(c) => .Some(c.access_token.clone())
+        .None => .None
+    }
+    let irc_res: Result<capillary_source_twitch.TwitchIrcTls, capillary_media.NetError> = try {
+        capillary_source_twitch.TwitchIrcTls.connect_twitch(nick, tok, 10000)?
+    }
+    let irc = match move irc_res {
+        .Ok(w) => w
+        .Err(err) => {
+            std.sys.Stdio.eprintln("probe failed: $err")
+            return 1
+        }
+    }
+    let _ = write_stdout("connected: irc.chat.twitch.tv:6697 (TLS 1.2) as $nick\n")
+    if (try irc.join(channel)) is .Err(err) {
+        std.sys.Stdio.eprintln("join failed: $err")
+        irc.close()
+        return 1
+    }
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    let seen: u64 = 0
+    let chat_seen: u64 = 0
+    let probed_emotes = false
+    while seen < 12 && chat_seen < 5 && std.sys.Clock.now() < deadline {
+        match (try irc.poll_lines(500)) {
+            .Ok(lines) => {
+                for i in 0..lines.len() {
+                    let line = lines[i]
+                    if capillary_source_twitch.parse_irc_command(line) is .Some(cmd) {
+                        match cmd {
+                            .Ping { payload } => {
+                                if (try irc.send_pong(payload)) is .Err(err) {
+                                    std.sys.Stdio.eprintln("pong failed: $err")
+                                    irc.close()
+                                    return 1
+                                }
+                            }
+                            .RoomState { room_id, .. } => {
+                                if room_id is .Some(rid) {
+                                    let _ = write_stdout("ROOMSTATE #$channel room-id=$rid\n")
+                                    seen += 1
+                                    if !probed_emotes {
+                                        probed_emotes = true
+                                        let (ems, n7, nb, nf) = capillary_source_twitch.fetch_all_channel_emotes_live(rid)
+                                        let _ = write_stdout("EMOTES #$channel: 7TV=$n7 BTTV=$nb FFZ=$nf total=${ems.len()}\n")
+                                    }
+                                }
+                            }
+                            .Notice { text, .. } => {
+                                let _ = write_stdout("NOTICE #$channel: $text\n")
+                                seen += 1
+                            }
+                            .Welcome { nick: wn } => {
+                                let _ = write_stdout("WELCOME $wn\n")
+                                seen += 1
+                            }
+                            .PrivMsg { display_name, text, .. } => {
+                                let _ = write_stdout("PRIVMSG #$channel <$display_name> $text\n")
+                                seen += 1
+                                chat_seen += 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("poll failed: $err")
+                irc.close()
+                return 1
+            }
+        }
+    }
+    irc.close()
+    let _ = write_stdout("probe summary: events=$seen chat_messages=$chat_seen\n")
+    if seen > 0 { 0 } else { 1 }
+}

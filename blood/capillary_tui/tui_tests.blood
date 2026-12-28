@@ -1,0 +1,199 @@
+namespace capillary_tui
+
+test "cli parses feed and multiplatform channels" {
+    let args: [str; 6] = [
+        "--feed",
+        "multichat=twitch:capillary,kick:xqc,yt:@capillary,x:post1",
+        "--feed=mods=tw:forsen,kc:destiny",
+        "--channels",
+        "twitch:a,kick:b,yt:c,x:d",
+        "--overlay",
+    ]
+    let cli = parse_cli_args(args)
+    assert cli.error.is_none()
+    assert cli.hide_input
+    assert cli.feeds.len() == 2
+    assert cli.feeds[0].name == "multichat"
+    assert cli.feeds[0].sources.len() == 4
+    assert cli.feeds[0].sources[0] == "twitch:capillary"
+    assert cli.feeds[0].sources[1] == "kick:xqc"
+    assert cli.feeds[0].sources[2] == "youtube:capillary"
+    assert cli.feeds[0].sources[3] == "x:post1"
+    assert cli.feeds[1].name == "mods"
+    assert cli.feeds[1].sources.len() == 2
+    assert cli.channels.len() == 4
+    assert cli.channels[1] == "kick:b"
+    assert cli.channels[2] == "youtube:c"
+    assert cli.channels[3] == "x:d"
+}
+
+test "cli parses auth platform and api key" {
+    let args: [str; 7] = [
+        "auth",
+        "--platform",
+        "youtube",
+        "--token",
+        "yt_tok",
+        "--api-key",
+        "yt_key",
+    ]
+    let cli = parse_cli_args(args)
+    assert cli.error.is_none()
+    assert cli.auth_cmd
+    assert cli.auth_platform == .YouTube
+    assert cli.auth_token == .Some("yt_tok")
+    assert cli.auth_api_key == .Some("yt_key")
+}
+
+test "cli rejects invalid feed and platform" {
+    let bad_feed: [str; 2] = ["--feed", "missing_equals"]
+    assert parse_cli_args(bad_feed).error.is_some()
+    let bad_plat: [str; 3] = ["auth", "--platform", "myspace"]
+    assert parse_cli_args(bad_plat).error.is_some()
+}
+
+test "rex layout json includes multiplatform sources" {
+    let chans: [str; 4] = ["twitch:a", "kick:b", "youtube:c", "x:d"]
+    let json = build_rex_layout_json("multi", "capillary", chans, .Grid, .Some("direct"), true)
+    assert json.contains("\"window_label\":\"multi\"")
+    assert json.contains("twitch:a")
+    assert json.contains("kick:b")
+    assert json.contains("youtube:c")
+    assert json.contains("x:d")
+    assert json.contains("--pane")
+    assert json.contains("--no-sound")
+    assert json.contains("--kitty")
+}
+
+test "rex window and pane label helpers" {
+    let chans: [str; 2] = ["twitch:xqc", "kick:xqc"]
+    assert format_rex_window_label(chans, 3) == "TW:#xqc | KC:#xqc (!3)"
+    assert strip_mention_suffix("capillary (!12)") == "capillary"
+    assert format_rex_pane_label("TW:#xqc", true, 2) == "• TW:#xqc (!2)"
+}
+
+test "context menu gates moderation on mod caps and output caps" {
+    let tw = capillary_core.ChannelId { platform: .Twitch, channel: "capillary" }
+    let full_mod = capillary_caps.ModCaps {
+        flags: capillary_caps.CapSet.from_bits(capillary_caps.MOD_TIMEOUT | capillary_caps.MOD_DELETE_MSG),
+    }
+    let m_full = UserContextMenu {
+        msg_index: 0,
+        msg_id: "msg1",
+        source: tw.clone(),
+        author: "alice",
+        display_name: "Alice",
+        raw_text: "hello",
+        anchor_col: 10,
+        anchor_row: 10,
+        mod_caps: full_mod,
+        allow_mod_ui: true,
+    }
+    assert context_menu_items(m_full).len() == 7
+
+    let m_no_ui = m_full.clone()
+    m_no_ui.allow_mod_ui = false
+    assert context_menu_items(m_no_ui).len() == 5
+
+    let m_no_caps = UserContextMenu {
+        msg_index: 0,
+        msg_id: "msg1",
+        source: capillary_core.ChannelId { platform: .X, channel: "post1" },
+        author: "bob",
+        display_name: "Bob",
+        raw_text: "hi",
+        anchor_col: 10,
+        anchor_row: 10,
+        mod_caps: capillary_caps.ModCaps { flags: capillary_caps.CapSet.empty() },
+        allow_mod_ui: true,
+    }
+    assert context_menu_items(m_no_caps).len() == 5
+
+    let m_del_only = UserContextMenu {
+        msg_index: 0,
+        msg_id: "msg2",
+        source: tw,
+        author: "carol",
+        display_name: "Carol",
+        raw_text: "hey",
+        anchor_col: 10,
+        anchor_row: 10,
+        mod_caps: capillary_caps.ModCaps { flags: capillary_caps.CapSet.from_bits(capillary_caps.MOD_DELETE_MSG) },
+        allow_mod_ui: true,
+    }
+    let del_items = context_menu_items(m_del_only)
+    assert del_items.len() == 6
+    assert del_items[5].kind == .DeleteMsg
+}
+
+test "emote completion respects active target emote caps" {
+    let cfg = capillary_platform.default_config()
+    let app = capillary_core.AppState.new(cfg)
+    let st = TuiState.new(.Off)
+
+    let tw = capillary_core.ChannelId { platform: .Twitch, channel: "capillary" }
+    let x = capillary_core.ChannelId { platform: .X, channel: "capillary" }
+    let _ = app.open_merged_feed("mix", [tw.clone(), x.clone()])
+    app.emotes.set_global([
+        capillary_core.EmoteEntry {
+            id: "7tv_1",
+            code: "KEKW",
+            provider: .SevenTvGlobal,
+            zero_width: false,
+            asset: capillary_core.EmoteAsset { url: "https://cdn.7tv.app/emote/1/2x.png", width: 32, height: 32, animated: false, format: "png" },
+        },
+        capillary_core.EmoteEntry {
+            id: "bttv_1",
+            code: "KEKWait",
+            provider: .BttvGlobal,
+            zero_width: false,
+            asset: capillary_core.EmoteAsset { url: "https://cdn.betterttv.net/emote/1/2x.png", width: 32, height: 32, animated: false, format: "png" },
+        },
+    ])
+
+    let _ = app.set_send_target(.Single(tw))
+    st.input_buf = "KEK"
+    st.input_cursor = 3
+    assert input_cycle_completion(app, mut st, false)
+    assert st.comp_matches.len() == 2
+
+    let _ = app.set_send_target(.Single(x))
+    st.input_buf = "KEK"
+    st.input_cursor = 3
+    st.comp_matches = []
+    assert !input_cycle_completion(app, mut st, false)
+}
+
+test "demo frame report contains all platforms and kitty escapes" {
+    let report = encode_demo_frame_report(110, 22, .Direct)
+    let text = std.text.from_utf8_lossy(report.view_of())
+    assert text.contains("[TW]")
+    assert text.contains("[KC]")
+    assert text.contains("[YT]")
+    assert text.contains("[X]")
+    assert text.contains("$5.00")
+    assert text.contains("multichat (4)")
+    let esc_g: str = "\u{1b}_G"
+    assert text.contains(esc_g)
+}
+
+test "picker and details json roundtrip" {
+    let det = DetailsSnapshot {
+        feed_name: "multichat",
+        sources_text: "twitch:capillary, kick:capillary",
+        send_target_text: "TW:#capillary",
+        source_caps_text: "read_anon, send",
+        emote_caps_text: "unicode, seventv",
+        mod_caps_text: "timeout, delete_msg",
+        max_chars: 500,
+    }
+    let decoded = decode_details_json(encode_details_json(det))
+    assert decoded == det
+
+    let em = EmotePickerSnapshot {
+        channel: "TW:#capillary",
+        filter: "KEK",
+        emotes: [EmotePickerItem { code: "KEKW", provider: "global" }],
+    }
+    assert decode_emotes_json(encode_emotes_json(em)) == em
+}

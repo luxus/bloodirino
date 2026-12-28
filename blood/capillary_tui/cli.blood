@@ -1,0 +1,362 @@
+namespace capillary_tui
+
+/// Parsed command-line options for `capillary`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub show_help: bool
+    pub demo: bool
+    pub dump_demo_frame: bool
+    pub probe_live: Option<str>
+    pub channels: Vec<str>
+    pub feeds: Vec<capillary_core.FeedConfig> = []
+    pub kitty_mode: capillary_core.KittyMode
+    pub pane: bool
+    pub internal_tabs: bool
+    pub layout: RexLayoutKind
+    pub layout_explicit: bool
+    pub no_sound: bool
+    pub hide_input: bool = false
+    pub no_clock: bool = false
+    pub details_pane: Option<str>
+    pub settings_pane: bool
+    pub settings_channel: str = ""
+    pub usercard_pane: Option<str> = .None
+    pub emotes_pane: Option<str> = .None
+    pub emotes_target_block: str = ""
+    pub mentions_pane: bool = false
+    pub hud_pane: bool = false
+    pub rex_layout_cmd: bool
+    pub auth_cmd: bool
+    pub auth_platform: capillary_caps.Platform = .Twitch
+    pub auth_web: bool
+    pub auth_token: Option<str>
+    pub auth_device: bool
+    pub auth_client_id: Option<str>
+    pub auth_api_key: Option<str> = .None
+    pub error: Option<str>
+}
+
+priv fn parse_feed_flag(spec: str) -> Result<capillary_core.FeedConfig, str> {
+    let .Ok(pair) = (try std.text.split_once(spec, "=")) else {
+        return .Err("invalid --feed '$spec' (expected name=src1,src2)")
+    }
+    let name = pair.before.trim()
+    if name.is_empty() {
+        return .Err("invalid --feed '$spec': missing feed name")
+    }
+    let parts = pair.after.split(",")
+    let sources: Vec<str> = []
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        let .Some(cid) = capillary_core.parse_channel_id(tok) else {
+            return .Err("invalid source '$tok' in --feed '$spec'")
+        }
+        sources.push(cid.key())
+    }
+    if sources.is_empty() {
+        return .Err("invalid --feed '$spec': no sources provided")
+    }
+    .Ok(capillary_core.FeedConfig { name, sources })
+}
+
+priv fn push_channel_list(raw: str, mut out: Vec<str>) {
+    let parts = raw.split(",")
+    for j in 0..parts.len() {
+        let tok = parts[j].trim()
+        if tok.is_empty() {
+            continue
+        }
+        if capillary_core.parse_channel_id(tok) is .Some(cid) {
+            out.push(cid.key())
+        }
+    }
+}
+
+/// Parses CLI arguments (excluding program name, matching Blood `std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let out = CliArgs {
+        show_help: false,
+        demo: false,
+        dump_demo_frame: false,
+        probe_live: .None,
+        channels: [],
+        feeds: [],
+        kitty_mode: .Auto,
+        pane: false,
+        internal_tabs: false,
+        layout: .Tabs,
+        layout_explicit: false,
+        no_sound: false,
+        details_pane: .None,
+        settings_pane: false,
+        rex_layout_cmd: false,
+        auth_cmd: false,
+        auth_platform: .Twitch,
+        auth_web: false,
+        auth_token: .None,
+        auth_device: false,
+        auth_client_id: .None,
+        auth_api_key: .None,
+        error: .None,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            out.show_help = true
+            return out
+        } else if arg == "--demo" {
+            out.demo = true
+        } else if arg == "--dump-demo-frame" {
+            out.dump_demo_frame = true
+        } else if arg == "--pane" {
+            out.pane = true
+        } else if arg == "--internal-tabs" {
+            out.internal_tabs = true
+        } else if arg == "--no-sound" {
+            out.no_sound = true
+        } else if arg == "--overlay" || arg == "--hide-input" {
+            out.hide_input = true
+        } else if arg == "--no-clock" {
+            out.no_clock = true
+        } else if arg == "--settings-pane" {
+            out.settings_pane = true
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                i += 1
+                out.settings_channel = args[i].trim()
+            }
+        } else if arg == "--mentions-pane" {
+            out.mentions_pane = true
+        } else if arg == "--hud-pane" {
+            out.hud_pane = true
+        } else if arg == "--usercard-pane" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --usercard-pane")
+                return out
+            }
+            i += 1
+            out.usercard_pane = .Some(args[i].clone())
+        } else if arg == "--emotes-pane" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --emotes-pane")
+                return out
+            }
+            i += 1
+            out.emotes_pane = .Some(args[i].clone())
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                i += 1
+                out.emotes_target_block = args[i].clone()
+            }
+        } else if arg == "--details-pane" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --details-pane")
+                return out
+            }
+            i += 1
+            out.details_pane = .Some(args[i].clone())
+        } else if arg == "--probe-live" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --probe-live")
+                return out
+            }
+            i += 1
+            out.probe_live = .Some(capillary_core.normalize_channel(args[i]))
+        } else if arg == "--feed" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --feed")
+                return out
+            }
+            i += 1
+            match parse_feed_flag(args[i]) {
+                .Ok(fc) => { out.feeds.push(fc) }
+                .Err(e) => {
+                    out.error = .Some(e)
+                    return out
+                }
+            }
+        } else if arg.starts_with("--feed=") {
+            let spec = arg[7..arg.len()].clone()
+            match parse_feed_flag(spec) {
+                .Ok(fc) => { out.feeds.push(fc) }
+                .Err(e) => {
+                    out.error = .Some(e)
+                    return out
+                }
+            }
+        } else if arg == "--channels" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --channels")
+                return out
+            }
+            i += 1
+            push_channel_list(args[i], mut out.channels)
+        } else if arg.starts_with("--channels=") {
+            let raw = arg[11..arg.len()].clone()
+            push_channel_list(raw, mut out.channels)
+        } else if arg.starts_with("--kitty=") {
+            let val = arg[8..arg.len()].clone()
+            match capillary_kitty.parse_kitty_mode(val) {
+                .Some(m) => { out.kitty_mode = m }
+                .None => {
+                    out.error = .Some("invalid --kitty mode: $val (expected auto|direct|unicode|off)")
+                    return out
+                }
+            }
+        } else if arg == "--kitty" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --kitty")
+                return out
+            }
+            i += 1
+            let val = args[i].clone()
+            match capillary_kitty.parse_kitty_mode(val) {
+                .Some(m) => { out.kitty_mode = m }
+                .None => {
+                    out.error = .Some("invalid --kitty mode: $val (expected auto|direct|unicode|off)")
+                    return out
+                }
+            }
+        } else if arg.starts_with("--layout=") {
+            let val = arg[9..arg.len()].clone()
+            match parse_rex_layout(val) {
+                .Some(lk) => {
+                    out.layout = lk
+                    out.layout_explicit = true
+                }
+                .None => {
+                    out.error = .Some("invalid --layout: $val (expected tabs|splits|vsplits|grid)")
+                    return out
+                }
+            }
+        } else if arg == "--layout" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --layout")
+                return out
+            }
+            i += 1
+            let val = args[i].clone()
+            match parse_rex_layout(val) {
+                .Some(lk) => {
+                    out.layout = lk
+                    out.layout_explicit = true
+                }
+                .None => {
+                    out.error = .Some("invalid --layout: $val (expected tabs|splits|vsplits|grid)")
+                    return out
+                }
+            }
+        } else if arg == "rex" {
+            if i + 1 < args.len() && args[i + 1] == "layout" {
+                out.rex_layout_cmd = true
+                i += 1
+                if i + 1 >= args.len() {
+                    out.error = .Some("usage: capillary rex layout <tabs|splits|vsplits|grid> <src1> [src2...]")
+                    return out
+                }
+                i += 1
+                match parse_rex_layout(args[i]) {
+                    .Some(lk) => {
+                        out.layout = lk
+                        out.layout_explicit = true
+                    }
+                    .None => {
+                        out.error = .Some("invalid rex layout: ${args[i]}")
+                        return out
+                    }
+                }
+            } else {
+                out.error = .Some("unknown rex subcommand (expected: layout)")
+                return out
+            }
+        } else if arg == "auth" {
+            out.auth_cmd = true
+        } else if arg == "--platform" && out.auth_cmd {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --platform")
+                return out
+            }
+            i += 1
+            match capillary_caps.parse_platform(args[i]) {
+                .Some(p) => { out.auth_platform = p }
+                .None => {
+                    out.error = .Some("invalid --platform: ${args[i]} (expected twitch|kick|youtube|x)")
+                    return out
+                }
+            }
+        } else if arg.starts_with("--platform=") && out.auth_cmd {
+            let val = arg[11..arg.len()].clone()
+            match capillary_caps.parse_platform(val) {
+                .Some(p) => { out.auth_platform = p }
+                .None => {
+                    out.error = .Some("invalid --platform: $val (expected twitch|kick|youtube|x)")
+                    return out
+                }
+            }
+        } else if arg == "--web" && out.auth_cmd {
+            out.auth_web = true
+        } else if arg == "--token" && out.auth_cmd {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --token")
+                return out
+            }
+            i += 1
+            out.auth_token = .Some(args[i].clone())
+        } else if arg == "--device" && out.auth_cmd {
+            out.auth_device = true
+        } else if arg == "--client-id" && out.auth_cmd {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --client-id")
+                return out
+            }
+            i += 1
+            out.auth_client_id = .Some(args[i].clone())
+        } else if arg == "--api-key" && out.auth_cmd {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --api-key")
+                return out
+            }
+            i += 1
+            out.auth_api_key = .Some(args[i].clone())
+        } else if out.rex_layout_cmd && !arg.starts_with("-") {
+            if capillary_core.parse_channel_id(arg) is .Some(cid) {
+                out.channels.push(cid.key())
+            }
+        } else {
+            out.error = .Some("unknown argument: $arg")
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+/// Returns clean CLI usage text for `--help`.
+pub fn usage_text() -> str {
+    """
+    capillary — Multi-platform live chat TUI in Blood (Twitch, Kick, YouTube, X)
+
+    USAGE:
+      capillary [OPTIONS]
+      capillary rex layout <tabs|splits|vsplits|grid> <src1> [src2...]
+      capillary auth [--platform twitch|kick|youtube|x] [--web | --token TOKEN | --device] [--client-id ID] [--api-key KEY]
+
+    OPTIONS:
+      --help, -h                Show this help and exit
+      --demo                    Launch merged multi-platform demo with pixel-art emotes
+      --dump-demo-frame         Print deterministic demo frame + Kitty escapes and exit
+      --probe-live CHANNEL      Connect Twitch TLS 1.2 IRC, test emotes, and exit
+      --channels a,b            Initial sources (e.g. twitch:a,kick:b,yt:c,x:d)
+      --feed NAME=SRC1,SRC2     Open a merged multi-platform feed (repeatable)
+      --pane                    Single-pane mode (hides internal tab bar; default in Rex)
+      --internal-tabs           Keep internal tab bar even when running inside Rex
+      --layout KIND             Rex multi-channel layout: tabs|splits|vsplits|grid
+      --no-sound                Disable mention chime sound
+      --overlay, --hide-input   Hide input bar for clean streamer overlay mode
+      --no-clock                Hide HH:MM message timestamps
+      --kitty=auto|direct|unicode|off
+                                Kitty Graphics Protocol mode (default: auto)
+    """
+}

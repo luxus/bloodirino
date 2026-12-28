@@ -1,0 +1,730 @@
+namespace capillary_tui
+
+priv fn is_short_digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 3 {
+        return false
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_digits(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return 0
+        }
+        n = n * 10 + (ch - 48).to_u64()
+    }
+    n
+}
+
+priv fn fallback_badge_tag(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for i in 0..name.len() {
+        if count >= 2 {
+            break
+        }
+        let ch = name.byte(i)
+        if ch >= 97 && ch <= 122 {
+            std.text.push_char(mut out, std.text.Char((ch - 32).to_u32()))
+            count += 1
+        } else if (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) {
+            std.text.push_char(mut out, std.text.Char(ch.to_u32()))
+            count += 1
+        }
+    }
+    if out.is_empty() { "[*]" } else { "[$out]" }
+}
+
+/// Returns compact colored fallback shorthand for standard chat badges.
+pub fn badge_label(b: capillary_core.Badge) -> str {
+    if b.name == "broadcaster" {
+        "[B]"
+    } else if b.name == "moderator" {
+        "[M]"
+    } else if b.name == "lead_moderator" {
+        "[LM]"
+    } else if b.name == "vip" {
+        "[V]"
+    } else if b.name == "subscriber" {
+        if b.version != "0" && b.version != "1" && is_short_digits(b.version) {
+            "[S${b.version}]"
+        } else {
+            "[S]"
+        }
+    } else if b.name == "founder" {
+        "[F]"
+    } else if b.name == "partner" {
+        "[✓]"
+    } else if b.name == "staff" {
+        "[ST]"
+    } else if b.name == "admin" {
+        "[AD]"
+    } else if b.name == "global_mod" {
+        "[GM]"
+    } else if b.name == "premium" {
+        "[Pr]"
+    } else if b.name == "turbo" {
+        "[Tb]"
+    } else if b.name == "bits" {
+        "[♦]"
+    } else if b.name == "bits-leader" {
+        "[♦#]"
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        "[G]"
+    } else if b.name == "hype-train" {
+        "[HT]"
+    } else if b.name == "artist-badge" {
+        "[Ar]"
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") { "[P1]" } else { "[P2]" }
+    } else if b.name == "ambassador" {
+        "[Am]"
+    } else if b.name == "dj" {
+        "[DJ]"
+    } else if b.name == "bot-badge" {
+        "[BOT]"
+    } else if b.name == "no_audio" {
+        "[NA]"
+    } else if b.name == "no_video" {
+        "[NV]"
+    } else if b.name == "glhf-pledge" {
+        "[GL]"
+    } else {
+        fallback_badge_tag(b.name)
+    }
+}
+
+/// Returns the brand/semantic foreground color for a chat badge.
+pub fn badge_color(b: capillary_core.Badge) -> tui.Color {
+    if b.name == "broadcaster" {
+        tui.Color.rgb(233, 25, 22)
+    } else if b.name == "moderator" || b.name == "lead_moderator" || b.name == "global_mod" {
+        tui.Color.rgb(0, 173, 3)
+    } else if b.name == "vip" {
+        tui.Color.rgb(224, 5, 185)
+    } else if b.name == "subscriber" || b.name == "partner" {
+        tui.Color.rgb(145, 70, 255)
+    } else if b.name == "founder" || b.name == "staff" {
+        tui.Color.rgb(169, 112, 255)
+    } else if b.name == "admin" {
+        tui.Color.rgb(250, 172, 40)
+    } else if b.name == "premium" {
+        tui.Color.rgb(0, 160, 214)
+    } else if b.name == "turbo" {
+        tui.Color.rgb(100, 65, 165)
+    } else if b.name == "bits" {
+        let amt = parse_u64_digits(b.version)
+        if amt >= 100000 {
+            tui.Color.rgb(245, 183, 0)
+        } else if amt >= 10000 {
+            tui.Color.rgb(239, 68, 68)
+        } else if amt >= 5000 {
+            tui.Color.rgb(59, 130, 246)
+        } else if amt >= 1000 {
+            tui.Color.rgb(20, 184, 166)
+        } else {
+            tui.Color.rgb(168, 85, 247)
+        }
+    } else if b.name == "bits-leader" {
+        tui.Color.rgb(245, 183, 0)
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        tui.Color.rgb(59, 130, 246)
+    } else if b.name == "hype-train" {
+        tui.Color.rgb(192, 132, 252)
+    } else if b.name == "artist-badge" {
+        tui.Color.rgb(56, 189, 248)
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") {
+            tui.Color.rgb(56, 122, 255)
+        } else {
+            tui.Color.rgb(245, 0, 155)
+        }
+    } else if b.name == "ambassador" {
+        tui.Color.rgb(0, 209, 178)
+    } else if b.name == "dj" {
+        tui.Color.rgb(236, 72, 153)
+    } else if b.name == "bot-badge" || b.name == "no_audio" || b.name == "no_video" {
+        tui.Color.rgb(148, 163, 184)
+    } else if b.name == "glhf-pledge" {
+        tui.Color.rgb(34, 197, 94)
+    } else {
+        tui.Color.rgb(173, 173, 184)
+    }
+}
+
+/// Returns an exact 2-column colored badge stub while a badge PNG is still decoding.
+pub fn badge_stub_2col(b: capillary_core.Badge) -> str {
+    if b.name == "broadcaster" {
+        "B "
+    } else if b.name == "moderator" {
+        "M "
+    } else if b.name == "lead_moderator" {
+        "LM"
+    } else if b.name == "vip" {
+        "V "
+    } else if b.name == "subscriber" {
+        "S "
+    } else if b.name == "founder" {
+        "F "
+    } else if b.name == "partner" {
+        "✓ "
+    } else if b.name == "staff" {
+        "ST"
+    } else if b.name == "admin" {
+        "AD"
+    } else if b.name == "global_mod" {
+        "GM"
+    } else if b.name == "premium" {
+        "Pr"
+    } else if b.name == "turbo" {
+        "Tb"
+    } else if b.name == "bits" {
+        "♦ "
+    } else if b.name == "bits-leader" {
+        "♦#"
+    } else if b.name == "sub-gifter" || b.name == "sub-gift-leader" {
+        "G "
+    } else if b.name == "hype-train" {
+        "HT"
+    } else if b.name == "artist-badge" {
+        "Ar"
+    } else if b.name == "predictions" {
+        if b.version.starts_with("blue") { "P1" } else { "P2" }
+    } else if b.name == "ambassador" {
+        "Am"
+    } else if b.name == "dj" {
+        "DJ"
+    } else if b.name == "bot-badge" {
+        "BO"
+    } else if b.name == "no_audio" {
+        "NA"
+    } else if b.name == "no_video" {
+        "NV"
+    } else if b.name == "glhf-pledge" {
+        "GL"
+    } else {
+        let tag = fallback_badge_tag(b.name)
+        let inner = if tag.len() >= 2 { tag[1..tag.len() - 1].clone() } else { "*" }
+        if display_col_len(inner) == 1 {
+            "$inner "
+        } else if display_col_len(inner) >= 2 {
+            truncate_chars(inner, 2)
+        } else {
+            "* "
+        }
+    }
+}
+
+/// Formats the compact platform pill shown on merged feed lines (`[TW]`, `[KC]`, `[YT]`, `[X]`,
+/// adding `:channel` when two or more channels share the same platform in the feed).
+pub fn platform_pill_label(source: capillary_core.ChannelId, include_channel: bool) -> str {
+    let tag = source.platform.short_tag()
+    if include_channel && !source.channel.is_empty() {
+        "[$tag:${source.channel}]"
+    } else {
+        "[$tag]"
+    }
+}
+
+/// Returns the brand accent color for a platform as a `tui.Color`.
+pub fn platform_accent_tui_color(platform: capillary_caps.Platform) -> tui.Color {
+    let rgb = platform.accent_color()
+    tui.Color.rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Formats a compact dark pill background derived from a platform's accent color.
+pub fn platform_pill_bg(platform: capillary_caps.Platform) -> tui.Color {
+    let rgb = platform.accent_color()
+    tui.Color.rgb(
+        ((rgb.r.to_u16() * 2) / 10).to_u8(),
+        ((rgb.g.to_u16() * 2) / 10).to_u8(),
+        ((rgb.b.to_u16() * 2) / 10).to_u8(),
+    )
+}
+
+priv fn loading_placeholder(cols: u16) -> str {
+    if cols <= 2 {
+        "··"
+    } else if cols == 3 {
+        "···"
+    } else if cols == 4 {
+        "····"
+    } else if cols == 5 {
+        "·····"
+    } else {
+        "······"
+    }
+}
+
+priv fn spaces_of(count: u16) -> str {
+    if count <= 2 {
+        "  "
+    } else if count == 3 {
+        "   "
+    } else if count == 4 {
+        "    "
+    } else if count == 5 {
+        "     "
+    } else {
+        "      "
+    }
+}
+
+priv fn author_color(color: Option<capillary_caps.Rgb>) -> tui.Color {
+    match color {
+        .Some(c) => tui.Color.rgb(c.r, c.g, c.b)
+        .None => tui.Color.rgb(145, 175, 255)
+    }
+}
+
+priv fn monetary_pill_colors(mon: capillary_core.MonetaryInfo) -> (tui.Color, tui.Color) {
+    if !mon.color_hex.is_empty() {
+        if capillary_core.parse_hex_color(mon.color_hex) is .Some(c) {
+            let luma = (c.r.to_u16() * 3 + c.g.to_u16() * 6 + c.b.to_u16()) / 10
+            let fg = if luma > 140 { tui.Color.rgb(18, 18, 24) } else { tui.Color.rgb(255, 255, 255) }
+            return (fg, tui.Color.rgb(c.r, c.g, c.b))
+        }
+    }
+    (tui.Color.rgb(20, 18, 12), tui.Color.rgb(255, 200, 60))
+}
+
+priv fn new_wrapped_line() -> WrappedLine {
+    WrappedLine {
+        spans: Vec.new(),
+        emotes: Vec.new(),
+        col_width: 0,
+    }
+}
+
+priv fn push_span_u(
+    mut line: WrappedLine,
+    text: str,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    wm: ui.tokens.WidthMethod,
+) {
+    if text.is_empty() {
+        return
+    }
+    line.col_width += display_col_len_with(text, wm)
+    line.spans.push(StyledSpan { text: text.clone(), fg, bg, bold, dim, italic, underline })
+}
+
+priv fn push_span(
+    mut line: WrappedLine,
+    text: str,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    wm: ui.tokens.WidthMethod,
+) {
+    push_span_u(mut line, text, fg, bg, bold, dim, italic, false, wm)
+}
+
+priv fn push_token_wrapped(
+    mut lines: Vec<WrappedLine>,
+    move cur: WrappedLine,
+    token: str,
+    width: u64,
+    max_cols: u64,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    indent_cols: u64,
+) -> WrappedLine {
+    if cur.col_width > 0 && cur.col_width + width > max_cols {
+        lines.push(move cur)
+        cur = new_wrapped_line()
+        if indent_cols > 0 && max_cols > indent_cols + 8 {
+            push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false, .Unicode)
+        }
+    }
+    cur.col_width += width
+    cur.spans.push(StyledSpan { text: token.clone(), fg, bg, bold, dim, italic })
+    cur
+}
+
+/// Options controlling how a chat message line is wrapped and decorated.
+@derive(Copy, Eq, Show)
+pub struct WrapLineOptions {
+    pub show_clock: bool = true
+    pub show_platform_pill: bool = false
+    pub disambiguate_channel: bool = false
+    pub allow_inline_images: bool = true
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+}
+
+/// Word-wraps one `ChatMessage` into styled terminal lines using default options.
+pub fn wrap_message_lines(
+    msg: capillary_core.ChatMessage,
+    max_cols: u64,
+    emotes: Map<str, TuiEmoteInfo>,
+    kitty_mode: capillary_core.KittyMode,
+) -> Vec<WrappedLine> {
+    wrap_message_lines_cfg(msg, max_cols, emotes, kitty_mode, WrapLineOptions {})
+}
+
+/// Word-wraps one `ChatMessage` with explicit platform pill, clock, and capability options.
+pub fn wrap_message_lines_cfg(
+    msg: capillary_core.ChatMessage,
+    max_cols: u64,
+    emotes: Map<str, TuiEmoteInfo>,
+    kitty_mode: capillary_core.KittyMode,
+    opts: WrapLineOptions,
+) -> Vec<WrappedLine> {
+    let eff_max = if max_cols < 16 { 16 } else { max_cols }
+    let wm = opts.width_method
+    let lines: Vec<WrappedLine> = []
+    let hist_dim = msg.is_historical
+    let use_kitty = opts.allow_inline_images && (kitty_mode == .Direct || kitty_mode == .Unicode)
+
+    if msg.reply is .Some(rep) && (msg.kind == .Chat || msg.kind == .Action || msg.kind == .UserNotice) {
+        let rep_line = new_wrapped_line()
+        let rep_fg = tui.Color.rgb(155, 145, 195)
+        let rep_user_raw = if !rep.parent_display_name.is_empty() { rep.parent_display_name } else { rep.parent_user_login }
+        let rep_user = sanitize_control_chars(rep_user_raw)
+        let prefix = "  ↳ Replying to @$rep_user"
+        let clean_body = sanitize_control_chars(rep.parent_body)
+        let header = if clean_body.is_empty() {
+            truncate_chars_with(prefix, eff_max, wm)
+        } else {
+            let prefix_len = display_col_len_with(prefix, wm)
+            if eff_max > prefix_len + 4 {
+                let avail = eff_max - prefix_len - 2
+                let preview = truncate_chars_with(clean_body, avail, wm)
+                "$prefix: $preview"
+            } else {
+                truncate_chars_with(prefix, eff_max, wm)
+            }
+        }
+        push_span(mut rep_line, header, rep_fg, tui.Color.default(), false, true, true, wm)
+        lines.push(move rep_line)
+    }
+
+    let cur = new_wrapped_line()
+    let ts_fg = tui.Color.rgb(120, 120, 134)
+    if opts.show_clock {
+        let ts_text = format_timestamp_hhmm(msg.timestamp_ms)
+        push_span(mut cur, "$ts_text ", ts_fg, tui.Color.default(), false, true, false, wm)
+    }
+
+    let mention_bg = if msg.is_highlight {
+        tui.Color.rgb(56, 46, 20)
+    } else if msg.is_mention {
+        tui.Color.rgb(62, 34, 34)
+    } else {
+        tui.Color.default()
+    }
+
+    if opts.show_platform_pill {
+        let pill = platform_pill_label(msg.source, opts.disambiguate_channel)
+        let p_fg = platform_accent_tui_color(msg.source.platform)
+        let p_bg = platform_pill_bg(msg.source.platform)
+        push_span(mut cur, pill, p_fg, p_bg, true, false, false, wm)
+        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
+    }
+
+    if msg.monetary is .Some(mon) && !mon.amount_label.is_empty() {
+        let (m_fg, m_bg) = monetary_pill_colors(mon)
+        push_span(mut cur, "[${sanitize_control_chars(mon.amount_label)}]", m_fg, m_bg, true, false, false, wm)
+        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
+    }
+
+    if msg.kind == .UserNotice {
+        let (ev_tag, ev_bg, ev_fg) = if msg.event_kind == "announcement" {
+            ("[ANNOUNCE] ", tui.Color.rgb(30, 44, 64), tui.Color.rgb(125, 205, 255))
+        } else if msg.event_kind == "raid" {
+            ("[RAID] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "subgift" || msg.event_kind == "submysterygift" {
+            ("[GIFT] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "resub" {
+            ("[RESUB] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else if msg.event_kind == "sub" {
+            ("[SUB] ", tui.Color.rgb(44, 28, 66), tui.Color.rgb(220, 165, 255))
+        } else {
+            ("", tui.Color.rgb(44, 28, 66), tui.Color.rgb(190, 165, 235))
+        }
+        if !ev_tag.is_empty() {
+            push_span(mut cur, ev_tag, ev_fg, ev_bg, !hist_dim, hist_dim, false, wm)
+        }
+        let body = sanitize_control_chars(msg.raw_text)
+        let words = body.split(" ")
+        for i in 0..words.len() {
+            let w = words[i].clone()
+            let piece = if i + 1 < words.len() { "$w " } else { w }
+            let pw = display_col_len_with(piece, wm)
+            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, ev_fg, ev_bg, false, hist_dim, true, 2)
+        }
+        lines.push(move cur)
+        return lines
+    }
+
+    if msg.kind == .System || msg.kind == .Notice {
+        let notice_fg = tui.Color.rgb(160, 165, 190)
+        let body = sanitize_control_chars(msg.raw_text)
+        let words = body.split(" ")
+        for i in 0..words.len() {
+            let w = words[i].clone()
+            let piece = if i + 1 < words.len() { "$w " } else { w }
+            let pw = display_col_len_with(piece, wm)
+            cur = push_token_wrapped(mut lines, move cur, piece, pw, eff_max, notice_fg, tui.Color.default(), false, true, true, 2)
+        }
+        lines.push(move cur)
+        return lines
+    }
+
+    if msg.is_first_msg {
+        push_span(mut cur, "[1st] ", tui.Color.rgb(190, 140, 255), mention_bg, true, false, false, wm)
+    }
+
+    let src_key = msg.source.key()
+    for i in 0..msg.badges.len() {
+        if i > 0 {
+            push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
+        }
+        let b = msg.badges[i]
+        let ckey = "badge:$src_key:${b.name}/${b.version}"
+        let gkey = "badge:${b.name}/${b.version}"
+        let binfo_opt: Option<view TuiEmoteInfo> = match emotes.get_view(ckey) {
+            .Some(v) => .Some(v)
+            .None => emotes.get_view(gkey)
+        }
+        if binfo_opt is .Some(binfo) && use_kitty {
+            if binfo.decoded && binfo.kitty_id > 0 {
+                let col_off = cur.col_width.to_u16()
+                if kitty_mode == .Unicode {
+                    let (r, g, bl) = capillary_kitty.image_id_rgb(binfo.kitty_id)
+                    let placeholder = capillary_kitty.encode_unicode_placeholder_row(2, 0)
+                    cur.col_width += 2
+                    cur.spans.push(StyledSpan {
+                        text: placeholder,
+                        fg: tui.Color.rgb(r, g, bl),
+                        bg: mention_bg,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                    })
+                } else {
+                    cur.col_width += 2
+                    cur.spans.push(StyledSpan {
+                        text: "  ",
+                        fg: tui.Color.default(),
+                        bg: mention_bg,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                    })
+                    cur.emotes.push(WrappedEmote {
+                        emote_id: binfo.id.clone(),
+                        kitty_id: binfo.kitty_id,
+                        col_offset: col_off,
+                        cols: 2,
+                    })
+                }
+            } else {
+                push_span(mut cur, badge_stub_2col(b), badge_color(b), mention_bg, true, true, false, wm)
+            }
+        } else {
+            push_span(mut cur, badge_label(b), badge_color(b), mention_bg, true, false, false, wm)
+        }
+    }
+    if !msg.badges.is_empty() {
+        push_span(mut cur, " ", tui.Color.default(), mention_bg, false, false, false, wm)
+    }
+
+    let name_raw = if msg.display_name.is_empty() { msg.author } else { msg.display_name }
+    let name = sanitize_control_chars(name_raw)
+    let ucol = author_color(msg.color)
+    let suffix = if msg.kind == .Action { " " } else { ": " }
+    push_span(mut cur, "$name$suffix", ucol, mention_bg, !hist_dim, hist_dim, false, wm)
+
+    if msg.deleted {
+        push_span(mut cur, "<message deleted>", ts_fg, mention_bg, false, true, true, wm)
+        lines.push(move cur)
+        return lines
+    }
+
+    let body_fg = if msg.kind == .Action { ucol } else { tui.Color.rgb(235, 235, 242) }
+    let body_italic = msg.kind == .Action
+
+    for i in 0..msg.segments.len() {
+        match msg.segments[i] {
+            .Text(raw) => {
+                let clean = sanitize_control_chars(raw)
+                let start: u64 = 0
+                let slen = clean.len()
+                while start < slen {
+                    if clean.byte(start) == 32 {
+                        let sp_end = start
+                        while sp_end < slen && clean.byte(sp_end) == 32 {
+                            sp_end += 1
+                        }
+                        let sp = clean[start..sp_end].clone()
+                        let sp_w = display_col_len_with(sp, wm)
+                        if cur.col_width + sp_w <= eff_max {
+                            push_span(mut cur, sp, body_fg, mention_bg, false, hist_dim, body_italic, wm)
+                        }
+                        start = sp_end
+                    } else {
+                        let w_end = start
+                        while w_end < slen && clean.byte(w_end) != 32 {
+                            w_end += 1
+                        }
+                        let word = clean[start..w_end].clone()
+                        let ww = display_col_len_with(word, wm)
+                        cur = push_token_wrapped(mut lines, move cur, word, ww, eff_max, body_fg, mention_bg, false, hist_dim, body_italic, 2)
+                        start = w_end
+                    }
+                }
+            }
+            .Mention(raw) => {
+                let clean = sanitize_control_chars(raw)
+                let tok = if clean.starts_with("@") { clean } else { "@$clean" }
+                let tw = display_col_len_with(tok, wm)
+                cur = push_token_wrapped(mut lines, move cur, tok, tw, eff_max, tui.Color.rgb(255, 210, 90), mention_bg, !hist_dim, hist_dim, false, 2)
+            }
+            .Link(raw_url) => {
+                let clean_url = sanitize_control_chars(raw_url)
+                let lw = display_col_len_with(clean_url, wm)
+                if cur.col_width > 0 && cur.col_width + lw > eff_max {
+                    lines.push(move cur)
+                    cur = new_wrapped_line()
+                    push_span(mut cur, "  ", tui.Color.default(), tui.Color.default(), false, false, false, wm)
+                }
+                push_span_u(mut cur, clean_url, tui.Color.rgb(96, 195, 255), mention_bg, false, hist_dim, false, true, wm)
+            }
+            .Emote { id, code, .. } => {
+                let info_opt = emotes.lookup(id)
+                if use_kitty && info_opt is .Some(info) {
+                    let cols = capillary_kitty.emote_cell_width(info.width, info.height)
+                    let cols_u64 = cols.to_u64()
+                    if cur.col_width > 0 && cur.col_width + cols_u64 > eff_max {
+                        lines.push(move cur)
+                        cur = new_wrapped_line()
+                        push_span(mut cur, "  ", tui.Color.default(), mention_bg, false, false, false, wm)
+                    }
+                    if info.decoded && info.kitty_id > 0 {
+                        let col_off = cur.col_width.to_u16()
+                        if kitty_mode == .Unicode {
+                            let (r, g, b) = capillary_kitty.image_id_rgb(info.kitty_id)
+                            let ph = capillary_kitty.encode_unicode_placeholder_row(cols, 0)
+                            cur.col_width += cols_u64
+                            cur.spans.push(StyledSpan {
+                                text: ph,
+                                fg: tui.Color.rgb(r, g, b),
+                                bg: mention_bg,
+                                bold: false,
+                                dim: false,
+                                italic: false,
+                            })
+                        } else {
+                            let reserved = spaces_of(cols)
+                            cur.col_width += cols_u64
+                            cur.spans.push(StyledSpan {
+                                text: reserved,
+                                fg: tui.Color.default(),
+                                bg: mention_bg,
+                                bold: false,
+                                dim: false,
+                                italic: false,
+                            })
+                            cur.emotes.push(WrappedEmote {
+                                emote_id: id.clone(),
+                                kitty_id: info.kitty_id,
+                                col_offset: col_off,
+                                cols,
+                            })
+                        }
+                    } else {
+                        let ph_bg = if msg.is_mention { mention_bg } else { tui.Color.rgb(32, 28, 44) }
+                        cur.col_width += cols_u64
+                        cur.spans.push(StyledSpan {
+                            text: loading_placeholder(cols),
+                            fg: tui.Color.rgb(115, 95, 165),
+                            bg: ph_bg,
+                            bold: false,
+                            dim: true,
+                            italic: false,
+                        })
+                    }
+                } else {
+                    let clean_code = sanitize_control_chars(code)
+                    let badge = ":$clean_code:"
+                    let bw = display_col_len_with(badge, wm)
+                    cur = push_token_wrapped(mut lines, move cur, badge, bw, eff_max, tui.Color.rgb(190, 140, 255), tui.Color.rgb(38, 30, 56), true, false, false, 2)
+                }
+            }
+        }
+    }
+
+    lines.push(move cur)
+    lines
+}
+
+/// Computes whether the input bar should be displayed given active tab and `OutputCaps`.
+pub fn should_show_input_bar(state: TuiState) -> bool {
+    if !state.output_caps.has(capillary_caps.OUT_INTERACTIVE) {
+        return false
+    }
+    if state.output_caps.has(capillary_caps.OUT_OVERLAY_MODE) {
+        return false
+    }
+    if state.active_tab < state.tabs.len() {
+        return !state.tabs[state.active_tab].hide_input
+    }
+    true
+}
+
+/// Computes the exact maximum scroll offset (in wrapped visual rows) for the active tab.
+pub fn compute_active_max_scroll(state: TuiState, cols: u16, rows: u16) -> u64 {
+    if state.active_tab >= state.tabs.len() {
+        return 0
+    }
+    let tab = state.tabs[state.active_tab]
+    let show_banner = tab.scroll_offset > 0
+    let show_reply = tab.reply_target.is_some()
+    let show_search = state.search_mode || !state.search_query.is_empty()
+    let show_event = tab.live_event.is_some()
+    let show_input = should_show_input_bar(state)
+    let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
+    let input_rows: u64 = if show_input { 1 } else { 0 }
+    let chrome_rows: u64 = tab_rows + input_rows + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
+    let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
+    let is_merged = tab.is_merged()
+    let allow_img = state.output_caps.has(capillary_caps.OUT_INLINE_IMAGES)
+    let total_lines: u64 = 0
+    let has_filter = !state.search_query.is_empty()
+    for i in 0..tab.messages.len() {
+        let m = tab.messages[i]
+        if has_filter && !capillary_core.message_matches_search(m, state.search_query) {
+            continue
+        }
+        let opts = WrapLineOptions {
+            show_clock: tab.show_clock,
+            show_platform_pill: is_merged,
+            disambiguate_channel: is_merged && tab.has_same_platform_multi(m.source.platform),
+            allow_inline_images: allow_img,
+            width_method: state.width_method,
+        }
+        total_lines += wrap_message_lines_cfg(m, wrap_cols, state.emotes, state.kitty_mode, opts).len()
+    }
+    if total_lines > chat_height { total_lines - chat_height } else { 0 }
+}

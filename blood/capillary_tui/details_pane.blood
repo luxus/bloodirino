@@ -1,0 +1,389 @@
+namespace capillary_tui
+
+/// Snapshot passed from a live chat pane to a floating `--details-pane` hover window.
+@derive(Eq, Show)
+pub struct DetailsSnapshot {
+    pub feed_name: str = ""
+    pub sources_text: str = ""
+    pub send_target_text: str = ""
+    pub room_id: str = ""
+    pub auth_text: str = "anon"
+    pub kitty_mode: str = "auto"
+    pub mention_sound: bool = true
+    pub live_sound: bool = true
+    pub emote_count: u64 = 0
+    pub decoded_count: u64 = 0
+    pub badge_count: u64 = 0
+    pub is_live: bool = false
+    pub viewer_count: u64 = 0
+    pub stream_title: str = ""
+    pub stream_game: str = ""
+    pub pinned_author: str = ""
+    pub pinned_by: str = ""
+    pub pinned_text: str = ""
+    pub source_caps_text: str = ""
+    pub emote_caps_text: str = ""
+    pub mod_caps_text: str = ""
+    pub max_chars: u64 = 0
+    pub rex_block: str = ""
+    pub rex_session_label: str = ""
+    pub cache_dir: str = ""
+}
+
+priv fn join_strs_comma(items: [str]) -> str {
+    if items.is_empty() {
+        return "(none)"
+    }
+    let out = items[0].clone()
+    for i in 1..items.len() {
+        out = "$out, ${items[i]}"
+    }
+    out
+}
+
+/// Encodes a `DetailsSnapshot` as JSON.
+pub fn encode_details_json(s: DetailsSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("feed_name", s.feed_name)
+    w.field_str("sources_text", s.sources_text)
+    w.field_str("send_target_text", s.send_target_text)
+    w.field_str("room_id", s.room_id)
+    w.field_str("auth_text", s.auth_text)
+    w.field_str("kitty_mode", s.kitty_mode)
+    w.field_bool("mention_sound", s.mention_sound)
+    w.field_bool("live_sound", s.live_sound)
+    w.field_u64("emote_count", s.emote_count)
+    w.field_u64("decoded_count", s.decoded_count)
+    w.field_u64("badge_count", s.badge_count)
+    w.field_bool("is_live", s.is_live)
+    w.field_u64("viewer_count", s.viewer_count)
+    w.field_str("stream_title", s.stream_title)
+    w.field_str("stream_game", s.stream_game)
+    w.field_str("pinned_author", s.pinned_author)
+    w.field_str("pinned_by", s.pinned_by)
+    w.field_str("pinned_text", s.pinned_text)
+    w.field_str("source_caps_text", s.source_caps_text)
+    w.field_str("emote_caps_text", s.emote_caps_text)
+    w.field_str("mod_caps_text", s.mod_caps_text)
+    w.field_u64("max_chars", s.max_chars)
+    w.field_str("rex_block", s.rex_block)
+    w.field_str("rex_session_label", s.rex_session_label)
+    w.field_str("cache_dir", s.cache_dir)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `DetailsSnapshot` from JSON text.
+pub fn decode_details_json(text: str) -> DetailsSnapshot {
+    let out = DetailsSnapshot {}
+    let .Ok(v) = try std.json.Value.parse(text) else { return out }
+    if !v.is_object() { return out }
+    if v.get_view("feed_name") is .Some(x) { out.feed_name = x.as_str() ?? "" }
+    if v.get_view("sources_text") is .Some(x) { out.sources_text = x.as_str() ?? "" }
+    if v.get_view("send_target_text") is .Some(x) { out.send_target_text = x.as_str() ?? "" }
+    if v.get_view("room_id") is .Some(x) { out.room_id = x.as_str() ?? "" }
+    if v.get_view("auth_text") is .Some(x) { out.auth_text = x.as_str() ?? "anon" }
+    if v.get_view("kitty_mode") is .Some(x) { out.kitty_mode = x.as_str() ?? "auto" }
+    if v.get_view("mention_sound") is .Some(x) { out.mention_sound = x.as_bool() ?? true }
+    if v.get_view("live_sound") is .Some(x) { out.live_sound = x.as_bool() ?? true }
+    if v.get_view("emote_count") is .Some(x) { out.emote_count = x.as_u64() ?? 0 }
+    if v.get_view("decoded_count") is .Some(x) { out.decoded_count = x.as_u64() ?? 0 }
+    if v.get_view("badge_count") is .Some(x) { out.badge_count = x.as_u64() ?? 0 }
+    if v.get_view("is_live") is .Some(x) { out.is_live = x.as_bool() ?? false }
+    if v.get_view("viewer_count") is .Some(x) { out.viewer_count = x.as_u64() ?? 0 }
+    if v.get_view("stream_title") is .Some(x) { out.stream_title = x.as_str() ?? "" }
+    if v.get_view("stream_game") is .Some(x) { out.stream_game = x.as_str() ?? "" }
+    if v.get_view("pinned_author") is .Some(x) { out.pinned_author = x.as_str() ?? "" }
+    if v.get_view("pinned_by") is .Some(x) { out.pinned_by = x.as_str() ?? "" }
+    if v.get_view("pinned_text") is .Some(x) { out.pinned_text = x.as_str() ?? "" }
+    if v.get_view("source_caps_text") is .Some(x) { out.source_caps_text = x.as_str() ?? "" }
+    if v.get_view("emote_caps_text") is .Some(x) { out.emote_caps_text = x.as_str() ?? "" }
+    if v.get_view("mod_caps_text") is .Some(x) { out.mod_caps_text = x.as_str() ?? "" }
+    if v.get_view("max_chars") is .Some(x) { out.max_chars = x.as_u64() ?? 0 }
+    if v.get_view("rex_block") is .Some(x) { out.rex_block = x.as_str() ?? "" }
+    if v.get_view("rex_session_label") is .Some(x) { out.rex_session_label = x.as_str() ?? "" }
+    if v.get_view("cache_dir") is .Some(x) { out.cache_dir = x.as_str() ?? "" }
+    out
+}
+
+/// Builds a `DetailsSnapshot` including live `SourceCaps`, `EmoteCaps`, and `ModCaps`.
+pub fn build_details_snapshot(
+    app: capillary_core.AppState,
+    state: TuiState,
+    rex_block: str,
+    rex_session_label: str,
+) -> DetailsSnapshot needs { std.sys.Env } {
+    let feed_name = "capillary"
+    let sources_list: Vec<str> = []
+    let send_target_text = "all"
+    let room_id = ""
+    let st = capillary_core.StreamStatus {}
+    let pin_opt: Option<capillary_core.PinnedMessage> = .None
+    let primary_platform: capillary_caps.Platform = .Twitch
+    let scaps = app.source_caps_for(.Twitch)
+
+    if app.active_feed() is .Some(f) {
+        feed_name = f.name.clone()
+        for i in 0..f.sources.len() {
+            sources_list.push(f.sources[i].key())
+        }
+        send_target_text = match f.send_target {
+            .Single(cid) => {
+                primary_platform = cid.platform
+                scaps = app.effective_caps_for(cid.platform)
+                cid.short_label()
+            }
+            .AllWritable => "ALL (${f.sources.len()} sources)"
+        }
+        if f.primary_source() is .Some(psrc) {
+            if f.send_target is .AllWritable {
+                primary_platform = psrc.platform
+            }
+            if app.source_state(psrc) is .Some(rt) {
+                room_id = rt.room_id.clone() ?? ""
+                st = rt.stream_status.clone()
+                pin_opt = rt.pinned_message.clone()
+            }
+        }
+    }
+
+    let (pinned_author, pinned_by, pinned_text) = match pin_opt {
+        .Some(p) => (p.author, p.pinned_by, p.text)
+        .None => ("", "", "")
+    }
+    let fcaps = app.active_feed_caps()
+    let source_caps_text = join_strs_comma(capillary_caps.source_feature_names(fcaps.read_features).view_of())
+    let emote_caps_text = join_strs_comma(capillary_caps.emote_cap_names(fcaps.read_emotes.flags).view_of())
+    let mod_caps_text = join_strs_comma(capillary_caps.mod_cap_names(scaps.moderation.flags).view_of())
+    let max_chars = if fcaps.max_send_chars > 0 { fcaps.max_send_chars } else { scaps.limits.max_chars }
+
+    let auth_text = match app.auth_status_for(primary_platform) {
+        .Authenticated { platform, login, user_id } => "${platform.display_name()}: @$login (id=$user_id)"
+        .Anonymous { platform, .. } => "${platform.display_name()}: anonymous (capillary auth --platform ${platform.key()})"
+        .DeviceCodePending { platform, user_code, .. } => "${platform.display_name()}: device login $user_code"
+        .Error { platform, message } => "${platform.display_name()}: error: $message"
+    }
+
+    DetailsSnapshot {
+        feed_name,
+        sources_text: join_strs_comma(sources_list.view_of()),
+        send_target_text,
+        room_id,
+        auth_text,
+        kitty_mode: capillary_kitty.kitty_mode_label(state.kitty_mode),
+        mention_sound: app.config.mention_sound,
+        live_sound: app.config.live_sound,
+        emote_count: app.emote_count(),
+        decoded_count: app.decoded_emote_count(),
+        badge_count: app.badges.badge_count(),
+        is_live: st.is_live,
+        viewer_count: st.viewer_count,
+        stream_title: st.title,
+        stream_game: st.game,
+        pinned_author,
+        pinned_by,
+        pinned_text,
+        source_caps_text,
+        emote_caps_text,
+        mod_caps_text,
+        max_chars,
+        rex_block: rex_block.clone(),
+        rex_session_label: rex_session_label.clone(),
+        cache_dir: capillary_platform.cache_dir(),
+    }
+}
+
+/// Persists a `DetailsSnapshot` JSON file atomically for the floating details pane.
+pub fn write_details_snapshot(dir: str, path: str, snap: DetailsSnapshot) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return
+    }
+    let json = encode_details_json(snap)
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(json).view_of())) is .Err(_) {
+        return
+    }
+}
+
+/// Reads a `DetailsSnapshot` JSON file from disk.
+pub fn read_details_snapshot(path: str) -> DetailsSnapshot needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, 65536)) is .Ok(bytes) {
+        if (try bytes.to_str()) is .Ok(text) {
+            return decode_details_json(text)
+        }
+    }
+    DetailsSnapshot {}
+}
+
+priv fn kv_row(label: str, value: str, val_col: tui.Color, bg: tui.Color, mut v: tui.View<UiMsg>) {
+    v.rich(tui.TextOptions { background: bg }) { mut v =>
+        v.span("$label: ", tui.Style { foreground: tui.Color.rgb(150, 145, 175), background: bg, bold: true })
+        v.span(value, tui.Style { foreground: val_col, background: bg })
+    }
+}
+
+/// Pure view rendering the Capillary `/details` hover pane with live capability inspection.
+pub fn render_details_view(snap: DetailsSnapshot, mut v: tui.View<UiMsg>) {
+    let bg = tui.Color.rgb(22, 20, 30)
+    let hdr_bg = tui.Color.rgb(44, 34, 68)
+    let root = v.open_col_keyed("details_root", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 2, right: 2, top: 1, bottom: 1 },
+    })
+    let hdr = v.open_row_keyed("details_hdr", tui.Box {
+        background: hdr_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("Capillary Details — ${snap.feed_name}", tui.TextOptions {
+        foreground: tui.Color.rgb(245, 240, 255),
+        background: hdr_bg,
+        bold: true,
+    })
+    v.text("[Esc / q / Enter]", tui.TextOptions {
+        foreground: tui.Color.rgb(185, 175, 215),
+        background: hdr_bg,
+    })
+    v.end(move hdr)
+
+    let live_str = if snap.is_live {
+        "● LIVE (${format_viewer_count(snap.viewer_count)} viewers)"
+    } else {
+        "○ Offline"
+    }
+    let live_col = if snap.is_live { tui.Color.rgb(235, 85, 85) } else { tui.Color.rgb(140, 140, 155) }
+    kv_row("Feed", snap.feed_name, tui.Color.rgb(240, 240, 248), bg, mut v)
+    kv_row("Sources", snap.sources_text, tui.Color.rgb(160, 220, 255), bg, mut v)
+    kv_row("Send Target", "${snap.send_target_text} (max ${snap.max_chars} chars)", tui.Color.rgb(215, 185, 255), bg, mut v)
+    kv_row("Stream", live_str, live_col, bg, mut v)
+    if !snap.stream_game.is_empty() {
+        kv_row("Category", sanitize_control_chars(snap.stream_game), tui.Color.rgb(190, 155, 255), bg, mut v)
+    }
+    if !snap.stream_title.is_empty() {
+        kv_row("Title", truncate_chars(sanitize_control_chars(snap.stream_title), 72), tui.Color.rgb(225, 225, 235), bg, mut v)
+    }
+    if !snap.room_id.is_empty() {
+        kv_row("Room ID", snap.room_id, tui.Color.rgb(175, 175, 195), bg, mut v)
+    }
+    kv_row("Account", snap.auth_text, tui.Color.rgb(155, 220, 160), bg, mut v)
+    kv_row("Kitty Graphics", snap.kitty_mode, tui.Color.rgb(255, 196, 90), bg, mut v)
+    kv_row("SourceCaps", snap.source_caps_text, tui.Color.rgb(145, 210, 255), bg, mut v)
+    kv_row("EmoteCaps", snap.emote_caps_text, tui.Color.rgb(195, 165, 255), bg, mut v)
+    kv_row("ModCaps", snap.mod_caps_text, tui.Color.rgb(255, 155, 155), bg, mut v)
+    kv_row("Mention Sound", if snap.mention_sound { "on" } else { "off" }, tui.Color.rgb(190, 140, 255), bg, mut v)
+    kv_row("Live Sound", if snap.live_sound { "on" } else { "off" }, tui.Color.rgb(145, 230, 155), bg, mut v)
+    kv_row("Emotes", "${snap.emote_count} catalog (${snap.decoded_count} decoded)", tui.Color.rgb(145, 180, 255), bg, mut v)
+    kv_row("Badges", "${snap.badge_count} loaded", tui.Color.rgb(145, 180, 255), bg, mut v)
+    if !snap.pinned_text.is_empty() {
+        let p_label = if !snap.pinned_by.is_empty() { "Pinned (by @${snap.pinned_by})" } else { "Pinned" }
+        let p_body = if !snap.pinned_author.is_empty() {
+            "@${snap.pinned_author}: ${truncate_chars(sanitize_control_chars(snap.pinned_text), 80)}"
+        } else {
+            truncate_chars(sanitize_control_chars(snap.pinned_text), 80)
+        }
+        kv_row(p_label, p_body, tui.Color.rgb(255, 224, 130), bg, mut v)
+    } else {
+        kv_row("Pinned", "(none)", tui.Color.rgb(125, 125, 145), bg, mut v)
+    }
+    if !snap.rex_session_label.is_empty() {
+        kv_row("Rex Session", snap.rex_session_label, tui.Color.rgb(160, 220, 235), bg, mut v)
+    }
+    if !snap.rex_block.is_empty() {
+        kv_row("Rex Block", snap.rex_block, tui.Color.rgb(140, 145, 165), bg, mut v)
+    }
+    if !snap.cache_dir.is_empty() {
+        kv_row("Cache Dir", snap.cache_dir, tui.Color.rgb(140, 145, 165), bg, mut v)
+    }
+
+    v.text("Keys: Ctrl+G target  Ctrl+R reply  Ctrl+F search  Ctrl+B overlay  Ctrl+T clock", tui.TextOptions {
+        foreground: tui.Color.rgb(150, 150, 168),
+        background: bg,
+    })
+    v.text("Cmds: /merge /add /remove /target /sources /caps /join /split /settings /quit", tui.TextOptions {
+        foreground: tui.Color.rgb(150, 150, 168),
+        background: bg,
+    })
+    v.end(move root)
+    v.on_click(UiMsg.CancelReply)
+}
+
+/// Runs the standalone floating `--details-pane` TUI.
+pub fn run_details_pane(snapshot_path: str) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let snap = read_details_snapshot(snapshot_path)
+    let cfg = match (try capillary_platform.load_config()) {
+        .Ok(c) => c
+        .Err(_) => capillary_platform.default_config()
+    }
+    let caps = terminal.caps_from_env()
+    let rcfg = tui.RunConfig {}
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let cols = if ws.ws_col > 0 { ws.ws_col } else { 88 }
+    let rows = if ws.ws_row > 0 { ws.ws_row } else { 24 }
+    let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
+    rt.set_title("Details — ${snap.feed_name}")
+    rex_focus_self()
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let scratch: [u8; 2048] = [0; 2048]
+    let quit = false
+    while !quit && h.is_tty() {
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
+        if rt.is_dirty() {
+            let _ = rt.render(h.now(), { mut v => render_details_view(snap, mut v) })
+            if !rt.flush(mut h) { break }
+        }
+        let ready = rt.poll_host(mut h, wch, h.now() + 50_000_000u64, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            let now_ev = h.now()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), now_ev)
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if rt.route_event(ev) is .Some(_) {
+                    quit = true
+                    break
+                } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                    let ctrl = (mods & terminal.MOD_CTRL) != 0
+                    if code == 119 || code == 87 {
+                        let first_src = match (try std.text.split_once(snap.sources_text, ",")) {
+                            .Ok(p) => p.before.trim()
+                            .Err(_) => snap.sources_text.trim()
+                        }
+                        let _ = launch_watch_stream(first_src, cfg.stream_player, !snap.rex_block.is_empty())
+                        continue
+                    }
+                    if code == terminal.KEY_ESCAPE
+                        || code == terminal.KEY_ENTER
+                        || code == 113
+                        || code == 81
+                        || (ctrl && (code == 99 || code == 67)) {
+                        quit = true
+                        break
+                    }
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}

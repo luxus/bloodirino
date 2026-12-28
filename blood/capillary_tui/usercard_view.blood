@@ -1,0 +1,594 @@
+namespace capillary_tui
+
+/// One timestamped message included in a `UserCardSnapshot`.
+@derive(Eq, Show)
+pub struct UserCardMessage {
+    pub timestamp_ms: u64 = 0
+    pub text: str = ""
+}
+
+/// Snapshot passed to `--usercard-pane <json_path>`.
+@derive(Eq, Show)
+pub struct UserCardSnapshot {
+    pub platform: capillary_caps.Platform = .Twitch
+    pub channel: str = ""
+    pub room_id: str = ""
+    pub login: str = ""
+    pub display_name: str = ""
+    pub chat_color: str = ""
+    pub recent_messages: Vec<str> = []
+    pub messages: Vec<UserCardMessage> = []
+}
+
+/// Progressive render state for `render_usercard_view`.
+@derive(Eq, Show)
+pub struct UserCardViewState {
+    pub profile: Option<capillary_source_twitch.UserCardProfile> = .None
+    pub rel: capillary_source_twitch.UserCardRelation = capillary_source_twitch.UserCardRelation {}
+    pub now_unix_sec: u64 = 0
+    pub has_kitty_avatar: bool = false
+    pub loading_profile: bool = false
+    pub loading_relation: bool = false
+    pub scroll_offset: u64 = 0
+}
+
+/// Encodes a `UserCardSnapshot` as JSON.
+pub fn encode_usercard_json(s: UserCardSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("platform", s.platform.key())
+    w.field_str("channel", s.channel)
+    w.field_str("room_id", s.room_id)
+    w.field_str("login", s.login)
+    w.field_str("display_name", s.display_name)
+    w.field_str("chat_color", s.chat_color)
+    w.key("messages")
+    w.begin_array()
+    for i in 0..s.messages.len() {
+        w.begin_object()
+        w.field_u64("ts", s.messages[i].timestamp_ms)
+        w.field_str("text", s.messages[i].text)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("recent_messages")
+    w.begin_array()
+    for i in 0..s.recent_messages.len() {
+        w.str(s.recent_messages[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `UserCardSnapshot` from JSON (supporting legacy `recent_messages` arrays).
+pub fn decode_usercard_json(text: str) -> UserCardSnapshot {
+    let out = UserCardSnapshot {}
+    let .Ok(v) = try std.json.Value.parse(text) else { return out }
+    if !v.is_object() { return out }
+    if v.get_view("platform") is .Some(x) {
+        out.platform = capillary_caps.parse_platform(x.as_str() ?? "") ?? .Twitch
+    }
+    if v.get_view("channel") is .Some(x) { out.channel = x.as_str() ?? "" }
+    if v.get_view("room_id") is .Some(x) { out.room_id = x.as_str() ?? "" }
+    if v.get_view("login") is .Some(x) { out.login = x.as_str() ?? "" }
+    if v.get_view("display_name") is .Some(x) { out.display_name = x.as_str() ?? "" }
+    if v.get_view("chat_color") is .Some(x) { out.chat_color = x.as_str() ?? "" }
+    if v.get_view("messages") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.is_object() {
+                let ts: u64 = match item.get_view("ts") {
+                    .Some(tv) => tv.as_u64() ?? 0
+                    .None => 0
+                }
+                let mtext = match item.get_view("text") {
+                    .Some(xv) => xv.as_str() ?? ""
+                    .None => ""
+                }
+                out.messages.push(UserCardMessage { timestamp_ms: ts, text: mtext })
+            }
+        }
+    }
+    if v.get_view("recent_messages") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(line) {
+                    out.recent_messages.push(line)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn civil_from_unix_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+priv fn month_short_name(m: u64) -> str {
+    match m {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}
+
+/// Formats a Unix millisecond timestamp as UTC `"Mon DD, YYYY"` (or `"Session"` when `0`).
+pub fn format_epoch_ms_date(ts_ms: u64) -> str {
+    if ts_ms == 0 {
+        return "Session"
+    }
+    let days = (ts_ms / 1000) / 86400
+    let (year, month, day) = civil_from_unix_days(days)
+    "${month_short_name(month)} $day, $year"
+}
+
+priv fn parse_ascii_uint(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    .Some(val)
+}
+
+/// Formats an ISO-8601 date (`"2018-11-15T11:36:16Z"`) as `"Nov 15, 2018 (8y 1m ago)"`.
+pub fn format_iso_date_nice(iso: str, now_unix_sec: u64) -> str {
+    if iso.len() < 10 || iso.byte(4) != 45 || iso.byte(7) != 45 {
+        return iso.clone()
+    }
+    let .Some(year) = parse_ascii_uint(iso[0..4]) else { return iso.clone() }
+    let .Some(month) = parse_ascii_uint(iso[5..7]) else { return iso.clone() }
+    let .Some(day) = parse_ascii_uint(iso[8..10]) else { return iso.clone() }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return iso.clone()
+    }
+    let base = "${month_short_name(month)} $day, $year"
+    if now_unix_sec == 0 {
+        return base
+    }
+    let (ny, nm, nd) = civil_from_unix_days(now_unix_sec / 86400)
+    if ny < year || (ny == year && (nm < month || (nm == month && nd < day))) {
+        return base
+    }
+    let total_months = (ny - year) * 12 + nm - month
+    let adj_months = if nd < day && total_months > 0 { total_months - 1 } else { total_months }
+    let yrs = adj_months / 12
+    let mos = adj_months % 12
+    if yrs > 0 && mos > 0 {
+        "$base (${yrs}y ${mos}m ago)"
+    } else if yrs > 0 {
+        "$base (${yrs}y ago)"
+    } else if mos > 0 {
+        "$base (${mos}m ago)"
+    } else if ny == year && nm == month && nd == day {
+        "$base (today)"
+    } else {
+        let day_diff: u64 = if nd >= day { nd - day } else { (30 - day) + nd }
+        "$base (${day_diff}d ago)"
+    }
+}
+
+/// Formats an unsigned integer with thousands commas (`142800` -> `"142,800"`).
+pub fn format_count_commas(n: u64) -> str {
+    let digits = "$n"
+    let len = digits.len()
+    if len <= 3 {
+        return digits
+    }
+    let out = ""
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        let ch = digits.byte(i)
+        if ch < 128 {
+            std.text.push_byte(mut out, ch)
+        }
+    }
+    out
+}
+
+priv fn parse_accent_color(hex: str, platform: capillary_caps.Platform) -> tui.Color {
+    if capillary_core.parse_hex_color(hex) is .Some(c) {
+        let r: u8 = if c.r < 90 && c.g < 90 && c.b < 90 { 145 } else { c.r }
+        let g: u8 = if c.r < 90 && c.g < 90 && c.b < 90 { 115 } else { c.g }
+        let b: u8 = if c.r < 90 && c.g < 90 && c.b < 90 { 255 } else { c.b }
+        return tui.Color.rgb(r, g, b)
+    }
+    platform_accent_tui_color(platform)
+}
+
+priv fn monogram_char(name: str) -> str {
+    if name.is_empty() {
+        return "?"
+    }
+    let b = name.byte(0)
+    if b >= 97 && b <= 122 {
+        return std.text.from_scalar((b - 32).to_u32())
+    }
+    if b >= 33 && b < 127 {
+        return std.text.from_scalar(b.to_u32())
+    }
+    let dec = std.text.decode_char(name, 0)
+    let out = ""
+    std.text.push_char(mut out, dec.c)
+    out
+}
+
+priv fn make_divider_line(label: str, total_w: u64, wm: ui.tokens.WidthMethod) -> str {
+    let head = "── $label "
+    let hw = display_col_len_with(head, wm)
+    let out = head
+    let fill = if total_w > hw { total_w - hw } else { 4 }
+    let i: u64 = 0
+    while i < fill {
+        out.push("─")
+        i += 1
+    }
+    out
+}
+
+priv fn push_wrapped_msg_rows(
+    mut rows: Vec<(bool, str, str)>,
+    ts_str: str,
+    text: str,
+    body_w: u64,
+    wm: ui.tokens.WidthMethod,
+) {
+    let clean = sanitize_control_chars(text)
+    if clean.is_empty() {
+        rows.push((false, ts_str.clone(), ""))
+        return
+    }
+    let eff_w = if body_w < 12 { 12 } else { body_w }
+    let words = clean.split(" ")
+    let cur = ""
+    let cur_w: u64 = 0
+    let first = true
+    for i in 0..words.len() {
+        let w = words[i]
+        let ww = display_col_len_with(w, wm)
+        if cur.is_empty() {
+            if ww <= eff_w {
+                cur = w.clone()
+                cur_w = ww
+            } else {
+                cur = truncate_chars_with(w, eff_w, wm)
+                cur_w = display_col_len_with(cur, wm)
+            }
+        } else if cur_w + 1 + ww <= eff_w {
+            cur = "$cur $w"
+            cur_w += 1 + ww
+        } else {
+            rows.push((false, if first { ts_str.clone() } else { "      " }, cur))
+            first = false
+            if ww <= eff_w {
+                cur = w.clone()
+                cur_w = ww
+            } else {
+                cur = truncate_chars_with(w, eff_w, wm)
+                cur_w = display_col_len_with(cur, wm)
+            }
+        }
+    }
+    if !cur.is_empty() {
+        rows.push((false, if first { ts_str.clone() } else { "      " }, cur))
+    }
+}
+
+priv fn resolve_snapshot_messages(snap: UserCardSnapshot) -> Vec<UserCardMessage> {
+    if !snap.messages.is_empty() {
+        return snap.messages.clone()
+    }
+    let out: Vec<UserCardMessage> = []
+    for i in 0..snap.recent_messages.len() {
+        out.push(UserCardMessage { timestamp_ms: 0, text: snap.recent_messages[i].clone() })
+    }
+    out
+}
+
+/// Pure renderer for the floating `/user` profile card popup.
+/// Returns the maximum valid `scroll_offset` for the message history list.
+pub fn render_usercard_view(
+    snap: UserCardSnapshot,
+    vst: UserCardViewState,
+    cols: u16,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) -> u64 {
+    let profile_opt = vst.profile
+    let rel = vst.rel
+    let now_unix_sec = vst.now_unix_sec
+    let has_kitty_avatar = vst.has_kitty_avatar
+    let scroll_offset = vst.scroll_offset
+    let bg = tui.Color.rgb(18, 17, 25)
+    let card_bg = tui.Color.rgb(30, 27, 44)
+    let avatar_bg = tui.Color.rgb(24, 21, 36)
+    let hdr_bg = tui.Color.rgb(38, 32, 58)
+    let wm = v.width_method
+    let tag = snap.platform.short_tag()
+
+    let accent = match profile_opt {
+        .Some(p) => parse_accent_color(p.chat_color, snap.platform)
+        .None => parse_accent_color(snap.chat_color, snap.platform)
+    }
+    let display_name = match profile_opt {
+        .Some(p) if !p.display_name.is_empty() => p.display_name.clone()
+        _ => if !snap.display_name.is_empty() { snap.display_name.clone() } else { snap.login.clone() }
+    }
+
+    let root = v.open_col_keyed("usercard_root", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+        gap: 1,
+        padding: tui.Insets { left: 2, right: 2, top: 1, bottom: 1 },
+    })
+
+    let hdr = v.open_row_keyed("usercard_hdr", tui.Box {
+        background: hdr_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("[$tag] Profile — @${snap.login} (${snap.channel})", tui.TextOptions {
+        foreground: tui.Color.rgb(242, 236, 255),
+        background: hdr_bg,
+        bold: true,
+    })
+    v.text("↑↓ scroll · Esc/q close", tui.TextOptions {
+        foreground: tui.Color.rgb(185, 175, 210),
+        background: hdr_bg,
+    })
+    v.end(move hdr)
+
+    let card = v.open_row_keyed("usercard_card", tui.Box {
+        background: card_bg,
+        border: .Rounded,
+        border_color: accent,
+        width: .Fill,
+        height: .Fixed { cells: 6 },
+        gap: 2,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+
+    let av_box = v.open_col_keyed("usercard_avatar", tui.Box {
+        background: avatar_bg,
+        width: .Fixed { cells: 8 },
+        height: .Fixed { cells: 4 },
+        justify: .Center,
+        align: .Center,
+    })
+    if !has_kitty_avatar {
+        v.text(monogram_char(display_name), tui.TextOptions {
+            foreground: accent,
+            background: avatar_bg,
+            bold: true,
+        })
+    }
+    v.end(move av_box)
+
+    let meta_col = v.open_col_keyed("usercard_meta", tui.Box {
+        background: card_bg,
+        width: .Fill,
+        height: .Fixed { cells: 4 },
+    })
+    let meta_w: u64 = if cols.to_u64() > 20 { cols.to_u64() - 18 } else { 20 }
+
+    if profile_opt is .Some(p) {
+        let id_row = v.open_row_keyed("uc_id_row", tui.Box {
+            background: card_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            justify: .SpaceBetween,
+        })
+        v.rich(tui.TextOptions { background: card_bg }) { mut v =>
+            v.span(sanitize_control_chars(display_name), tui.Style { foreground: accent, background: card_bg, bold: true })
+            if !std.text.eq_fold(display_name, p.login) {
+                v.span(" (@${p.login})", tui.Style { foreground: tui.Color.rgb(165, 160, 185), background: card_bg })
+            }
+            if p.is_staff {
+                v.span("  [STAFF]", tui.Style { foreground: tui.Color.rgb(255, 120, 120), background: card_bg, bold: true })
+            }
+            if p.is_partner {
+                v.span("  [PARTNER]", tui.Style { foreground: tui.Color.rgb(190, 130, 255), background: card_bg, bold: true })
+            }
+            if p.is_affiliate {
+                v.span("  [AFFILIATE]", tui.Style { foreground: tui.Color.rgb(115, 200, 255), background: card_bg, bold: true })
+            }
+            if p.is_banned {
+                v.span("  [BANNED]", tui.Style { foreground: tui.Color.rgb(255, 85, 85), background: card_bg, bold: true })
+            }
+        }
+        if !p.id.is_empty() {
+            v.text("ID ${p.id}", tui.TextOptions {
+                foreground: tui.Color.rgb(120, 118, 138),
+                background: card_bg,
+            })
+        }
+        v.end(move id_row)
+
+        let created_nice = format_iso_date_nice(p.created_at, now_unix_sec)
+        v.rich(tui.TextOptions { background: card_bg }) { mut v =>
+            v.span("Followers: ", tui.Style { foreground: tui.Color.rgb(155, 155, 178), background: card_bg })
+            v.span(format_count_commas(p.followers), tui.Style { foreground: tui.Color.rgb(240, 240, 248), background: card_bg, bold: true })
+            if !created_nice.is_empty() {
+                v.span("   ·   Joined ", tui.Style { foreground: tui.Color.rgb(155, 155, 178), background: card_bg })
+                v.span(created_nice, tui.Style { foreground: tui.Color.rgb(225, 225, 238), background: card_bg })
+            }
+        }
+
+        v.rich(tui.TextOptions { background: card_bg }) { mut v =>
+            if vst.loading_relation {
+                v.span("Loading follow & sub info…", tui.Style { foreground: tui.Color.rgb(145, 140, 172), background: card_bg, italic: true })
+            } else {
+                if !rel.followed_at.is_empty() {
+                    let fnice = format_iso_date_nice(rel.followed_at, now_unix_sec)
+                    v.span("♥ Following ${snap.channel} since $fnice", tui.Style { foreground: tui.Color.rgb(255, 130, 165), background: card_bg })
+                } else {
+                    v.span("♥ Follow date: broadcaster/mod only", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
+                }
+                if rel.sub_active {
+                    let tier_tag = if !rel.sub_tier.is_empty() { " · T${rel.sub_tier}" } else { "" }
+                    let type_tag = if rel.sub_type == "prime" {
+                        " · Prime"
+                    } else if rel.sub_type == "gift" {
+                        " · Gift"
+                    } else {
+                        ""
+                    }
+                    v.span("   ★ Subbed ${rel.sub_months} mo$tier_tag$type_tag", tui.Style { foreground: tui.Color.rgb(255, 212, 102), background: card_bg, bold: true })
+                } else if rel.sub_months > 0 {
+                    v.span("   ★ Ex-sub (${rel.sub_months} mo)", tui.Style { foreground: tui.Color.rgb(200, 175, 110), background: card_bg })
+                } else if rel.status_hidden {
+                    v.span("   · Sub status hidden", tui.Style { foreground: tui.Color.rgb(125, 122, 142), background: card_bg, dim: true })
+                }
+            }
+        }
+
+        if !p.bio.is_empty() {
+            v.text(truncate_chars_with(sanitize_control_chars(p.bio), meta_w, wm), tui.TextOptions {
+                foreground: tui.Color.rgb(205, 205, 222),
+                background: card_bg,
+                italic: true,
+            })
+        } else {
+            v.text("No bio set", tui.TextOptions {
+                foreground: tui.Color.rgb(120, 118, 138),
+                background: card_bg,
+                italic: true,
+                dim: true,
+            })
+        }
+    } else if vst.loading_profile {
+        v.rich(tui.TextOptions { background: card_bg }) { mut v =>
+            v.span(sanitize_control_chars(display_name), tui.Style { foreground: accent, background: card_bg, bold: true })
+            if !std.text.eq_fold(display_name, snap.login) {
+                v.span(" (@${snap.login})", tui.Style { foreground: tui.Color.rgb(165, 160, 185), background: card_bg })
+            }
+        }
+        v.text("Loading profile & stats…", tui.TextOptions {
+            foreground: tui.Color.rgb(155, 150, 182),
+            background: card_bg,
+            italic: true,
+        })
+        v.text("Loading follow & sub info…", tui.TextOptions {
+            foreground: tui.Color.rgb(128, 124, 152),
+            background: card_bg,
+            italic: true,
+            dim: true,
+        })
+    } else {
+        v.text("@${snap.login}", tui.TextOptions { foreground: accent, background: card_bg, bold: true })
+        v.text("Profile details unavailable for ${snap.platform.display_name()} (offline or unsupported)", tui.TextOptions {
+            foreground: tui.Color.rgb(155, 155, 175),
+            background: card_bg,
+            italic: true,
+        })
+    }
+    v.end(move meta_col)
+    v.end(move card)
+
+    let msgs = resolve_snapshot_messages(snap)
+    let list_w: u64 = if cols.to_u64() > 6 { cols.to_u64() - 4 } else { 20 }
+    let body_w: u64 = if list_w > 8 { list_w - 6 } else { 12 }
+    let flat: Vec<(bool, str, str)> = []
+    let last_date = ""
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        let date_label = format_epoch_ms_date(m.timestamp_ms)
+        if date_label != last_date {
+            last_date = date_label.clone()
+            flat.push((true, "", make_divider_line(date_label, list_w, wm)))
+        }
+        let ts_prefix = if m.timestamp_ms > 0 { "${format_timestamp_hhmm(m.timestamp_ms)} " } else { "" }
+        push_wrapped_msg_rows(mut flat, ts_prefix, m.text, body_w, wm)
+    }
+
+    let avail_rows: u64 = if rows.to_u64() > 12 { rows.to_u64() - 12 } else { 3 }
+    let total_flat = flat.len()
+    let max_scroll = if total_flat > avail_rows { total_flat - avail_rows } else { 0 }
+    let eff_scroll = if scroll_offset > max_scroll { max_scroll } else { scroll_offset }
+    let end_idx = total_flat - eff_scroll
+    let start_idx = if end_idx > avail_rows { end_idx - avail_rows } else { 0 }
+
+    let msg_hdr = v.open_row_keyed("uc_msg_hdr", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+    })
+    v.text("Messages in ${snap.channel} (${msgs.len()})", tui.TextOptions {
+        foreground: tui.Color.rgb(190, 140, 255),
+        background: bg,
+        bold: true,
+    })
+    if max_scroll > 0 {
+        v.text("lines ${start_idx + 1}–$end_idx of $total_flat", tui.TextOptions {
+            foreground: tui.Color.rgb(130, 128, 150),
+            background: bg,
+        })
+    }
+    v.end(move msg_hdr)
+
+    let msg_box = v.open_col_keyed("uc_msgs", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+    })
+    if flat.is_empty() {
+        v.text("  (no messages in scrollback for this user)", tui.TextOptions {
+            foreground: tui.Color.rgb(135, 135, 152),
+            background: bg,
+            italic: true,
+        })
+    } else {
+        for idx in start_idx..end_idx {
+            let (is_hdr, ts_col, body_col) = flat[idx]
+            if is_hdr {
+                v.text(body_col, tui.TextOptions {
+                    foreground: tui.Color.rgb(140, 128, 178),
+                    background: bg,
+                    bold: true,
+                })
+            } else {
+                v.rich(tui.TextOptions { background: bg }) { mut v =>
+                    if !ts_col.is_empty() {
+                        v.span(ts_col, tui.Style { foreground: tui.Color.rgb(122, 120, 142), background: bg, dim: true })
+                    }
+                    v.span(body_col, tui.Style { foreground: tui.Color.rgb(228, 228, 240), background: bg })
+                }
+            }
+        }
+    }
+    v.end(move msg_box)
+    v.end(move root)
+    max_scroll
+}

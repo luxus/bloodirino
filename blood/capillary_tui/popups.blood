@@ -1,0 +1,682 @@
+namespace capillary_tui
+
+/// One emote row shown inside the floating `/emotes` picker.
+@derive(Eq, Show)
+pub struct EmotePickerItem {
+    pub code: str
+    pub provider: str
+}
+
+/// Snapshot passed to `--emotes-pane <json_path> [target_rex_block]`.
+@derive(Eq, Show)
+pub struct EmotePickerSnapshot {
+    pub channel: str = ""
+    pub filter: str = ""
+    pub emotes: Vec<EmotePickerItem> = []
+}
+
+/// Encodes an `EmotePickerSnapshot` as JSON.
+pub fn encode_emotes_json(s: EmotePickerSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("channel", s.channel)
+    w.field_str("filter", s.filter)
+    w.key("emotes")
+    w.begin_array()
+    for i in 0..s.emotes.len() {
+        w.begin_object()
+        w.field_str("code", s.emotes[i].code)
+        w.field_str("provider", s.emotes[i].provider)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes an `EmotePickerSnapshot` from JSON.
+pub fn decode_emotes_json(text: str) -> EmotePickerSnapshot {
+    let out = EmotePickerSnapshot {}
+    let .Ok(v) = try std.json.Value.parse(text) else { return out }
+    if !v.is_object() { return out }
+    if v.get_view("channel") is .Some(x) { out.channel = x.as_str() ?? "" }
+    if v.get_view("filter") is .Some(x) { out.filter = x.as_str() ?? "" }
+    if v.get_view("emotes") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.is_object() {
+                let code = match item.get_view("code") {
+                    .Some(cx) => cx.as_str() ?? ""
+                    .None => ""
+                }
+                let provider = match item.get_view("provider") {
+                    .Some(px) => px.as_str() ?? ""
+                    .None => ""
+                }
+                if !code.is_empty() {
+                    out.emotes.push(EmotePickerItem { code, provider })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects emote picker items filtered strictly by the active target's `EmoteCaps`.
+pub fn collect_picker_items_for_target(
+    app: capillary_core.AppState,
+    source: capillary_core.ChannelId,
+    emote_caps: capillary_caps.EmoteCaps,
+) -> Vec<EmotePickerItem> {
+    let items: Vec<EmotePickerItem> = []
+    let ccodes = app.emotes.channel_codes(source)
+    for i in 0..ccodes.len() {
+        if app.emotes.lookup_channel(source, ccodes[i]) is .Some(entry) {
+            if emote_caps.supports_provider(entry.provider) {
+                items.push(EmotePickerItem { code: ccodes[i].clone(), provider: "channel" })
+            }
+        }
+    }
+    let gcodes = app.emotes.global_codes()
+    for i in 0..gcodes.len() {
+        if app.emotes.lookup_global(gcodes[i]) is .Some(entry) {
+            if emote_caps.supports_provider(entry.provider) {
+                items.push(EmotePickerItem { code: gcodes[i].clone(), provider: "global" })
+            }
+        }
+    }
+    items
+}
+
+priv fn filter_emote_items(items: [EmotePickerItem], filter: str) -> Vec<EmotePickerItem> {
+    let low = capillary_core.ascii_lower_str(filter.trim())
+    let out: Vec<EmotePickerItem> = []
+    for i in 0..items.len() {
+        if low.is_empty() || capillary_core.ascii_lower_str(items[i].code).contains(low) {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+/// Pure renderer for the floating `/emotes` picker popup.
+pub fn render_emotes_view(
+    channel: str,
+    filter: str,
+    filtered: [EmotePickerItem],
+    selected: u64,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) {
+    let bg = tui.Color.rgb(22, 20, 30)
+    let hdr_bg = tui.Color.rgb(44, 34, 68)
+    let sel_bg = tui.Color.rgb(52, 42, 82)
+    let root = v.open_col_keyed("emotes_root", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 2, right: 2, top: 1, bottom: 1 },
+    })
+    let hdr = v.open_row_keyed("emotes_hdr", tui.Box {
+        background: hdr_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("Emote Picker — $channel (${filtered.len()})", tui.TextOptions {
+        foreground: tui.Color.rgb(240, 232, 255),
+        background: hdr_bg,
+        bold: true,
+    })
+    v.text("Enter:insert  Esc:close", tui.TextOptions {
+        foreground: tui.Color.rgb(185, 175, 210),
+        background: hdr_bg,
+    })
+    v.end(move hdr)
+
+    v.text("Filter: $filter▏", tui.TextOptions {
+        foreground: tui.Color.rgb(255, 224, 130),
+        background: tui.Color.rgb(34, 30, 48),
+        bold: true,
+    })
+
+    let max_rows: u64 = if rows.to_u64() > 6 { rows.to_u64() - 6 } else { 8 }
+    let start: u64 = if selected >= max_rows { selected - max_rows + 1 } else { 0 }
+    let end = if start + max_rows < filtered.len() { start + max_rows } else { filtered.len() }
+    if filtered.is_empty() {
+        v.text("  (no matching emotes for target capabilities)", tui.TextOptions {
+            foreground: tui.Color.rgb(140, 140, 160),
+            background: bg,
+            italic: true,
+        })
+    } else {
+        for i in start..end {
+            let is_sel = i == selected
+            let row_bg = if is_sel { sel_bg } else { bg }
+            let marker = if is_sel { "> " } else { "  " }
+            let rg = v.open_row_keyed("em_$i", tui.Box {
+                background: row_bg,
+                width: .Fill,
+                height: .Fixed { cells: 1 },
+                justify: .SpaceBetween,
+            })
+            v.text("$marker${filtered[i].code}", tui.TextOptions {
+                foreground: tui.Color.rgb(235, 235, 248),
+                background: row_bg,
+                bold: is_sel,
+            })
+            v.text(filtered[i].provider, tui.TextOptions {
+                foreground: tui.Color.rgb(155, 145, 195),
+                background: row_bg,
+            })
+            v.end(move rg)
+        }
+    }
+    v.end(move root)
+}
+
+priv fn insert_emote_into_rex_block(rex_block: str, code: str) needs { std.sys.Process } {
+    if rex_block.is_empty() || code.is_empty() {
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("parts")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", "$code ")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let payload = w.finish()
+    let cmd = std.sys.command("rex")
+    cmd.args = ["block", "call", "-b", rex_block.clone(), "com.superlogical.terminal.input", payload]
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        return
+    }
+}
+
+/// Runs the standalone floating `--emotes-pane <json_path> [target_rex_block]` picker.
+pub fn run_emotes_pane(snapshot_path: str, target_rex_block: str) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let snap = match (try std.sys.Fs.read_regular_bounded_nofollow(snapshot_path, 524288)) {
+        .Ok(bytes) => match (try bytes.to_str()) {
+            .Ok(text) => decode_emotes_json(text)
+            .Err(_) => EmotePickerSnapshot {}
+        }
+        .Err(_) => EmotePickerSnapshot {}
+    }
+    let filter = snap.filter.clone()
+    let selected: u64 = 0
+    let caps = terminal.caps_from_env()
+    let rcfg = tui.RunConfig {}
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let rt = tui.Runtime.new<UiMsg>(
+        if ws.ws_col > 0 { ws.ws_col } else { 70 },
+        if ws.ws_row > 0 { ws.ws_row } else { 22 },
+        ui.tokens.Theme.Dark,
+        caps,
+        rcfg,
+    )
+    rt.set_title("Emotes — ${snap.channel}")
+    rex_focus_self()
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let scratch: [u8; 2048] = [0; 2048]
+    let quit = false
+    while !quit && h.is_tty() {
+        let filtered = filter_emote_items(snap.emotes.view_of(), filter)
+        if selected >= filtered.len() && !filtered.is_empty() {
+            selected = filtered.len() - 1
+        }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
+        if rt.is_dirty() {
+            let cur_rows = rt.rows
+            let _ = rt.render(h.now(), { mut v => render_emotes_view(snap.channel, filter, filtered.view_of(), selected, cur_rows, mut v) })
+            if !rt.flush(mut h) { break }
+        }
+        let ready = rt.poll_host(mut h, wch, h.now() + 50_000_000u64, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), h.now())
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                    let ctrl = (mods & terminal.MOD_CTRL) != 0
+                    if code == terminal.KEY_ESCAPE || (ctrl && (code == 99 || code == 67)) {
+                        quit = true
+                        break
+                    } else if code == terminal.KEY_UP {
+                        if selected > 0 { selected -= 1 }
+                    } else if code == terminal.KEY_DOWN {
+                        if selected + 1 < filtered.len() { selected += 1 }
+                    } else if code == terminal.KEY_BACKSPACE {
+                        if filter.len() > 0 {
+                            let prev = std.text.char_start_before(filter, filter.len())
+                            filter = filter[0..prev].clone()
+                            selected = 0
+                        }
+                    } else if code == terminal.KEY_ENTER {
+                        if selected < filtered.len() {
+                            insert_emote_into_rex_block(target_rex_block, filtered[selected].code)
+                        }
+                        quit = true
+                        break
+                    } else if !ctrl && code >= 32 && code < 127 {
+                        filter = "$filter${std.text.from_scalar(code)}"
+                        selected = 0
+                    }
+                    rt.mark_dirty()
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}
+
+/// Pure renderer for the unified multi-platform `/mentions` popup.
+pub fn render_mentions_view(
+    entries: [capillary_platform.MentionLogEntry],
+    scroll_off: u64,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) {
+    let bg = tui.Color.rgb(22, 20, 30)
+    let hdr_bg = tui.Color.rgb(62, 34, 34)
+    let root = v.open_col_keyed("mentions_root", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 2, right: 2, top: 1, bottom: 1 },
+    })
+    let hdr = v.open_row_keyed("mentions_hdr", tui.Box {
+        background: hdr_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("Unified Mentions (${entries.len()})", tui.TextOptions {
+        foreground: tui.Color.rgb(255, 220, 220),
+        background: hdr_bg,
+        bold: true,
+    })
+    v.text("Up/Dn:scroll  c:clear  Esc/q:close", tui.TextOptions {
+        foreground: tui.Color.rgb(220, 175, 175),
+        background: hdr_bg,
+    })
+    v.end(move hdr)
+
+    let max_rows: u64 = if rows.to_u64() > 4 { rows.to_u64() - 4 } else { 8 }
+    let end = if entries.len() > scroll_off { entries.len() - scroll_off } else { 0 }
+    let start = if end > max_rows { end - max_rows } else { 0 }
+    if entries.is_empty() {
+        v.text("  (no mentions logged yet)", tui.TextOptions {
+            foreground: tui.Color.rgb(140, 140, 160),
+            background: bg,
+            italic: true,
+        })
+    } else {
+        for i in start..end {
+            let e = entries[i]
+            let ts = format_timestamp_hhmm(e.timestamp_ms)
+            let ptag = e.platform.short_tag()
+            let pcol = platform_accent_tui_color(e.platform)
+            v.rich(tui.TextOptions { background: bg }) { mut v =>
+                v.span("$ts ", tui.Style { foreground: tui.Color.rgb(130, 130, 148), background: bg, dim: true })
+                v.span("[$ptag] ", tui.Style { foreground: pcol, background: bg, bold: true })
+                v.span("[${e.channel}] ${e.author}: ${sanitize_control_chars(e.text)}", tui.Style { foreground: tui.Color.rgb(235, 225, 225), background: bg })
+            }
+        }
+    }
+    v.end(move root)
+}
+
+/// Runs the standalone floating `--mentions-pane` TUI (auto-refreshes every 1s).
+pub fn run_mentions_pane() -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let entries = capillary_platform.read_mention_log()
+    let scroll_off: u64 = 0
+    let caps = terminal.caps_from_env()
+    let rcfg = tui.RunConfig {}
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let rt = tui.Runtime.new<UiMsg>(
+        if ws.ws_col > 0 { ws.ws_col } else { 90 },
+        if ws.ws_row > 0 { ws.ws_row } else { 24 },
+        ui.tokens.Theme.Dark,
+        caps,
+        rcfg,
+    )
+    rt.set_title("Capillary Mentions")
+    rex_focus_self()
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let scratch: [u8; 2048] = [0; 2048]
+    let last_refresh = h.now()
+    let quit = false
+    while !quit && h.is_tty() {
+        let now = h.now()
+        if now >= last_refresh + 1_000_000_000u64 {
+            last_refresh = now
+            entries = capillary_platform.read_mention_log()
+            rt.mark_dirty()
+        }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
+        if rt.is_dirty() {
+            let cur_rows = rt.rows
+            let _ = rt.render(now, { mut v => render_mentions_view(entries.view_of(), scroll_off, cur_rows, mut v) })
+            if !rt.flush(mut h) { break }
+        }
+        let ready = rt.poll_host(mut h, wch, now + 100_000_000u64, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), h.now())
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                    let ctrl = (mods & terminal.MOD_CTRL) != 0
+                    if code == terminal.KEY_ESCAPE || code == 113 || code == 81 || (ctrl && (code == 99 || code == 67)) {
+                        quit = true
+                        break
+                    } else if code == terminal.KEY_UP {
+                        scroll_off += 1
+                    } else if code == terminal.KEY_DOWN {
+                        scroll_off = if scroll_off > 0 { scroll_off - 1 } else { 0 }
+                    } else if code == terminal.KEY_PAGE_UP {
+                        scroll_off += 5
+                    } else if code == terminal.KEY_PAGE_DOWN {
+                        scroll_off = if scroll_off > 5 { scroll_off - 5 } else { 0 }
+                    } else if code == 99 || code == 67 {
+                        capillary_platform.clear_mention_log()
+                        entries = []
+                        scroll_off = 0
+                    }
+                    rt.mark_dirty()
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}
+
+/// One open Capillary block row displayed inside the `--hud-pane` overview.
+@derive(Eq, Show)
+pub struct HudBlockItem {
+    pub block_id: str
+    pub session_label: str
+    pub label: str
+    pub state: str
+    pub message: str
+    pub has_mention: bool
+    pub size_text: str
+}
+
+priv fn fetch_hud_items() -> Vec<HudBlockItem> needs { std.sys.Process } {
+    let out: Vec<HudBlockItem> = []
+    let s_cmd = std.sys.command("rex")
+    s_cmd.args = ["session", "list", "--json"]
+    let s_res: Option<std.sys.Output> = try std.sys.Process.run(s_cmd)
+    let .Some(so) = s_res else { return out }
+    let .Ok(sv) = try std.json.Value.parse(so.stdout) else { return out }
+    let .Some(sarr) = sv.get_view("sessions") else {
+        return out
+    }
+    if !sarr.is_array() {
+        return out
+    }
+    for si in 0..sarr.len() {
+        let .Some(sitem) = sarr.at_view(si) else { continue }
+        let sid = match sitem.get_view("session_id") {
+            .Some(x) => x.as_str() ?? ""
+            .None => ""
+        }
+        let slabel = match sitem.get_view("label") {
+            .Some(x) => x.as_str() ?? sid.clone()
+            .None => sid.clone()
+        }
+        if sid.is_empty() { continue }
+        let cmd = std.sys.command("rex")
+        cmd.args = ["do", "-s", sid, "capillary_status", "--json"]
+        let b_res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        let .Some(bo) = b_res else { continue }
+        let .Ok(bv) = try std.json.Value.parse(bo.stdout) else { continue }
+        if !bv.is_array() { continue }
+        for bi in 0..bv.len() {
+            let .Some(b) = bv.at_view(bi) else { continue }
+            let block_id = match b.get_view("block_id") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let label = match b.get_view("label") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let state = match b.get_view("state") { .Some(x) => x.as_str() ?? "open", .None => "open" }
+            let message = match b.get_view("message") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let has_mention = match b.get_view("has_mention") { .Some(x) => x.as_bool() ?? false, .None => false }
+            let cols = match b.get_view("columns") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+            let rows = match b.get_view("rows") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+            if !block_id.is_empty() {
+                out.push(HudBlockItem {
+                    block_id,
+                    session_label: slabel.clone(),
+                    label,
+                    state,
+                    message,
+                    has_mention,
+                    size_text: "${cols}x${rows}",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Pure renderer for the `--hud-pane` channel overview HUD.
+pub fn render_hud_view(items: [HudBlockItem], selected: u64, mut v: tui.View<UiMsg>) {
+    let bg = tui.Color.rgb(22, 20, 30)
+    let hdr_bg = tui.Color.rgb(44, 34, 68)
+    let sel_bg = tui.Color.rgb(52, 42, 82)
+    let root = v.open_col_keyed("hud_root", tui.Box {
+        background: bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 2, right: 2, top: 1, bottom: 1 },
+    })
+    let hdr = v.open_row_keyed("hud_hdr", tui.Box {
+        background: hdr_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("Capillary Channel Overview (${items.len()})", tui.TextOptions {
+        foreground: tui.Color.rgb(240, 232, 255),
+        background: hdr_bg,
+        bold: true,
+    })
+    v.text("Enter:focus  r:refresh  Esc/q:close", tui.TextOptions {
+        foreground: tui.Color.rgb(185, 175, 210),
+        background: hdr_bg,
+    })
+    v.end(move hdr)
+
+    if items.is_empty() {
+        v.text("  (no open Capillary blocks found)", tui.TextOptions {
+            foreground: tui.Color.rgb(140, 140, 160),
+            background: bg,
+            italic: true,
+        })
+    } else {
+        for i in 0..items.len() {
+            let it = items[i]
+            let is_sel = i == selected
+            let row_bg = if is_sel { sel_bg } else { bg }
+            let marker = if is_sel { "> " } else { "  " }
+            let badge = if it.has_mention { "[MENTION] " } else { "" }
+            let fg = if it.has_mention { tui.Color.rgb(255, 130, 130) } else { tui.Color.rgb(235, 235, 248) }
+            let rg = v.open_row_keyed("hud_$i", tui.Box {
+                background: row_bg,
+                width: .Fill,
+                height: .Fixed { cells: 1 },
+                justify: .SpaceBetween,
+            })
+            v.text("$marker$badge[${it.session_label}] ${it.label} — ${sanitize_control_chars(it.message)}", tui.TextOptions {
+                foreground: fg,
+                background: row_bg,
+                bold: is_sel || it.has_mention,
+            })
+            v.text("${it.state} ${it.size_text}", tui.TextOptions {
+                foreground: tui.Color.rgb(155, 145, 195),
+                background: row_bg,
+            })
+            v.end(move rg)
+        }
+    }
+    v.end(move root)
+}
+
+/// Runs the standalone floating `--hud-pane` overview HUD powered by `rex.block`.
+pub fn run_hud_pane() -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Process } {
+    let items = fetch_hud_items()
+    let selected: u64 = 0
+    let caps = terminal.caps_from_env()
+    let rcfg = tui.RunConfig {}
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let rt = tui.Runtime.new<UiMsg>(
+        if ws.ws_col > 0 { ws.ws_col } else { 96 },
+        if ws.ws_row > 0 { ws.ws_row } else { 22 },
+        ui.tokens.Theme.Dark,
+        caps,
+        rcfg,
+    )
+    rt.set_title("Capillary Overview")
+    rex_focus_self()
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let scratch: [u8; 2048] = [0; 2048]
+    let quit = false
+    while !quit && h.is_tty() {
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { break }
+        if rt.is_dirty() {
+            let _ = rt.render(h.now(), { mut v => render_hud_view(items.view_of(), selected, mut v) })
+            if !rt.flush(mut h) { break }
+        }
+        let ready = rt.poll_host(mut h, wch, h.now() + 50_000_000u64, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), h.now())
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                    let ctrl = (mods & terminal.MOD_CTRL) != 0
+                    if code == terminal.KEY_ESCAPE || code == 113 || code == 81 || (ctrl && (code == 99 || code == 67)) {
+                        quit = true
+                        break
+                    } else if code == terminal.KEY_UP {
+                        if selected > 0 { selected -= 1 }
+                    } else if code == terminal.KEY_DOWN {
+                        if selected + 1 < items.len() { selected += 1 }
+                    } else if code == 114 || code == 82 {
+                        items = fetch_hud_items()
+                        selected = 0
+                    } else if code == terminal.KEY_ENTER {
+                        if selected < items.len() {
+                            let fcmd = std.sys.command("rex")
+                            fcmd.args = ["focus", items[selected].block_id.clone()]
+                            let res: Option<std.sys.Output> = try std.sys.Process.run(fcmd)
+                            if res.is_none() {
+                                quit = true
+                                break
+                            }
+                        }
+                        quit = true
+                        break
+                    }
+                    rt.mark_dirty()
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}
+
+priv fn write_popup_file(path: str, content: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = capillary_platform.cache_dir()
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) {
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Launches the floating `/emotes [filter]` popup inside Rex, filtered by active target `EmoteCaps`.
+pub fn open_emotes_popup(
+    app: capillary_core.AppState,
+    filter: str,
+    rex_block: str,
+    exe_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if rex_block.is_empty() { return }
+    let (src, ecaps) = active_target_source_and_emote_caps(app)
+    let items = collect_picker_items_for_target(app, src, ecaps)
+    let label = src.short_label()
+    let snap = EmotePickerSnapshot { channel: label.clone(), filter: filter.clone(), emotes: items }
+    let snap_path = std.path.join(capillary_platform.cache_dir(), "emotes_picker.json")
+    write_popup_file(snap_path, encode_emotes_json(snap))
+    let cmd: Vec<str> = [exe_path.clone(), "--emotes-pane", snap_path, rex_block.clone()]
+    let bounds: [str; 4] = ["0.20", "0.14", "0.60", "0.72"]
+    let _ = rex_open_floating_layer(rex_block, "Emotes — $label", cmd.view_of(), bounds)
+}
+
+/// Launches the floating unified `/mentions` popup inside Rex.
+pub fn open_mentions_popup(rex_block: str, exe_path: str) needs { std.sys.Process } {
+    if rex_block.is_empty() { return }
+    let cmd: Vec<str> = [exe_path.clone(), "--mentions-pane"]
+    let bounds: [str; 4] = ["0.14", "0.12", "0.72", "0.76"]
+    let _ = rex_open_floating_layer(rex_block, "Capillary Mentions", cmd.view_of(), bounds)
+}

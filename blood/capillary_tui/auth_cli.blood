@@ -1,0 +1,315 @@
+namespace capillary_tui
+
+priv const PAGES_AUTH_URL: str = "https://luxus.github.io/capillary/"
+
+priv fn save_creds_to_store(creds: capillary_core.AuthCredentials) -> Result<str, str>
+    needs { std.sys.Env, capillary_platform.PrivateFsSys } {
+    let store = match (try capillary_platform.load_auth_store()) {
+        .Ok(s) => s
+        .Err(_) => capillary_core.AuthStore.new()
+    }
+    store.set(creds)
+    if (try capillary_platform.save_auth_store(store)) is .Err(err) {
+        return .Err("$err")
+    }
+    .Ok(capillary_platform.auth_path())
+}
+
+priv fn percent_encode_simple(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+            || b == 46
+            || b == 126
+        if b < 128 && safe {
+            std.text.push_byte(mut out, b)
+        } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out = "$out%${hex[hi..hi + 1]}${hex[lo..lo + 1]}"
+        }
+    }
+    out
+}
+
+priv fn run_non_twitch_auth(cli: CliArgs) -> u8
+    needs { std.sys.Env, std.sys.Stdio, capillary_platform.PrivateFsSys } {
+    let platform = cli.auth_platform
+    let pname = platform.display_name()
+    let pkey = platform.key()
+    let token = cli.auth_token ?? ""
+    let api_key = cli.auth_api_key ?? ""
+    if token.is_empty() && api_key.is_empty() {
+        let hint = match platform {
+            .Kick => """
+            capillary auth --platform kick — Kick.com credential setup
+
+            Usage:
+              capillary auth --platform kick --token <OAUTH_BEARER_TOKEN>
+
+            Env override:
+              CAPILLARY_KICK_TOKEN
+            """
+            .YouTube => """
+            capillary auth --platform youtube — YouTube Live credential setup
+
+            Usage:
+              capillary auth --platform youtube --token <OAUTH_TOKEN> [--api-key <DATA_API_KEY>]
+              capillary auth --platform youtube --api-key <DATA_API_KEY>
+
+            Env overrides:
+              CAPILLARY_YOUTUBE_TOKEN, CAPILLARY_YOUTUBE_API_KEY
+            """
+            .X => """
+            capillary auth --platform x — X Live broadcast credential setup
+
+            Usage:
+              capillary auth --platform x --token <BEARER_OR_SESSION_TOKEN>
+
+            Env overrides:
+              CAPILLARY_X_TOKEN, CAPILLARY_X_CHAT_ENDPOINT
+            """
+            .Twitch => ""
+        }
+        let ok = write_stdout(hint)
+        return if ok { 0 } else { 1 }
+    }
+    let creds = capillary_core.AuthCredentials {
+        platform,
+        login: pkey.clone(),
+        user_id: "",
+        access_token: token.clone(),
+        scopes: [],
+        api_key: api_key.clone(),
+        client_id: (cli.auth_client_id ?? "").clone(),
+    }
+    match save_creds_to_store(creds) {
+        .Ok(path) => {
+            let ok = write_stdout("Saved $pname credentials privately (0600) to $path\n")
+            if ok { 0 } else { 1 }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("capillary auth ($pkey): failed to save credentials: $err")
+            1
+        }
+    }
+}
+
+priv fn validate_and_save_twitch_token(tok: str) -> u8
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, capillary_platform.PrivateFsSys } {
+    let creds = match (try capillary_source_twitch.validate_token_live(tok)) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("capillary auth: token validation failed: $err")
+            return 1
+        }
+    }
+    let login = creds.login.clone()
+    let uid = creds.user_id.clone()
+    match save_creds_to_store(creds) {
+        .Ok(path) => {
+            let ok = write_stdout("Authenticated Twitch as @$login (id=$uid).\nSaved privately (0600) to $path\n")
+            if ok { 0 } else { 1 }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("capillary auth: failed to save credentials: $err")
+            1
+        }
+    }
+}
+
+/// Runs `capillary auth` across all supported platforms (`twitch|kick|youtube|x`).
+pub fn run_auth_cli(
+    cli: CliArgs,
+    cfg: capillary_core.AppConfig,
+    in_rex: bool,
+) -> u8
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, capillary_platform.PrivateFsSys } {
+    if cli.auth_platform != .Twitch {
+        return run_non_twitch_auth(cli)
+    }
+
+    if cli.auth_token is .Some(tok) {
+        return validate_and_save_twitch_token(tok)
+    }
+
+    let client_id = match cli.auth_client_id {
+        .Some(cid) => cid.clone()
+        .None => cfg.twitch_client_id.clone()
+    }
+
+    if cli.auth_web {
+        let base_url = if !client_id.is_empty() {
+            "$PAGES_AUTH_URL?client_id=${percent_encode_simple(client_id)}"
+        } else {
+            PAGES_AUTH_URL
+        }
+        let listener_opt: Option<std.os.Fd> = match (try std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 },
+            std.sys.ListenOptions {},
+        )) {
+            .Ok(lfd) => .Some(lfd)
+            .Err(_) => .None
+        }
+        match move listener_opt {
+            .Some(lfd) => {
+                let port_opt: Option<u16> = (try std.sys.Net.local_port(lfd)).ok()
+                if port_opt is .Some(port) {
+                    let sep = if base_url.contains("?") { "&" } else { "?" }
+                    let url = "$base_url${sep}state=local:$port"
+                    let _ = write_stdout("Opening Twitch OAuth helper:\n  $url\nWaiting for callback on http://127.0.0.1:$port/callback ...\n")
+                    let _ = open_browser_url(url, in_rex)
+                    let req_res: Result<str, str> = accept_local_auth_callback(lfd)
+                    std.sys.Net.close_quiet(move lfd)
+                    match req_res {
+                        .Ok(tok) => return validate_and_save_twitch_token(tok)
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("capillary auth: $err")
+                            std.sys.Stdio.eprintln("You can also copy the token from $PAGES_AUTH_URL and run: capillary auth --token <TOKEN>")
+                            return 1
+                        }
+                    }
+                } else {
+                    std.sys.Net.close_quiet(move lfd)
+                }
+            }
+            .None => {}
+        }
+        let _ = write_stdout("Opening Twitch OAuth helper:\n  $base_url\nCopy the token and run:\n  capillary auth --token <OAUTH_TOKEN>\n")
+        let _ = open_browser_url(base_url, in_rex)
+        return 0
+    }
+
+    if cli.auth_device {
+        if client_id.is_empty() {
+            std.sys.Stdio.eprintln("capillary auth --device requires --client-id ID or CAPILLARY_TWITCH_CLIENT_ID")
+            return 2
+        }
+        let resp = match (try capillary_source_twitch.start_device_flow_live(client_id)) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.sys.Stdio.eprintln("capillary auth: device flow failed: $err")
+                return 1
+            }
+        }
+        let _ = write_stdout("Open: ${resp.verification_uri}\nEnter code: ${resp.user_code}\nWaiting for authorization...\n")
+        let wait_ms = if resp.interval > 0 { resp.interval * 1000 } else { 5000 }
+        let deadline_ms = (std.sys.Clock.now() / 1000000) + (resp.expires_in * 1000)
+        loop {
+            if (try std.tasks.sleep(std.time.millis(wait_ms.to_i64()))) is .Err(_) {
+                return 1
+            }
+            if (std.sys.Clock.now() / 1000000) >= deadline_ms {
+                std.sys.Stdio.eprintln("capillary auth: device code expired")
+                return 1
+            }
+            match (try capillary_source_twitch.poll_device_token_live(client_id, resp.device_code)) {
+                .Ok(.Pending) => {}
+                .Ok(.SlowDown) => {
+                    wait_ms += 5000
+                }
+                .Ok(.Expired) => {
+                    std.sys.Stdio.eprintln("capillary auth: device code expired")
+                    return 1
+                }
+                .Ok(.Denied) => {
+                    std.sys.Stdio.eprintln("capillary auth: authorization denied")
+                    return 1
+                }
+                .Ok(.Authorized { access_token, .. }) => {
+                    return validate_and_save_twitch_token(access_token)
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("capillary auth: poll failed: $err")
+                    return 1
+                }
+            }
+        }
+    }
+
+    let hint = if !client_id.is_empty() {
+        let url = capillary_source_twitch.build_implicit_auth_url(client_id, "http://localhost:3000")
+        "\nImplicit OAuth URL:\n  $url\n"
+    } else {
+        ""
+    }
+    let msg = """
+    capillary auth — Multi-platform credential setup
+
+    Options:
+      capillary auth --platform twitch [--web | --token <TOKEN> | --device] [--client-id <ID>]
+      capillary auth --platform kick --token <OAUTH_TOKEN>
+      capillary auth --platform youtube [--token <OAUTH_TOKEN>] [--api-key <KEY>]
+      capillary auth --platform x --token <BEARER_OR_SESSION_TOKEN>
+
+    GitHub Pages helper (Twitch):
+      $PAGES_AUTH_URL
+
+    Env overrides:
+      CAPILLARY_TWITCH_TOKEN, CAPILLARY_TWITCH_CLIENT_ID, CAPILLARY_KICK_TOKEN,
+      CAPILLARY_YOUTUBE_TOKEN, CAPILLARY_YOUTUBE_API_KEY, CAPILLARY_X_TOKEN,
+      CAPILLARY_CHANNELS, CAPILLARY_FEEDS
+    """
+    let ok = write_stdout("$msg$hint")
+    if ok { 0 } else { 1 }
+}
+
+priv fn accept_local_auth_callback(lfd: std.os.Fd) -> Result<str, str> needs { std.sys.Net } {
+    loop {
+        let cfd = match (try std.sys.Net.accept(lfd)) {
+            .Ok(f) => f
+            .Err(_) => return .Err("failed accepting local callback connection"),
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        if (try std.sys.Net.recv_upto(cfd, mut buf, 4096)) is .Err(_) {
+            std.sys.Net.close_quiet(move cfd)
+            return .Err("failed reading local callback request")
+        }
+        let req = (try buf.to_str()).ok() ?? ""
+        let first_line = if try { std.text.split_once(req, "\r\n")? } is .Ok(p) { p.before } else { req }
+
+        if first_line.starts_with("OPTIONS ") {
+            let preflight = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: https://luxus.github.io\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            if (try std.sys.Net.send(cfd, std.bytes.of_str(preflight).view_of())) is .Err(_) {
+                std.sys.Net.close_quiet(move cfd)
+                return .Err("failed sending CORS preflight response")
+            }
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+
+        let token = ""
+        if try { std.text.split_once(req, "\r\n\r\n")? } is .Ok(parts) {
+            let body = parts.after.trim()
+            if !body.is_empty() {
+                if body.starts_with("token=") {
+                    token = body[6..body.len()].trim()
+                } else {
+                    token = body
+                }
+            }
+        }
+        let resp_body = if !token.is_empty() {
+            "OK — token received by capillary. You can close this tab."
+        } else {
+            "Missing token in request body."
+        }
+        let status = if !token.is_empty() { "200 OK" } else { "400 Bad Request" }
+        let resp = "HTTP/1.1 $status\r\nAccess-Control-Allow-Origin: https://luxus.github.io\r\nContent-Type: text/plain\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\n\r\n$resp_body"
+        if (try std.sys.Net.send(cfd, std.bytes.of_str(resp).view_of())) is .Err(_) {
+            std.sys.Net.close_quiet(move cfd)
+            return .Err("failed sending local callback response")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        if !token.is_empty() {
+            return .Ok(token)
+        }
+        return .Err("callback received empty token")
+    }
+}
