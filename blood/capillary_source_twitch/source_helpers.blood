@@ -1,0 +1,336 @@
+namespace capillary_source_twitch
+
+/// Validates a Twitch OAuth token using live HTTPS (`http.DnsLookup` + `http.Client.Live`).
+pub fn validate_token_live(
+    token: str,
+) -> capillary_core.AuthCredentials
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { capillary_media.NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        validate_token(token)?
+    }
+}
+
+/// Starts Twitch OAuth Device Code Flow using live HTTPS.
+pub fn start_device_flow_live(
+    client_id: str,
+) -> DeviceCodeResponse
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { capillary_media.NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        start_device_flow(client_id)?
+    }
+}
+
+/// Polls Twitch's OAuth Device Code token endpoint once using live HTTPS.
+pub fn poll_device_token_live(
+    client_id: str,
+    device_code: str,
+) -> DevicePollResult
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { capillary_media.NetError } {
+    provide { http.DnsLookup, http.Client.Live } {
+        poll_device_token(client_id, device_code)?
+    }
+}
+
+priv fn load_all_channel_emotes(room_id: str) -> (Vec<capillary_core.EmoteEntry>, u64, u64, u64) needs { http.Client } {
+    let all: Vec<capillary_core.EmoteEntry> = []
+    let ffz_n: u64 = 0
+    let bttv_n: u64 = 0
+    let stv_n: u64 = 0
+    if (try capillary_media.fetch_ffz_channel_emotes(room_id)) is .Ok(ems) {
+        ffz_n = ems.len()
+        for i in 0..ems.len() {
+            all.push(ems[i].clone())
+        }
+    }
+    if (try capillary_media.fetch_bttv_channel_emotes(room_id)) is .Ok(ems) {
+        bttv_n = ems.len()
+        for i in 0..ems.len() {
+            all.push(ems[i].clone())
+        }
+    }
+    if (try capillary_media.fetch_channel_emotes(room_id)) is .Ok(ems) {
+        stv_n = ems.len()
+        for i in 0..ems.len() {
+            all.push(ems[i].clone())
+        }
+    }
+    (all, stv_n, bttv_n, ffz_n)
+}
+
+/// Fetches channel emotes from 7TV, BTTV, and FFZ for `room_id` using live HTTPS.
+pub fn fetch_all_channel_emotes_live(
+    room_id: str,
+) -> (Vec<capillary_core.EmoteEntry>, u64, u64, u64)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        load_all_channel_emotes(room_id)
+    }
+}
+
+priv fn twitch_source_id(channel: str) -> capillary_core.ChannelId {
+    capillary_core.ChannelId { platform: .Twitch, channel: channel.clone() }
+}
+
+priv fn emit_event(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, move ev: capillary_core.EngineEvent) {
+    let _ = evt_tx.try_send(move ev)
+}
+
+priv fn emit_caps(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, authenticated: bool) {
+    emit_event(evt_tx, .SourceCapsRegistered { caps: twitch_caps(authenticated) })
+}
+
+priv fn emit_notice(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, channel: Option<str>, move text: str) {
+    let source: Option<capillary_core.ChannelId> = match channel {
+        .Some(ch) => .Some(twitch_source_id(ch))
+        .None => .None
+    }
+    emit_event(evt_tx, .SystemNotice { source, text })
+}
+
+priv fn connect_twitch_irc(
+    nick: str,
+    token: Option<str>,
+    channels: [str],
+    mut joined_on_conn: Set<str>,
+) -> Result<TwitchIrcTls, capillary_media.NetError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    joined_on_conn.clear()
+    let irc_res: Result<TwitchIrcTls, capillary_media.NetError> = try {
+        TwitchIrcTls.connect_twitch(nick, token, 10000)?
+    }
+    let irc = match move irc_res {
+        .Ok(w) => w
+        .Err(err) => return .Err(err)
+    }
+    for i in 0..channels.len() {
+        let ch = capillary_core.normalize_channel(channels[i])
+        if ch.is_empty() {
+            continue
+        }
+        if (try irc.join(ch)) is .Err(err) {
+            irc.close()
+            return .Err(err)
+        }
+        let _ = joined_on_conn.insert(ch)
+    }
+    .Ok(irc)
+}
+
+priv fn close_irc_opt(move irc_opt: Option<TwitchIrcTls>)
+    needs { std.sys.Net, std.sys.Poll } {
+    match move irc_opt {
+        .Some(irc) => irc.close()
+        .None => {}
+    }
+}
+
+/// Returns true when a Twitch IRC `NOTICE` indicates an expired or invalid OAuth token.
+pub fn is_irc_auth_failure_notice(text: str) -> bool {
+    text.contains("Login authentication failed")
+        || text.contains("Improperly formatted auth")
+        || text.contains("Login unsuccessful")
+}
+
+@derive(Copy)
+priv enum IrcLineAction {
+    Continue
+    Reconnect
+    AuthFailed
+}
+
+priv fn handle_irc_line(
+    line: str,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    mut irc: TwitchIrcTls,
+) -> IrcLineAction needs { std.sys.Net } {
+    let .Some(cmd) = parse_irc_command(line) else {
+        return .Continue
+    }
+    match cmd {
+        .Welcome { nick } => {
+            emit_notice(evt_tx, .None, "Twitch IRC ready (welcome as $nick)")
+            .Continue
+        }
+        .Ping { payload } => {
+            if (try irc.send_pong(payload)).is_err() { .Reconnect } else { .Continue }
+        }
+        .Reconnect => .Reconnect
+        .Join { channel, .. } => {
+            emit_event(evt_tx, .ChannelJoined { source: twitch_source_id(channel) })
+            .Continue
+        }
+        .RoomState { channel, room_id, .. } => {
+            if room_id is .Some(rid) && !rid.is_empty() {
+                emit_event(evt_tx, .ChannelRoomId {
+                    source: twitch_source_id(channel),
+                    room_id: rid.clone(),
+                })
+            }
+            .Continue
+        }
+        .UserState { channel, display_name, color, badges } => {
+            emit_event(evt_tx, .UserStateUpdated {
+                source: twitch_source_id(channel),
+                display_name: display_name.clone(),
+                color,
+                badges: badges.clone(),
+            })
+            .Continue
+        }
+        .Notice { channel, text, .. } => {
+            let target: Option<str> = if channel.is_empty() { .None } else { .Some(channel.clone()) }
+            emit_notice(evt_tx, target, text.clone())
+            if is_irc_auth_failure_notice(text) { .AuthFailed } else { .Continue }
+        }
+        .PrivMsg { .. } | .UserNotice { .. } => {
+            if irc_command_to_chat_message(move cmd) is .Some(msg) {
+                emit_event(evt_tx, .MessageReceived(msg))
+            }
+            .Continue
+        }
+        _ => .Continue
+    }
+}
+
+priv fn wall_unix_sec() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1000000000).to_u64() } else { 0 }
+}
+
+priv fn resolve_twitch_client_id() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Env.var_non_empty("CAPILLARY_TWITCH_CLIENT_ID") ?? (
+        match (try capillary_platform.load_config()) {
+            .Ok(c) => c.twitch_client_id
+            .Err(_) => ""
+        }
+    )
+}
+
+priv fn fetch_channel_metadata(
+    channel: str,
+    recent_limit: u64,
+    mut fetched_history: Set<str>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client } {
+    if recent_limit > 0 && !fetched_history.contains(channel) {
+        let _ = fetched_history.insert(channel.clone())
+        if (try fetch_recent_messages(channel, recent_limit)) is .Ok(hist) && !hist.is_empty() {
+            emit_event(evt_tx, .RecentMessagesLoaded {
+                source: twitch_source_id(channel),
+                messages: move hist,
+            })
+        }
+    }
+    if (try fetch_stream_status(channel)) is .Ok(st) {
+        emit_event(evt_tx, .StreamStatusUpdated {
+            source: twitch_source_id(channel),
+            status: st,
+        })
+    }
+    if (try fetch_pinned_message(channel)) is .Ok(pin) {
+        emit_event(evt_tx, .PinnedMessageUpdated {
+            source: twitch_source_id(channel),
+            pinned: pin,
+        })
+    }
+}
+
+priv fn handle_mod_ban(
+    auth: Option<capillary_core.AuthCredentials>,
+    channel: str,
+    room_id: str,
+    target_login: str,
+    duration_s: Option<u64>,
+    reason: str,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let ch = channel.clone()
+    let .Some(creds) = auth else {
+        emit_notice(evt_tx, .Some(ch), "Login required for moderation commands.")
+        return
+    }
+    let cid = resolve_twitch_client_id()
+    if cid.is_empty() {
+        emit_notice(evt_tx, .Some(ch), "Missing twitch_client_id (set in config.json or CAPILLARY_TWITCH_CLIENT_ID).")
+        return
+    }
+    if creds.user_id.is_empty() {
+        emit_notice(evt_tx, .Some(ch), "Missing moderator user_id; re-login with /login.")
+        return
+    }
+    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+    let hscope = HelixModScope { broadcaster_id: room_id.clone(), moderator_id: creds.user_id.clone() }
+    match (try helix_lookup_user_id(hauth, target_login)) {
+        .Ok(target_id) => {
+            match (try helix_ban_or_timeout(hauth, hscope, target_id, duration_s, reason)) {
+                .Ok(_) => {
+                    let label = match duration_s {
+                        .Some(d) => "Timed out @$target_login (${d}s)"
+                        .None => "Banned @$target_login"
+                    }
+                    emit_notice(evt_tx, .Some(ch), label)
+                }
+                .Err(err) => emit_notice(evt_tx, .Some(ch), "Moderation failed: $err")
+            }
+        }
+        .Err(err) => emit_notice(evt_tx, .Some(ch), "User lookup failed: $err")
+    }
+}
+
+priv fn handle_mod_unban(
+    auth: Option<capillary_core.AuthCredentials>,
+    channel: str,
+    room_id: str,
+    target_login: str,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let ch = channel.clone()
+    let .Some(creds) = auth else {
+        emit_notice(evt_tx, .Some(ch), "Login required for /unban.")
+        return
+    }
+    let cid = resolve_twitch_client_id()
+    if cid.is_empty() {
+        emit_notice(evt_tx, .Some(ch), "Missing twitch_client_id (set in config.json or CAPILLARY_TWITCH_CLIENT_ID).")
+        return
+    }
+    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+    let hscope = HelixModScope { broadcaster_id: room_id.clone(), moderator_id: creds.user_id.clone() }
+    match (try helix_lookup_user_id(hauth, target_login)) {
+        .Ok(target_id) => {
+            match (try helix_unban(hauth, hscope, target_id)) {
+                .Ok(_) => emit_notice(evt_tx, .Some(ch), "Unbanned @$target_login")
+                .Err(err) => emit_notice(evt_tx, .Some(ch), "Unban failed: $err")
+            }
+        }
+        .Err(err) => emit_notice(evt_tx, .Some(ch), "User lookup failed: $err")
+    }
+}
+
+priv fn handle_mod_delete(
+    auth: Option<capillary_core.AuthCredentials>,
+    channel: str,
+    room_id: str,
+    msg_id: str,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let ch = channel.clone()
+    let .Some(creds) = auth else {
+        emit_notice(evt_tx, .Some(ch), "Login required for /delete.")
+        return
+    }
+    let cid = resolve_twitch_client_id()
+    if cid.is_empty() {
+        emit_notice(evt_tx, .Some(ch), "Missing twitch_client_id (set in config.json or CAPILLARY_TWITCH_CLIENT_ID).")
+        return
+    }
+    let hauth = HelixAuth { client_id: cid, token: creds.access_token.clone() }
+    let hscope = HelixModScope { broadcaster_id: room_id.clone(), moderator_id: creds.user_id.clone() }
+    match (try helix_delete_message(hauth, hscope, msg_id)) {
+        .Ok(_) => emit_notice(evt_tx, .Some(ch), "Deleted message $msg_id")
+        .Err(err) => emit_notice(evt_tx, .Some(ch), "Delete failed: $err")
+    }
+}
