@@ -257,7 +257,13 @@ priv fn poll_one_channel(
             }
         }
     }
-    match (try poll_yt_data_api(st.channel_key, st.live_chat_id, st.page_token, api_key, bearer_opt)) {
+    match (try poll_yt_data_api(YtPollRequest {
+        channel_key: st.channel_key.clone(),
+        live_chat_id: st.live_chat_id.clone(),
+        page_token: st.page_token.clone(),
+        api_key: api_key.clone(),
+        bearer_opt: bearer_opt.clone(),
+    })) {
         .Ok(page) => {
             if !page.next_token.is_empty() {
                 st.page_token = page.next_token.clone()

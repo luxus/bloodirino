@@ -126,36 +126,39 @@ pub fn fetch_yt_video_live_info(
     }
 }
 
+/// Request parameters for polling YouTube Data API v3 `/liveChat/messages`.
+pub struct YtPollRequest {
+    pub channel_key: str
+    pub live_chat_id: str
+    pub page_token: str = ""
+    pub api_key: str = ""
+    pub bearer_opt: Option<str> = .None
+}
+
 /// Polls YouTube Data API v3 `/liveChat/messages` for one page of messages and deletions.
-pub fn poll_yt_data_api(
-    channel_key: str
-    live_chat_id: str
-    page_token: str
-    api_key: str
-    bearer_opt: Option<str>
-) -> YtPollPage needs { http.Client } fails { YtError } {
-    if live_chat_id.is_empty() {
+pub fn poll_yt_data_api(req: YtPollRequest) -> YtPollPage needs { http.Client } fails { YtError } {
+    if req.live_chat_id.is_empty() {
         fail .InvalidInput("live_chat_id is required")
     }
-    let has_bearer = match bearer_opt {
+    let has_bearer = match req.bearer_opt {
         .Some(t) => !t.is_empty()
         .None => false
     }
-    if api_key.is_empty() && !has_bearer {
+    if req.api_key.is_empty() && !has_bearer {
         fail .Unauthorized("YouTube Data API poll requires an API key or OAuth bearer token")
     }
-    let enc_chat = percent_encode_query(live_chat_id)
+    let enc_chat = percent_encode_query(req.live_chat_id)
     let url = "https://www.googleapis.com/youtube/v3/liveChat/messages?liveChatId=$enc_chat&part=snippet,authorDetails&maxResults=200"
-    if !page_token.is_empty() {
-        let enc_tok = percent_encode_query(page_token)
+    if !req.page_token.is_empty() {
+        let enc_tok = percent_encode_query(req.page_token)
         url = "$url&pageToken=$enc_tok"
     }
-    if !api_key.is_empty() {
-        let enc_key = percent_encode_query(api_key)
+    if !req.api_key.is_empty() {
+        let enc_key = percent_encode_query(req.api_key)
         url = "$url&key=$enc_key"
     }
     let opts = http.RequestOptions {
-        headers: auth_headers(bearer_opt, false),
+        headers: auth_headers(req.bearer_opt, false),
         max_response_bytes: .Some(MAX_YT_JSON_BYTES),
     }
     let resp = try {
@@ -165,7 +168,7 @@ pub fn poll_yt_data_api(
     }
     check_http_status(resp.status, "youtube liveChat poll")?
     let body = response_body_utf8(resp, "youtube liveChat poll")?
-    parse_yt_data_api_messages(channel_key, body)
+    parse_yt_data_api_messages(req.channel_key, body)
 }
 
 /// Sends a chat message via YouTube Data API v3 `POST /liveChat/messages`.

@@ -1,11 +1,5 @@
 Workspace {
     members: [
-        "bloodirino_core",
-        "bloodirino_platform",
-        "bloodirino_kitty",
-        "bloodirino_net",
-        "bloodirino_tui",
-        "bloodirino_tool",
         "capillary_caps",
         "capillary_core",
         "capillary_platform",
@@ -16,7 +10,10 @@ Workspace {
         "capillary_source_youtube",
         "capillary_source_x",
         "capillary_hub",
+        "capillary_tui",
+        "capillary_headless",
         "capillary_wasm",
+        "capillary_tool",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
