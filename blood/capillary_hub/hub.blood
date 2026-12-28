@@ -1,0 +1,605 @@
+namespace capillary_hub
+
+priv const HUB_IDLE_SLEEP_MS: i64 = 15
+
+/// Non-blocking channel handle bridging any frontend (TUI, headless, overlay) to the hub worker.
+pub linear struct HubHandle {
+    pub cmd_tx: std.sync.Sink<capillary_core.EngineCmd>
+    pub evt_rx: std.sync.Channel<capillary_core.EngineEvent>
+}
+
+/// Connected handle and worker-side endpoints for launching or testing `run_hub_worker`.
+pub linear struct HubWorkerPair {
+    pub handle: HubHandle
+    pub cmd_rx: std.sync.Channel<capillary_core.EngineCmd>
+    pub evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+}
+
+/// Startup configuration passed to `run_hub_worker`.
+pub struct HubInitConfig {
+    pub auth_store: capillary_core.AuthStore = capillary_core.AuthStore {}
+    pub initial_sources: Vec<capillary_core.ChannelId> = []
+    pub platform_configs: Vec<capillary_core.PlatformConfig> = []
+    pub recent_messages_limit: u64 = 50
+}
+
+/// Creates a connected frontend/worker channel pair for the multi-source hub.
+pub fn create_hub_pair() -> HubWorkerPair {
+    let cmd_ch = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+    let evt_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let cmd_tx = cmd_ch.sink()
+    let evt_tx = evt_ch.sink()
+    HubWorkerPair {
+        handle: HubHandle { cmd_tx, evt_rx: evt_ch },
+        cmd_rx: cmd_ch,
+        evt_tx,
+    }
+}
+
+/// Enqueues a command to the hub worker without blocking the caller.
+pub fn send_cmd(h: HubHandle, move cmd: capillary_core.EngineCmd) -> bool {
+    h.cmd_tx.try_send(move cmd).is_ok()
+}
+
+/// Non-blockingly drains all queued `EngineEvent` values into `out`.
+pub fn poll_events(h: HubHandle, mut out: Vec<capillary_core.EngineEvent>) -> u64 {
+    h.evt_rx.drain(mut out)
+}
+
+/// Requests hub shutdown, closes both endpoints, and releases linear channel handles.
+pub fn shutdown_hub(move h: HubHandle) {
+    let _ = h.cmd_tx.try_send(.Shutdown)
+    h.cmd_tx.close()
+    h.evt_rx.close()
+    match h {
+        HubHandle { cmd_tx, evt_rx } => {
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Channel.release(move evt_rx)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AuthFlags {
+    twitch: bool = false
+    kick: bool = false
+    youtube: bool = false
+    x: bool = false
+}
+
+priv fn AuthFlags.get(a: AuthFlags, p: capillary_caps.Platform) -> bool {
+    match p {
+        .Twitch => a.twitch
+        .Kick => a.kick
+        .YouTube => a.youtube
+        .X => a.x
+    }
+}
+
+priv fn AuthFlags.set(mut a: AuthFlags, p: capillary_caps.Platform, val: bool) {
+    match p {
+        .Twitch => {
+            a.twitch = val
+        }
+        .Kick => {
+            a.kick = val
+        }
+        .YouTube => {
+            a.youtube = val
+        }
+        .X => {
+            a.x = val
+        }
+    }
+}
+
+priv fn find_platform_config(
+    configs: [capillary_core.PlatformConfig],
+    platform: capillary_caps.Platform,
+) -> Option<capillary_core.PlatformConfig> {
+    for i in 0..configs.len() {
+        if configs[i].platform == platform {
+            return .Some(configs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_platform_enabled(
+    configs: [capillary_core.PlatformConfig],
+    platform: capillary_caps.Platform,
+) -> bool {
+    match find_platform_config(configs, platform) {
+        .Some(cfg) => cfg.enabled
+        .None => true
+    }
+}
+
+priv fn collect_channels_for(
+    sources: [capillary_core.ChannelId],
+    platform: capillary_caps.Platform,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..sources.len() {
+        if sources[i].platform == platform && !sources[i].channel.is_empty() {
+            out.push(sources[i].channel.clone())
+        }
+    }
+    out
+}
+
+priv fn youtube_api_key(init_cfg: HubInitConfig) -> str {
+    if find_platform_config(init_cfg.platform_configs.view_of(), .YouTube) is .Some(cfg) {
+        if !cfg.api_key.is_empty() {
+            return cfg.api_key
+        }
+    }
+    if init_cfg.auth_store.get(.YouTube) is .Some(creds) {
+        return creds.api_key
+    }
+    ""
+}
+
+priv fn x_chat_endpoint(init_cfg: HubInitConfig) -> str {
+    if find_platform_config(init_cfg.platform_configs.view_of(), .X) is .Some(cfg) {
+        return cfg.endpoint
+    }
+    ""
+}
+
+priv fn emit_initial_caps(
+    registry: SourceRegistry,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) {
+    let all = registry.all_caps()
+    for i in 0..all.len() {
+        let _ = evt_tx.try_send(.SourceCapsRegistered { caps: all[i] })
+    }
+}
+
+priv fn emit_blocked_notice(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    cmd: capillary_core.EngineCmd,
+    move reason: str,
+) {
+    let source: Option<capillary_core.ChannelId> = match cmd {
+        .SendMessage { source, .. } => .Some(source.clone())
+        .SendReply { source, .. } => .Some(source.clone())
+        .ModBan { source, .. } => .Some(source.clone())
+        .ModUnban { source, .. } => .Some(source.clone())
+        .ModDeleteMsg { source, .. } => .Some(source.clone())
+        .RefreshStreamStatus { source } => .Some(source.clone())
+        _ => .None
+    }
+    let _ = evt_tx.try_send(.SystemNotice { source, text: reason })
+}
+
+priv fn cmd_source_channel(cmd: capillary_core.EngineCmd) -> Option<capillary_core.ChannelId> {
+    match cmd {
+        .JoinChannel { source } => .Some(source.clone())
+        .PartChannel { source } => .Some(source.clone())
+        .SendMessage { source, .. } => .Some(source.clone())
+        .SendReply { source, .. } => .Some(source.clone())
+        .LoadChannelEmotes { source, .. } => .Some(source.clone())
+        .RefreshStreamStatus { source } => .Some(source.clone())
+        .ModBan { source, .. } => .Some(source.clone())
+        .ModUnban { source, .. } => .Some(source.clone())
+        .ModDeleteMsg { source, .. } => .Some(source.clone())
+        _ => .None
+    }
+}
+
+priv fn should_spawn_for_cmd(cmd: capillary_core.EngineCmd) -> bool {
+    match cmd {
+        .Connect { .. }
+        | .JoinChannel { .. }
+        | .StartDeviceLogin { .. }
+        | .LoginWithToken { .. }
+        | .Logout { .. }
+        | .SendMessage { .. }
+        | .SendReply { .. }
+        | .RefreshStreamStatus { .. }
+        | .ModBan { .. }
+        | .ModUnban { .. }
+        | .ModDeleteMsg { .. } => true
+        _ => false
+    }
+}
+
+priv fn forward_child_events(
+    child_evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    mut buf: Vec<capillary_core.EngineEvent>,
+    mut registry: SourceRegistry,
+    mut auth_flags: AuthFlags,
+) -> u64 {
+    buf.clear()
+    let count = child_evt_rx.drain(mut buf)
+    for i in 0..count {
+        let ev = buf[i].clone()
+        match ev {
+            .SourceCapsRegistered { caps } => {
+                registry.update(caps)
+            }
+            .AuthUpdated(.Authenticated { platform, .. }) => {
+                auth_flags.set(platform, true)
+            }
+            .AuthUpdated(.Anonymous { platform, .. }) => {
+                auth_flags.set(platform, false)
+            }
+            _ => {}
+        }
+        let _ = evt_tx.try_send(move ev)
+    }
+    count
+}
+
+priv fn wait_until_activated(
+    wake_rx: std.sync.Channel<bool>,
+) -> bool {
+    match (try wake_rx.recv()) {
+        .Ok(should_start) => should_start
+        .Err(_) => false
+    }
+}
+
+priv fn run_lazy_twitch(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    wake_rx: std.sync.Channel<bool>,
+    init_auth: Option<capillary_core.AuthCredentials>,
+    init_channels: Vec<str>,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if !wait_until_activated(wake_rx) {
+        return
+    }
+    capillary_source_twitch.run_twitch_source(cmd_rx, evt_tx, init_auth, init_channels)
+}
+
+priv fn run_lazy_kick(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    wake_rx: std.sync.Channel<bool>,
+    init_auth: Option<capillary_core.AuthCredentials>,
+    init_channels: Vec<str>,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if !wait_until_activated(wake_rx) {
+        return
+    }
+    capillary_source_kick.run_kick_source(cmd_rx, evt_tx, init_auth, init_channels)
+}
+
+priv fn run_lazy_youtube(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    wake_rx: std.sync.Channel<bool>,
+    init_auth: Option<capillary_core.AuthCredentials>,
+    init_channels: Vec<str>,
+    api_key: str,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if !wait_until_activated(wake_rx) {
+        return
+    }
+    capillary_source_youtube.run_youtube_source(cmd_rx, evt_tx, init_auth, init_channels, api_key)
+}
+
+priv fn run_lazy_x(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    wake_rx: std.sync.Channel<bool>,
+    init_auth: Option<capillary_core.AuthCredentials>,
+    init_channels: Vec<str>,
+    chat_endpoint: str,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if !wait_until_activated(wake_rx) {
+        return
+    }
+    capillary_source_x.run_x_source(cmd_rx, evt_tx, init_auth, init_channels, chat_endpoint)
+}
+
+/// Runs the UI-agnostic multi-source hub worker orchestrating Twitch, Kick, YouTube, and X
+/// source workers alongside shared emote caching, Kick 7TV loading, and debounced sound alerts.
+pub fn run_hub_worker(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    init_cfg: HubInitConfig,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let registry = SourceRegistry.new()
+        let auth_flags = AuthFlags {
+            twitch: init_cfg.auth_store.get(.Twitch).is_some(),
+            kick: init_cfg.auth_store.get(.Kick).is_some(),
+            youtube: init_cfg.auth_store.get(.YouTube).is_some(),
+            x: init_cfg.auth_store.get(.X).is_some(),
+        }
+        emit_initial_caps(registry, evt_tx)
+
+        let child_evt_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+        let child_evt_tx = child_evt_ch.sink()
+        let emote_cache = EmoteMemCache.new(EMOTE_CACHE_MAX_ENTRIES)
+        let has_played_mention = false
+        let last_mention_ms: u64 = 0
+        let has_played_live = false
+        let last_live_ms: u64 = 0
+
+        let twitch_chans = collect_channels_for(init_cfg.initial_sources.view_of(), .Twitch)
+        let kick_chans = collect_channels_for(init_cfg.initial_sources.view_of(), .Kick)
+        let youtube_chans = collect_channels_for(init_cfg.initial_sources.view_of(), .YouTube)
+        let x_chans = collect_channels_for(init_cfg.initial_sources.view_of(), .X)
+
+        let twitch_enabled = is_platform_enabled(init_cfg.platform_configs.view_of(), .Twitch)
+        let kick_enabled = is_platform_enabled(init_cfg.platform_configs.view_of(), .Kick)
+        let youtube_enabled = is_platform_enabled(init_cfg.platform_configs.view_of(), .YouTube)
+        let x_enabled = is_platform_enabled(init_cfg.platform_configs.view_of(), .X)
+
+        let tw_init_auth = init_cfg.auth_store.get(.Twitch)
+        let kc_init_auth = init_cfg.auth_store.get(.Kick)
+        let yt_init_auth = init_cfg.auth_store.get(.YouTube)
+        let x_init_auth = init_cfg.auth_store.get(.X)
+        let yt_api_key = youtube_api_key(init_cfg)
+        let x_endpoint = x_chat_endpoint(init_cfg)
+
+        let cmds: Vec<capillary_core.EngineCmd> = Vec.with_capacity(16)
+        let child_evts: Vec<capillary_core.EngineEvent> = Vec.with_capacity(64)
+
+        let tw_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+        let kc_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+        let yt_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+        let x_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+
+        let tw_tx = tw_rx.sink()
+        let kc_tx = kc_rx.sink()
+        let yt_tx = yt_rx.sink()
+        let x_tx = x_rx.sink()
+
+        let tw_wake_rx = std.sync.Channel.unbounded<bool>()
+        let kc_wake_rx = std.sync.Channel.unbounded<bool>()
+        let yt_wake_rx = std.sync.Channel.unbounded<bool>()
+        let x_wake_rx = std.sync.Channel.unbounded<bool>()
+
+        let tw_wake_tx = tw_wake_rx.sink()
+        let kc_wake_tx = kc_wake_rx.sink()
+        let yt_wake_tx = yt_wake_rx.sink()
+        let x_wake_tx = x_wake_rx.sink()
+
+        let tw_evt_tx = child_evt_tx.share()
+        let kc_evt_tx = child_evt_tx.share()
+        let yt_evt_tx = child_evt_tx.share()
+        let x_evt_tx = child_evt_tx.share()
+
+        let tw_active = false
+        let kc_active = false
+        let yt_active = false
+        let x_active = false
+
+        if twitch_enabled && !twitch_chans.is_empty() {
+            tw_active = true
+            let _ = tw_wake_tx.try_send(true)
+        }
+        if kick_enabled && !kick_chans.is_empty() {
+            kc_active = true
+            let _ = kc_wake_tx.try_send(true)
+        }
+        if youtube_enabled && !youtube_chans.is_empty() {
+            yt_active = true
+            let _ = yt_wake_tx.try_send(true)
+        }
+        if x_enabled && !x_chans.is_empty() {
+            x_active = true
+            let _ = x_wake_tx.try_send(true)
+        }
+
+        scope {
+            let tw_task = fork {
+                run_lazy_twitch(tw_rx, tw_evt_tx, tw_wake_rx, tw_init_auth, twitch_chans)
+            }
+            let kc_task = fork {
+                run_lazy_kick(kc_rx, kc_evt_tx, kc_wake_rx, kc_init_auth, kick_chans)
+            }
+            let yt_task = fork {
+                run_lazy_youtube(yt_rx, yt_evt_tx, yt_wake_rx, yt_init_auth, youtube_chans, yt_api_key)
+            }
+            let x_task = fork {
+                run_lazy_x(x_rx, x_evt_tx, x_wake_rx, x_init_auth, x_chans, x_endpoint)
+            }
+
+            let running = true
+            while running {
+                let forwarded = forward_child_events(
+                    child_evt_ch,
+                    evt_tx,
+                    mut child_evts,
+                    mut registry,
+                    mut auth_flags,
+                )
+
+                cmds.clear()
+                let drained = cmd_rx.drain(mut cmds)
+                for i in 0..drained {
+                    let cmd = cmds[i].clone()
+                    match command_target_platform(cmd) {
+                        .None => {
+                            match move cmd {
+                                .FetchEmoteImage { emote } => {
+                                    handle_fetch_emote_image(mut emote_cache, emote, evt_tx)
+                                }
+                                .PlayMentionSound => {
+                                    let now_ms = std.sys.Clock.now() / 1000000
+                                    if should_play_debounced(now_ms, has_played_mention, last_mention_ms, MENTION_SOUND_DEBOUNCE_MS) {
+                                        has_played_mention = true
+                                        last_mention_ms = now_ms
+                                        if (try capillary_platform.ensure_mention_wav_cached()) is .Ok(path) {
+                                            try_play_wav(path)
+                                        }
+                                    }
+                                }
+                                .PlayLiveSound => {
+                                    let now_ms = std.sys.Clock.now() / 1000000
+                                    if should_play_debounced(now_ms, has_played_live, last_live_ms, LIVE_SOUND_DEBOUNCE_MS) {
+                                        has_played_live = true
+                                        last_live_ms = now_ms
+                                        if (try capillary_platform.ensure_live_wav_cached()) is .Ok(path) {
+                                            try_play_wav(path)
+                                        }
+                                    }
+                                }
+                                .Shutdown => {
+                                    running = false
+                                }
+                                _ => {}
+                            }
+                        }
+                        .Some(platform) => {
+                            let is_authed = auth_flags.get(platform)
+                            let caps = registry.caps_for(platform)
+                            if check_cmd_allowed(caps, is_authed, cmd) is .Some(reason) {
+                                emit_blocked_notice(evt_tx, cmd, reason)
+                                continue
+                            }
+
+                            if cmd is .LoadChannelEmotes { source, room_id } {
+                                if platform == .Kick {
+                                    handle_kick_channel_emotes(source, room_id, caps, evt_tx)
+                                    continue
+                                }
+                            }
+
+                            let enabled = match platform {
+                                .Twitch => twitch_enabled
+                                .Kick => kick_enabled
+                                .YouTube => youtube_enabled
+                                .X => x_enabled
+                            }
+                            if !enabled {
+                                let _ = evt_tx.try_send(.SystemNotice {
+                                    source: cmd_source_channel(cmd),
+                                    text: "${platform.display_name()} source is disabled in configuration",
+                                })
+                                continue
+                            }
+
+                            let may_spawn = should_spawn_for_cmd(cmd)
+                            match platform {
+                                .Twitch => {
+                                    if !tw_active && may_spawn {
+                                        tw_active = true
+                                        let _ = tw_wake_tx.try_send(true)
+                                    }
+                                    if tw_active {
+                                        let _ = tw_tx.try_send(move cmd)
+                                    }
+                                }
+                                .Kick => {
+                                    if !kc_active && may_spawn {
+                                        kc_active = true
+                                        let _ = kc_wake_tx.try_send(true)
+                                    }
+                                    if kc_active {
+                                        let _ = kc_tx.try_send(move cmd)
+                                    }
+                                }
+                                .YouTube => {
+                                    if !yt_active && may_spawn {
+                                        yt_active = true
+                                        let _ = yt_wake_tx.try_send(true)
+                                    }
+                                    if yt_active {
+                                        let _ = yt_tx.try_send(move cmd)
+                                    }
+                                }
+                                .X => {
+                                    if !x_active && may_spawn {
+                                        x_active = true
+                                        let _ = x_wake_tx.try_send(true)
+                                    }
+                                    if x_active {
+                                        let _ = x_tx.try_send(move cmd)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if running && forwarded == 0 && drained == 0 {
+                    if (try std.tasks.sleep(std.time.millis(HUB_IDLE_SLEEP_MS))) is .Err(_) {
+                        running = false
+                    }
+                }
+            }
+
+            if !tw_active {
+                let _ = tw_wake_tx.try_send(false)
+            }
+            if !kc_active {
+                let _ = kc_wake_tx.try_send(false)
+            }
+            if !yt_active {
+                let _ = yt_wake_tx.try_send(false)
+            }
+            if !x_active {
+                let _ = x_wake_tx.try_send(false)
+            }
+            let _ = tw_tx.try_send(.Shutdown)
+            let _ = kc_tx.try_send(.Shutdown)
+            let _ = yt_tx.try_send(.Shutdown)
+            let _ = x_tx.try_send(.Shutdown)
+
+            tw_wake_tx.close()
+            kc_wake_tx.close()
+            yt_wake_tx.close()
+            x_wake_tx.close()
+            tw_tx.close()
+            kc_tx.close()
+            yt_tx.close()
+            x_tx.close()
+
+            tw_task.join_ok()
+            kc_task.join_ok()
+            yt_task.join_ok()
+            x_task.join_ok()
+        }
+
+        tw_rx.close()
+        kc_rx.close()
+        yt_rx.close()
+        x_rx.close()
+        tw_wake_rx.close()
+        kc_wake_rx.close()
+        yt_wake_rx.close()
+        x_wake_rx.close()
+
+        std.sync.Sink.release(move tw_tx)
+        std.sync.Sink.release(move kc_tx)
+        std.sync.Sink.release(move yt_tx)
+        std.sync.Sink.release(move x_tx)
+        std.sync.Sink.release(move tw_wake_tx)
+        std.sync.Sink.release(move kc_wake_tx)
+        std.sync.Sink.release(move yt_wake_tx)
+        std.sync.Sink.release(move x_wake_tx)
+        std.sync.Channel.release(move tw_rx)
+        std.sync.Channel.release(move kc_rx)
+        std.sync.Channel.release(move yt_rx)
+        std.sync.Channel.release(move x_rx)
+        std.sync.Channel.release(move tw_wake_rx)
+        std.sync.Channel.release(move kc_wake_rx)
+        std.sync.Channel.release(move yt_wake_rx)
+        std.sync.Channel.release(move x_wake_rx)
+        std.sync.Sink.release(move tw_evt_tx)
+        std.sync.Sink.release(move kc_evt_tx)
+        std.sync.Sink.release(move yt_evt_tx)
+        std.sync.Sink.release(move x_evt_tx)
+
+        let _ = forward_child_events(
+            child_evt_ch,
+            evt_tx,
+            mut child_evts,
+            mut registry,
+            mut auth_flags,
+        )
+        child_evt_tx.close()
+        child_evt_ch.close()
+        std.sync.Sink.release(move child_evt_tx)
+        std.sync.Channel.release(move child_evt_ch)
+    }
+}

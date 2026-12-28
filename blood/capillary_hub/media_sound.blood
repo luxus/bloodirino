@@ -1,0 +1,177 @@
+namespace capillary_hub
+
+/// Maximum number of decoded emotes cached in memory inside the hub.
+pub const EMOTE_CACHE_MAX_ENTRIES: u64 = 512
+
+/// Minimum interval between mention chime playbacks in milliseconds.
+pub const MENTION_SOUND_DEBOUNCE_MS: u64 = 1500
+
+/// Minimum interval between stream-live chime playbacks in milliseconds.
+pub const LIVE_SOUND_DEBOUNCE_MS: u64 = 5000
+
+/// Bounded in-memory LRU cache for decoded emote images shared across frontends.
+pub struct EmoteMemCache {
+    priv entries: Map<str, capillary_core.DecodedEmote>
+    priv order: Vec<str>
+    priv max_entries: u64
+}
+
+/// Creates an empty bounded emote cache with capacity `max_entries`.
+pub fn EmoteMemCache.new(max_entries: u64) -> EmoteMemCache {
+    EmoteMemCache {
+        entries: Map.new(),
+        order: [],
+        max_entries,
+    }
+}
+
+/// Returns the number of cached emote entries.
+pub fn EmoteMemCache.len(cache: EmoteMemCache) -> u64 {
+    cache.entries.len()
+}
+
+priv fn provider_key(p: capillary_caps.EmoteProvider) -> str {
+    match p {
+        .SevenTvGlobal | .SevenTvChannel => "7tv"
+        .BttvGlobal | .BttvChannel => "bttv"
+        .FfzGlobal | .FfzChannel => "ffz"
+        .Twitch => "tw"
+        .TwitchBadge => "twb"
+        .TwitchAvatar => "twa"
+        .Kick => "kc"
+        .KickBadge => "kcb"
+        .YouTube => "yt"
+        .YouTubeBadge => "ytb"
+        .XBadge => "xb"
+    }
+}
+
+/// Computes a collision-free cache key pairing provider family and emote ID.
+pub fn emote_cache_key(emote: capillary_core.EmoteEntry) -> str {
+    "${provider_key(emote.provider)}:${emote.id}"
+}
+
+priv fn touch_key(mut order: Vec<str>, key: str) {
+    let next: Vec<str> = Vec.with_capacity(order.len() + 1)
+    for i in 0..order.len() {
+        if order[i] != key {
+            next.push(order[i].clone())
+        }
+    }
+    next.push(key.clone())
+    order = next
+}
+
+/// Looks up a decoded emote by `key`, promoting it to most-recently-used on hit.
+pub fn EmoteMemCache.get(mut cache: EmoteMemCache, key: str) -> Option<capillary_core.DecodedEmote> {
+    let .Some(decoded) = cache.entries.lookup(key) else {
+        return .None
+    }
+    touch_key(mut cache.order, key)
+    .Some(decoded)
+}
+
+/// Inserts a decoded emote under `key`, evicting the least-recently-used entry when full.
+pub fn EmoteMemCache.insert(mut cache: EmoteMemCache, key: str, decoded: capillary_core.DecodedEmote) {
+    if cache.max_entries == 0 {
+        return
+    }
+    if cache.entries.contains(key) {
+        cache.entries.insert(key.clone(), decoded.clone())
+        touch_key(mut cache.order, key)
+        return
+    }
+    while cache.entries.len() >= cache.max_entries && !cache.order.is_empty() {
+        let oldest = cache.order[0].clone()
+        let trimmed: Vec<str> = Vec.with_capacity(cache.order.len())
+        for i in 1..cache.order.len() {
+            trimmed.push(cache.order[i].clone())
+        }
+        cache.order = trimmed
+        let _ = cache.entries.remove(oldest)
+    }
+    cache.entries.insert(key.clone(), decoded.clone())
+    cache.order.push(key.clone())
+}
+
+/// Returns `true` when a debounced sound alert is allowed to play at `now_ms`.
+pub fn should_play_debounced(now_ms: u64, has_played: bool, last_ms: u64, debounce_ms: u64) -> bool {
+    if !has_played {
+        return true
+    }
+    if now_ms < last_ms {
+        return true
+    }
+    now_ms - last_ms >= debounce_ms
+}
+
+/// Attempts to play `wav_path` using the first available system audio player.
+pub fn try_play_wav(wav_path: str) needs { std.sys.Process } {
+    let players: [str; 4] = ["pw-play", "paplay", "aplay", "afplay"]
+    for i in 0..players.len() {
+        let cmd = std.sys.command(players[i])
+        cmd.args = [wav_path.clone()]
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res.is_some() {
+            return
+        }
+    }
+}
+
+/// Handles shared `FetchEmoteImage` commands via the bounded LRU cache and `capillary_media`.
+pub fn handle_fetch_emote_image(
+    mut cache: EmoteMemCache,
+    emote: capillary_core.EmoteEntry,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let key = emote_cache_key(emote)
+    if cache.get(key) is .Some(hit) {
+        let _ = evt_tx.try_send(.EmoteImageReady(hit))
+        return
+    }
+    match (try capillary_media.fetch_emote_image(emote)) {
+        .Ok(decoded) => {
+            cache.insert(key, decoded.clone())
+            let _ = evt_tx.try_send(.EmoteImageReady(decoded))
+        }
+        .Err(err) => {
+            let _ = evt_tx.try_send(.EmoteImageFailed {
+                id: emote.id.clone(),
+                error: "$err",
+            })
+        }
+    }
+}
+
+/// Fetches 7TV channel emotes for a Kick numeric user ID when enabled by capabilities.
+pub fn handle_kick_channel_emotes(
+    source: capillary_core.ChannelId,
+    room_id: str,
+    caps: capillary_caps.SourceCaps,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) needs { http.Client } {
+    if room_id.is_empty() || !caps.emotes.has(capillary_caps.EMOTE_SEVENTV) {
+        return
+    }
+    match (try capillary_media.fetch_kick_channel_emotes(room_id)) {
+        .Ok(ems) => {
+            let count = ems.len()
+            if count > 0 {
+                let _ = evt_tx.try_send(.ChannelEmotesLoaded {
+                    source: source.clone(),
+                    emotes: ems,
+                })
+            }
+            let _ = evt_tx.try_send(.SystemNotice {
+                source: .Some(source.clone()),
+                text: "Kick 7TV channel emotes: $count",
+            })
+        }
+        .Err(err) => {
+            let _ = evt_tx.try_send(.SystemNotice {
+                source: .Some(source.clone()),
+                text: "Kick 7TV emote fetch failed: $err",
+            })
+        }
+    }
+}
