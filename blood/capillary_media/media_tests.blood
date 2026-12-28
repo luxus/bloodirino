@@ -1,0 +1,509 @@
+namespace capillary_media
+
+priv fn sample_global_json() -> str {
+    """
+{
+  "id": "global",
+  "emotes": [
+    {
+      "id": "60ae958e229664e8667aea38",
+      "name": "KappaZW",
+      "flags": 1,
+      "data": {
+        "listed": true,
+        "animated": true,
+        "host": {
+          "url": "//cdn.7tv.app/emote/60ae958e229664e8667aea38",
+          "files": [
+            { "name": "1x.webp", "width": 32, "height": 32, "frame_count": 4, "format": "WEBP" },
+            { "name": "2x.png", "width": 64, "height": 64, "frame_count": 1, "format": "PNG" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "hidden01",
+      "name": "UnlistedEmote",
+      "flags": 0,
+      "data": {
+        "listed": false,
+        "host": {
+          "url": "//cdn.7tv.app/emote/hidden01",
+          "files": [
+            { "name": "1x.png", "width": 32, "height": 32, "format": "PNG" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "evil01",
+      "name": "BadHost",
+      "flags": 0,
+      "data": {
+        "listed": true,
+        "host": {
+          "url": "//evil.example/emote/evil01",
+          "files": [
+            { "name": "1x.png", "width": 32, "height": 32, "format": "PNG" }
+          ]
+        }
+      }
+    }
+  ]
+}
+"""
+}
+
+priv fn sample_user_json() -> str {
+    """
+{
+  "id": "12345",
+  "emote_set": {
+    "id": "set1",
+    "emotes": [
+      {
+        "id": "chan01",
+        "name": "POGGERS",
+        "flags": 0,
+        "data": {
+          "listed": true,
+          "animated": false,
+          "host": {
+            "url": "//cdn.7tv.app/emote/chan01",
+            "files": [
+              { "name": "1x.webp", "width": 32, "height": 32, "frame_count": 1, "format": "WEBP" },
+              { "name": "2x.webp", "width": 64, "height": 64, "frame_count": 1, "format": "WEBP" }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
+"""
+}
+
+test "seventv global, twitch channel, and kick channel fetch via http stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v3/emote-sets/global", 200, sample_global_json())
+        http.ClientStubCtrl.on_get("/v3/users/twitch/998877", 200, sample_user_json())
+        http.ClientStubCtrl.on_get("/v3/users/kick/554433", 200, sample_user_json())
+
+        let globals: Vec<capillary_core.EmoteEntry> = fetch_global_emotes()?
+        assert(globals.len() == 1)
+        assert(globals[0].code == "KappaZW")
+        assert(globals[0].provider == .SevenTvGlobal)
+        assert(globals[0].zero_width)
+        assert(globals[0].asset.url == "https://cdn.7tv.app/emote/60ae958e229664e8667aea38/2x.png")
+        assert(globals[0].asset.format == "png")
+
+        let chans: Vec<capillary_core.EmoteEntry> = fetch_channel_emotes("998877")?
+        assert(chans.len() == 1)
+        assert(chans[0].code == "POGGERS")
+        assert(chans[0].provider == .SevenTvChannel)
+        assert(!chans[0].zero_width)
+        assert(chans[0].asset.url == "https://cdn.7tv.app/emote/chan01/2x.webp")
+
+        let kick_chans: Vec<capillary_core.EmoteEntry> = fetch_kick_channel_emotes("554433")?
+        assert(kick_chans.len() == 1)
+        assert(kick_chans[0].code == "POGGERS")
+        assert(kick_chans[0].provider == .SevenTvChannel)
+    }
+}
+
+test "seventv rejects non-cdn host and path traversal" {
+    let bad_host: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("//evil.example/emote/1", "1x.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_host.is_err())
+
+    let bad_scheme: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("http://cdn.7tv.app/emote/1", "1x.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_scheme.is_err())
+
+    let bad_file: Result<str, NetError> = try {
+        .Ok(normalize_and_validate_cdn_url("//cdn.7tv.app/emote/1", "../secret.png")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert(bad_file.is_err())
+}
+
+test "cdn allowlist accepts twitch kick youtube and rejects http or unknown hosts" {
+    assert(is_allowed_cdn_url("https://cdn.7tv.app/emote/1/2x.webp"))
+    assert(is_allowed_cdn_url("https://cdn.betterttv.net/emote/1/2x.png"))
+    assert(is_allowed_cdn_url("https://cdn.frankerfacez.com/emote/1/2"))
+    assert(is_allowed_cdn_url("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"))
+    assert(is_allowed_cdn_url("https://files.kick.com/emotes/12345/fullsize"))
+    assert(is_allowed_cdn_url("https://yt3.ggpht.com/abc123=w48-h48-c-k-nd"))
+    assert(!is_allowed_cdn_url("http://files.kick.com/emotes/12345/fullsize"))
+    assert(!is_allowed_cdn_url("http://yt3.ggpht.com/abc123"))
+    assert(!is_allowed_cdn_url("https://evil.example/emote/1.png"))
+    assert(!is_allowed_cdn_url("https://user@files.kick.com/emotes/1/fullsize"))
+
+    let kick_em = capillary_core.EmoteEntry {
+        id: "12345",
+        code: "kickWave",
+        provider: .Kick,
+        zero_width: false,
+        asset: capillary_core.EmoteAsset {
+            url: "https://files.kick.com/emotes/12345/fullsize",
+            width: 56,
+            height: 56,
+            animated: false,
+            format: "png",
+        },
+    }
+    validate_emote_download_url(kick_em)?
+    assert(emote_cache_path("/tmp/cache", kick_em)? == "/tmp/cache/kick_12345.png")
+
+    let yt_em = capillary_core.EmoteEntry {
+        id: "yt_smile",
+        code: ":smile:",
+        provider: .YouTube,
+        zero_width: false,
+        asset: capillary_core.EmoteAsset {
+            url: "https://yt3.ggpht.com/abc123",
+            width: 48,
+            height: 48,
+            animated: false,
+            format: "png",
+        },
+    }
+    validate_emote_download_url(yt_em)?
+    assert(emote_cache_path("/tmp/cache", yt_em)? == "/tmp/cache/yt_yt_smile.png")
+
+    let bad_yt = capillary_core.EmoteEntry {
+        id: "yt_bad",
+        code: ":bad:",
+        provider: .YouTube,
+        zero_width: false,
+        asset: capillary_core.EmoteAsset {
+            url: "https://evil.example/abc123",
+            width: 48,
+            height: 48,
+            animated: false,
+            format: "png",
+        },
+    }
+    assert((try validate_emote_download_url(bad_yt)) is .Err(_))
+}
+
+priv fn make_animated_webp_with_chunk(chunk_fourcc: str, chunk_payload: [u8]) -> Vec<u8> {
+    let sub_pad: u64 = chunk_payload.len() & 1
+    let anmf_size: u32 = (16 + 8 + chunk_payload.len() + sub_pad).to_u32()
+    let vp8x_payload: [u8; 10] = [2, 0, 0, 0, 1, 0, 0, 1, 0, 0]
+    let riff_size: u32 = (4 + 8 + 10 + 8 + anmf_size.to_u64()).to_u32()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WEBP")
+    b.push_str("VP8X")
+    b.push_u32_le(10)
+    b.push_bytes(vp8x_payload)
+    b.push_str("ANMF")
+    b.push_u32_le(anmf_size)
+    for _i in 0..16 {
+        b.push_byte(0)
+    }
+    b.push_str(chunk_fourcc)
+    b.push_u32_le(chunk_payload.len().to_u32())
+    b.push_bytes(chunk_payload)
+    if sub_pad == 1 {
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "extract_webp_first_frame unwraps ANMF VP8L and decodes via image.decode" {
+    let src_img: image.Image = image.Image {
+        w: 2,
+        h: 2,
+        pixels: [
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 0, 255,
+        ],
+    }
+    let static_webp: Vec<u8> = try { image.webp_encode(src_img)? } catch {
+        err => fail NetError.ImageDecode("webp_encode failed: $err"),
+    }
+    assert(static_webp.len() > 20)
+    let vp8l_payload: Vec<u8> = static_webp.slice(20, static_webp.len())
+    let anim_webp: Vec<u8> = make_animated_webp_with_chunk("VP8L", vp8l_payload.view_of())
+
+    let .Some(extracted) = extract_webp_first_frame(anim_webp.view_of()) else {
+        fail NetError.ImageDecode("expected extracted WebP frame")
+    }
+    let decoded: capillary_core.DecodedEmote = decode_emote_bytes(anim_webp.view_of(), "em1", "Test")?
+    assert(decoded.width == 2)
+    assert(decoded.height == 2)
+    assert(decoded.rgba.len() == 16)
+    assert(extracted.len() > 20)
+    assert(extract_webp_first_frame(static_webp.view_of()).is_none())
+}
+
+test "bttv global and channel fetch via http stub" {
+    let bttv_global = """
+    [
+      { "id": "54fa8f1401e468494b85b537", "code": ":tf:", "imageType": "png", "animated": false },
+      { "id": "56e9f494fff3cc5c35e5287e", "code": "catJAM", "imageType": "gif", "animated": true }
+    ]
+    """
+    let bttv_channel = """
+    {
+      "channelEmotes": [
+        { "id": "chan111", "code": "xqcL", "imageType": "png", "animated": false }
+      ],
+      "sharedEmotes": [
+        { "id": "shared222", "code": "KEKW", "imageType": "gif", "animated": true }
+      ]
+    }
+    """
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/3/cached/emotes/global", 200, bttv_global)
+        http.ClientStubCtrl.on_get("/3/cached/users/twitch/71092938", 200, bttv_channel)
+
+        let globals = fetch_bttv_global_emotes()?
+        assert(globals.len() == 2)
+        assert(globals[0].provider == .BttvGlobal)
+        assert(globals[0].asset.url == "https://cdn.betterttv.net/emote/54fa8f1401e468494b85b537/2x.png")
+        assert(globals[1].asset.format == "gif")
+        assert(globals[1].asset.animated)
+
+        let chans = fetch_bttv_channel_emotes("71092938")?
+        assert(chans.len() == 2)
+        assert(chans[0].provider == .BttvChannel)
+        assert(chans[0].code == "xqcL")
+        assert(chans[1].code == "KEKW")
+    }
+}
+
+test "ffz global and channel fetch via http stub" {
+    let ffz_global = """
+    {
+      "default_sets": [3],
+      "sets": {
+        "3": {
+          "emoticons": [
+            {
+              "id": 9,
+              "name": "ZrehplaR",
+              "width": 28,
+              "height": 28,
+              "urls": {
+                "1": "https://cdn.frankerfacez.com/emote/9/1",
+                "2": "https://cdn.frankerfacez.com/emote/9/2"
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+    let ffz_channel = """
+    {
+      "room": { "set": 295317 },
+      "sets": {
+        "295317": {
+          "emoticons": [
+            {
+              "id": 246878,
+              "name": "WideHard",
+              "width": 50,
+              "height": 20,
+              "urls": {
+                "1": "//cdn.frankerfacez.com/emote/246878/1",
+                "2": "//cdn.frankerfacez.com/emote/246878/2"
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/set/global", 200, ffz_global)
+        http.ClientStubCtrl.on_get("/v1/room/id/110276214", 200, ffz_channel)
+
+        let globals = fetch_ffz_global_emotes()?
+        assert(globals.len() == 1)
+        assert(globals[0].provider == .FfzGlobal)
+        assert(globals[0].id == "9")
+        assert(globals[0].asset.url == "https://cdn.frankerfacez.com/emote/9/2")
+
+        let chans = fetch_ffz_channel_emotes("110276214")?
+        assert(chans.len() == 1)
+        assert(chans[0].provider == .FfzChannel)
+        assert(chans[0].code == "WideHard")
+        assert(chans[0].asset.url == "https://cdn.frankerfacez.com/emote/246878/2")
+    }
+}
+
+test "parse_twitch_badges_json handles IVR array, Helix data object, host allowlist, and cache path" {
+    let ivr_json = """
+    [
+      {
+        "set_id": "moderator",
+        "versions": [
+          {
+            "id": "1",
+            "title": "Moderator",
+            "image_url_1x": "https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/1",
+            "image_url_2x": "https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/2"
+          }
+        ]
+      },
+      {
+        "set_id": "evil",
+        "versions": [
+          {
+            "id": "1",
+            "title": "Evil",
+            "image_url_2x": "https://evil.example/badges/v1/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/2"
+          }
+        ]
+      }
+    ]
+    """
+    let parsed = parse_twitch_badges_json(ivr_json)?
+    assert(parsed.len() == 1)
+    assert(parsed[0].set_id == "moderator")
+    assert(parsed[0].version == "1")
+    assert(parsed[0].image_id == "badge_3267646d-33f0-4b17-b3df-f923a41db1d0")
+
+    let helix_json = """
+    {
+      "data": [
+        {
+          "set_id": "vip",
+          "versions": [
+            {
+              "id": "1",
+              "title": "VIP",
+              "image_url_2x": "https://static-cdn.jtvnw.net/badges/v1/b817aba4-fad8-49e2-b88a-7cc744dfa6ec/2"
+            }
+          ]
+        }
+      ]
+    }
+    """
+    let hparsed = parse_twitch_badges_json(helix_json)?
+    assert(hparsed.len() == 1)
+    assert(hparsed[0].set_id == "vip")
+    assert(hparsed[0].image_id == "badge_b817aba4-fad8-49e2-b88a-7cc744dfa6ec")
+
+    let em = capillary_core.badge_to_emote_entry(hparsed[0], .Twitch)
+    let cp = emote_cache_path("/tmp/cache", em)?
+    assert(cp == "/tmp/cache/badge_badge_b817aba4-fad8-49e2-b88a-7cc744dfa6ec.png")
+}
+
+test "BRGBA1 RGBA cache round-trips and rejects corrupt headers" {
+    let dec = capillary_core.DecodedEmote {
+        id: "em1",
+        code: "Test",
+        width: 2,
+        height: 1,
+        rgba: [255, 0, 128, 255, 0, 200, 100, 255],
+    }
+    let blob = encode_rgba_cache(dec)
+    assert(blob.len() == 14 + 8)
+    assert(decode_rgba_cache(blob.view_of(), "em1", "Test") is .Some(out) && out.width == 2 && out.height == 1 && out.rgba == dec.rgba)
+    let bad = blob.clone()
+    bad[0] = 88
+    assert(decode_rgba_cache(bad.view_of(), "em1", "Test").is_none())
+    let trunc = blob.slice(0, 10)
+    assert(decode_rgba_cache(trunc.view_of(), "em1", "Test").is_none())
+}
+
+test "catalog TTL disk cache hits within TTL and expires past TTL via MemFs" {
+    provide { std.sys.MemFs } {
+        let dir = "/mem/catalogs"
+        write_cached_catalog(dir, "global_7tv", 1000, "{\"ok\":true}")
+        assert(read_cached_catalog(dir, "global_7tv", 1500, 900) == .Some("{\"ok\":true}"))
+        assert(read_cached_catalog(dir, "global_7tv", 1901, 900).is_none())
+        assert(read_cached_catalog(dir, "missing_key", 1500, 900).is_none())
+    }
+}
+
+test "fetch_emote_image_in populates RGBA cache and serves second call offline" {
+    let src_img: image.Image = image.Image {
+        w: 2,
+        h: 2,
+        pixels: [
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 0, 255,
+        ],
+    }
+    let png_bytes: Vec<u8> = try { image.png_encode(src_img)? } catch {
+        err => fail NetError.ImageDecode("png_encode failed: $err"),
+    }
+    let em = capillary_core.EmoteEntry {
+        id: "rgba_test_1",
+        code: "Test",
+        provider: .Twitch,
+        zero_width: false,
+        asset: capillary_core.EmoteAsset {
+            url: "https://static-cdn.jtvnw.net/emoticons/v2/rgba_test_1/default/dark/2.0",
+            width: 2,
+            height: 2,
+            animated: false,
+            format: "png",
+        },
+    }
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/mem/emotes")? } catch {
+            std.sys.IoError { .. } => fail NetError.Io("failed creating mem emotes dir"),
+        }
+        try { std.sys.Fs.write_atomic("/mem/emotes/tw_rgba_test_1.png", png_bytes.view_of())? } catch {
+            std.sys.IoError { .. } => fail NetError.Io("failed seeding mem png"),
+        }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d1 = fetch_emote_image_in("/mem/emotes", em)?
+            assert(d1.width == 2 && d1.height == 2)
+        }
+        let _ = try std.sys.Fs.remove("/mem/emotes/tw_rgba_test_1.png")
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d2 = fetch_emote_image_in("/mem/emotes", em)?
+            assert(d2.width == 2 && d2.height == 2 && d2.rgba == src_img.pixels)
+        }
+    }
+}
+
+test "decode_gif_animated and BRGBA2 cache round-trip" {
+    let gif: Vec<u8> = [
+        71, 73, 70, 56, 57, 97,
+        2, 0, 2, 0,
+        0x80, 0, 0,
+        255, 0, 0,
+        0, 0, 255,
+        0x21, 0xF9, 4, 0, 10, 0, 0, 0,
+        0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+        2, 3, 0x04, 0x80, 0x02, 0,
+        0x21, 0xF9, 4, 0, 15, 0, 0, 0,
+        0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+        2, 3, 0x4C, 0x92, 0x02, 0,
+        0x3B,
+    ]
+    let dec_opt = decode_gif_animated(gif.view_of(), "g1", "testGif")
+    assert(dec_opt is .Some(_))
+    let .Some(dec_anim) = dec_opt else { fail NetError.ImageDecode("missing gif") }
+    assert(dec_anim.width == 2 && dec_anim.height == 2)
+    assert(dec_anim.frames.len() == 2)
+    assert(dec_anim.frames[0].delay_ms == 100 && dec_anim.frames[1].delay_ms == 150)
+    assert(dec_anim.frames[0].rgba[0] == 255 && dec_anim.frames[0].rgba[2] == 0)
+    assert(dec_anim.frames[1].rgba[0] == 0 && dec_anim.frames[1].rgba[2] == 255)
+
+    let cached = encode_rgba_cache(dec_anim)
+    assert(cached[5] == 50)
+    let restored = decode_rgba_cache(cached.view_of(), "g1", "testGif")
+    assert(restored is .Some(r) && r.frames.len() == 2 && r.frames[1].delay_ms == 150 && r.frames[1].rgba[2] == 255)
+}

@@ -1,0 +1,511 @@
+namespace capillary_source_twitch
+
+priv fn suite_params(suite: u16) -> Option<(u64, bool)> {
+    if suite == CS_ECDHE_RSA_AES128_GCM_SHA256 || suite == CS_ECDHE_ECDSA_AES128_GCM_SHA256 {
+        .Some((16, false))
+    } else if suite == CS_ECDHE_RSA_AES256_GCM_SHA384 || suite == CS_ECDHE_ECDSA_AES256_GCM_SHA384 {
+        .Some((32, true))
+    } else {
+        .None
+    }
+}
+
+priv fn map_tls12_sig_alg(hash_id: u8, sig_id: u8) -> Option<tls.SigAlg> {
+    if sig_id == 1 {
+        if hash_id == 4 { return .Some(.RsaPkcs1 { hash: .Sha256 }) }
+        if hash_id == 5 { return .Some(.RsaPkcs1 { hash: .Sha384 }) }
+        if hash_id == 6 { return .Some(.RsaPkcs1 { hash: .Sha512 }) }
+    } else if sig_id == 3 {
+        if hash_id == 4 { return .Some(.Ecdsa { hash: .Sha256 }) }
+        if hash_id == 5 { return .Some(.Ecdsa { hash: .Sha384 }) }
+        if hash_id == 6 { return .Some(.Ecdsa { hash: .Sha512 }) }
+    } else if hash_id == 8 {
+        if sig_id == 4 { return .Some(.RsaPss { hash: .Sha256 }) }
+        if sig_id == 5 { return .Some(.RsaPss { hash: .Sha384 }) }
+        if sig_id == 6 { return .Some(.RsaPss { hash: .Sha512 }) }
+    }
+    .None
+}
+
+priv fn parse_server_hello(body: [u8]) -> (Vec<u8>, u16, bool) fails { capillary_media.NetError } {
+    if body.len() < 38 {
+        fail .WebSocket("ServerHello too short")
+    }
+    if body[0] != 3 || body[1] != 3 {
+        fail .WebSocket("server did not negotiate TLS 1.2")
+    }
+    let server_random: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        server_random.push(body[2 + i])
+    }
+    let sid_len = body[34].to_u64()
+    let pos = 35 + sid_len
+    if pos + 3 > body.len() {
+        fail .WebSocket("ServerHello truncated")
+    }
+    let suite = read_u16_be(body, pos)
+    let comp = body[pos + 2]
+    if comp != 0 {
+        fail .WebSocket("unsupported TLS compression method")
+    }
+    pos += 3
+    let use_ems = false
+    if pos + 2 <= body.len() {
+        let ext_len = read_u16_be(body, pos).to_u64()
+        pos += 2
+        let ext_end = pos + ext_len
+        if ext_end <= body.len() {
+            while pos + 4 <= ext_end {
+                let etype = read_u16_be(body, pos)
+                let elen = read_u16_be(body, pos + 2).to_u64()
+                pos += 4
+                if pos + elen > ext_end {
+                    break
+                }
+                if etype == 0x0017 {
+                    use_ems = true
+                }
+                pos += elen
+            }
+        }
+    }
+    (server_random, suite, use_ems)
+}
+
+priv fn parse_certificates(body: [u8]) -> (Vec<u8>, Vec<std.bytes.Span>) fails { capillary_media.NetError } {
+    if body.len() < 3 {
+        fail .WebSocket("Certificate message too short")
+    }
+    let list_len = read_u24_be(body, 0)
+    if 3 + list_len > body.len() {
+        fail .WebSocket("Certificate list truncated")
+    }
+    let blob: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = []
+    let pos: u64 = 3
+    let end = 3 + list_len
+    while pos < end {
+        if pos + 3 > end {
+            fail .WebSocket("Certificate entry header truncated")
+        }
+        let clen = read_u24_be(body, pos)
+        pos += 3
+        if pos + clen > end {
+            fail .WebSocket("Certificate entry truncated")
+        }
+        let off = blob.len().to_u32()
+        for i in 0..clen {
+            blob.push(body[pos + i])
+        }
+        spans.push(std.bytes.Span { off, len: clen.to_u32() })
+        pos += clen
+    }
+    if spans.is_empty() {
+        fail .WebSocket("server sent empty certificate chain")
+    }
+    (blob, spans)
+}
+
+priv fn build_client_hello(host: str, client_random: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_byte(3)
+    body.push_byte(3)
+    body.push_bytes(client_random)
+    body.push_byte(0)
+    push_u16_be(mut body, 8)
+    push_u16_be(mut body, CS_ECDHE_RSA_AES128_GCM_SHA256)
+    push_u16_be(mut body, CS_ECDHE_ECDSA_AES128_GCM_SHA256)
+    push_u16_be(mut body, CS_ECDHE_RSA_AES256_GCM_SHA384)
+    push_u16_be(mut body, CS_ECDHE_ECDSA_AES256_GCM_SHA384)
+    body.push_byte(1)
+    body.push_byte(0)
+
+    let exts = std.bytes.Bytes.with_capacity(128)
+    let hlen = host.len()
+    push_u16_be(mut exts, 0x0000)
+    push_u16_be(mut exts, (hlen + 5).to_u16())
+    push_u16_be(mut exts, (hlen + 3).to_u16())
+    exts.push_byte(0)
+    push_u16_be(mut exts, hlen.to_u16())
+    exts.push_str(host)
+    push_u16_be(mut exts, 0x000A)
+    push_u16_be(mut exts, 6)
+    push_u16_be(mut exts, 4)
+    push_u16_be(mut exts, GROUP_SECP256R1)
+    push_u16_be(mut exts, GROUP_X25519)
+    push_u16_be(mut exts, 0x000B)
+    push_u16_be(mut exts, 2)
+    exts.push_byte(1)
+    exts.push_byte(0)
+    push_u16_be(mut exts, 0x000D)
+    push_u16_be(mut exts, 14)
+    push_u16_be(mut exts, 12)
+    push_u16_be(mut exts, 0x0401)
+    push_u16_be(mut exts, 0x0804)
+    push_u16_be(mut exts, 0x0403)
+    push_u16_be(mut exts, 0x0501)
+    push_u16_be(mut exts, 0x0805)
+    push_u16_be(mut exts, 0x0503)
+    push_u16_be(mut exts, 0x0017)
+    push_u16_be(mut exts, 0)
+
+    push_u16_be(mut body, exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+
+    let msg = std.bytes.Bytes.with_capacity(4 + body.len())
+    msg.push_byte(TLS_HS_CLIENT_HELLO)
+    push_u24_be(mut msg, body.len())
+    msg.push_bytes(body.view_of())
+    msg
+}
+
+priv fn dial_tcp(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { capillary_media.NetError } {
+    let addrs = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail .WebSocket("DNS resolution failed for $host"),
+    }
+    if addrs.is_empty() {
+        fail .WebSocket("no IP addresses resolved for $host")
+    }
+    let timeout = std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    }
+    let last_err: str = "no reachable address"
+    for i in 0..addrs.len() {
+        let sa_opt: Option<std.sys.SocketAddr> = match (try std.sys.Ipv4Addr.parse(addrs[i])) {
+            .Ok(ip4) => .Some(.V4 { ip: ip4, port })
+            .Err(_) => match (try std.sys.Ipv6Addr.parse(addrs[i])) {
+                .Ok(ip6) => .Some(.V6 { ip: ip6, port })
+                .Err(_) => .None
+            }
+        }
+        if sa_opt is .Some(sa) {
+            match (try std.sys.Net.connect(sa, .Some(timeout))) {
+                .Ok(fd) => return fd
+                .Err(err) => {
+                    last_err = err.path
+                }
+            }
+        }
+    }
+    fail .WebSocket("TCP connect failed for $host:$port: $last_err")
+}
+
+priv fn make_p256_keypair() -> ([u8; 32], Vec<u8>) needs { std.sys.Random } fails { capillary_media.NetError } {
+    for _ in 0..16 {
+        let rb = try { std.sys.Random.bytes(32)? } catch {
+            _ => fail .WebSocket("RNG failure generating P-256 key"),
+        }
+        let d: [u8; 32] = [0; 32]
+        for i in 0..32 {
+            d[i] = rb[i]
+        }
+        if tls.p256_scalar_valid(d) {
+            let pub_bytes = std.bytes.Bytes.with_capacity(65)
+            tls.p256_public(d, mut pub_bytes)
+            let pv = pub_bytes.view_of()
+            let pub_vec: Vec<u8> = Vec.with_capacity(65)
+            for i in 0..65 {
+                pub_vec.push(pv[i])
+            }
+            return (d, pub_vec)
+        }
+    }
+    fail .WebSocket("failed to generate valid P-256 scalar")
+}
+
+priv fn wipe_vec(mut v: Vec<u8>) {
+    for i in 0..v.len() {
+        v[i] = 0
+    }
+}
+
+priv fn handshake_tls12(
+    move fd: std.os.Fd,
+    host: str,
+    server_name: tls.ServerName,
+    roots: tls.TrustStore,
+) -> Tls12Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+    fails { capillary_media.NetError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let cr_vec = try { std.sys.Random.bytes(32)? } catch {
+        _ => fail .WebSocket("RNG failure generating client random"),
+    }
+    let client_hello = build_client_hello(host, cr_vec.view_of())
+    let transcript = std.bytes.Bytes.with_capacity(8192)
+    transcript.push_bytes(client_hello.view_of())
+    send_tls_record(fd, TLS_CT_HANDSHAKE, client_hello.view_of())?
+
+    let rx_buf = std.bytes.Bytes.with_capacity(8192)
+    let hs_buf = std.bytes.Bytes.with_capacity(8192)
+    let got_sh = false
+    let got_cert = false
+    let got_ske = false
+    let got_shd = false
+
+    let server_random: Vec<u8> = []
+    let cipher_suite: u16 = 0
+    let key_len: u64 = 16
+    let use_sha384 = false
+    let use_ems = false
+    let cert_blob: Vec<u8> = []
+    let cert_spans: Vec<std.bytes.Span> = []
+    let leaf_opt: Option<tls.Cert> = .None
+    let ske_curve: u16 = 0
+    let ske_peer_pub: Vec<u8> = []
+
+    while !got_shd {
+        let (ct, body) = read_tls_record_blocking(fd, mut rx_buf)?
+        if ct == TLS_CT_ALERT {
+            let level = if body.len() > 0 { body[0] } else { 0 }
+            let desc = if body.len() > 1 { body[1] } else { 0 }
+            fail .WebSocket("TLS 1.2 alert during handshake (level=$level desc=$desc)")
+        }
+        if ct != TLS_CT_HANDSHAKE {
+            fail .WebSocket("unexpected TLS record type during handshake: $ct")
+        }
+        hs_buf.push_bytes(body.view_of())
+        loop {
+            let hv = hs_buf.view_of()
+            if hv.len() < 4 {
+                break
+            }
+            let htype = hv[0]
+            let hlen = read_u24_be(hv, 1)
+            if hlen > MAX_HANDSHAKE_MSG {
+                fail .WebSocket("TLS handshake message too large")
+            }
+            if hv.len() < 4 + hlen {
+                break
+            }
+            let full = hv[0..4 + hlen]
+            let hbody = hv[4..4 + hlen]
+            transcript.push_bytes(full)
+
+            if htype == TLS_HS_SERVER_HELLO {
+                let (sr, cs, ems) = parse_server_hello(hbody)?
+                let .Some((kl, sha384)) = suite_params(cs) else {
+                    fail .WebSocket("unsupported TLS 1.2 cipher suite: $cs")
+                }
+                server_random = sr
+                cipher_suite = cs
+                key_len = kl
+                use_sha384 = sha384
+                use_ems = ems
+                got_sh = true
+            } else if htype == TLS_HS_CERTIFICATE {
+                if !got_sh {
+                    fail .WebSocket("Certificate before ServerHello")
+                }
+                let (cb, cs) = parse_certificates(hbody)?
+                let verified = try {
+                    tls.verify_server_chain(roots, cb.view_of(), cs, server_name, std.sys.Clock.wall())?
+                } catch {
+                    _ => fail .WebSocket("TLS certificate verification failed for $host"),
+                }
+                cert_blob = cb
+                cert_spans = cs
+                leaf_opt = .Some(verified.leaf)
+                got_cert = true
+            } else if htype == TLS_HS_SERVER_KEY_EXCHANGE {
+                if !got_cert {
+                    fail .WebSocket("ServerKeyExchange before Certificate")
+                }
+                let .Some(leaf) = leaf_opt else {
+                    fail .WebSocket("missing verified leaf cert")
+                }
+                if hbody.len() < 4 || hbody[0] != 3 {
+                    fail .WebSocket("unsupported ServerKeyExchange curve type")
+                }
+                let curve = read_u16_be(hbody, 1)
+                let pk_len = hbody[3].to_u64()
+                let params_end = 4 + pk_len
+                if params_end + 4 > hbody.len() {
+                    fail .WebSocket("ServerKeyExchange truncated")
+                }
+                let hash_id = hbody[params_end]
+                let sig_id = hbody[params_end + 1]
+                let sig_len = read_u16_be(hbody, params_end + 2).to_u64()
+                let sig_start = params_end + 4
+                if sig_start + sig_len > hbody.len() {
+                    fail .WebSocket("ServerKeyExchange signature truncated")
+                }
+                let .Some(sig_alg) = map_tls12_sig_alg(hash_id, sig_id) else {
+                    fail .WebSocket("unsupported ServerKeyExchange sig alg: $hash_id/$sig_id")
+                }
+                let signed = std.bytes.Bytes.with_capacity(64 + params_end)
+                signed.push_bytes(cr_vec.view_of())
+                signed.push_bytes(server_random.view_of())
+                signed.push_bytes(hbody[0..params_end])
+                let sig_slice = hbody[sig_start..sig_start + sig_len]
+                try {
+                    tls.verify_signature(sig_alg, leaf.key, cert_blob.view_of(), signed.view_of(), sig_slice)?
+                } catch {
+                    _ => fail .WebSocket("ServerKeyExchange signature verification failed"),
+                }
+                ske_curve = curve
+                ske_peer_pub = []
+                for pi in 0..pk_len {
+                    ske_peer_pub.push(hbody[4 + pi])
+                }
+                got_ske = true
+            } else if htype == TLS_HS_SERVER_HELLO_DONE {
+                if !got_ske {
+                    fail .WebSocket("ServerHelloDone before ServerKeyExchange")
+                }
+                got_shd = true
+            }
+
+            let consumed = 4 + hlen
+            let rem = hv.len() - consumed
+            let next_hs = std.bytes.Bytes.with_capacity(rem)
+            if rem > 0 {
+                next_hs.push_bytes(hv[consumed..hv.len()])
+            }
+            hs_buf = next_hs
+            if got_shd {
+                break
+            }
+        }
+    }
+
+    let _ = cipher_suite
+    let _ = cert_spans
+
+    let pms: Vec<u8> = []
+    let client_pub: Vec<u8> = []
+    if ske_curve == GROUP_SECP256R1 {
+        let (priv_d, pub_vec) = make_p256_keypair()?
+        let secret = try { tls.p256_shared(priv_d, ske_peer_pub.view_of())? } catch {
+            _ => fail .WebSocket("ECDHE P-256 key agreement failed"),
+        }
+        let sbytes = secret.expose()
+        for i in 0..32 {
+            pms.push(sbytes[i])
+        }
+        secret.wipe()
+        client_pub = pub_vec
+    } else if ske_curve == GROUP_X25519 {
+        if ske_peer_pub.len() != 32 {
+            fail .WebSocket("invalid server X25519 key length")
+        }
+        let rb = try { std.sys.Random.bytes(32)? } catch {
+            _ => fail .WebSocket("RNG failure generating X25519 key"),
+        }
+        let priv_k: [u8; 32] = [0; 32]
+        let peer_k: [u8; 32] = [0; 32]
+        for i in 0..32 {
+            priv_k[i] = rb[i]
+            peer_k[i] = ske_peer_pub[i]
+        }
+        let pub_k = std.crypto.x25519_public(priv_k)
+        let sh = try { std.crypto.x25519_shared(priv_k, peer_k)? } catch {
+            _ => fail .WebSocket("ECDHE X25519 key agreement failed"),
+        }
+        for i in 0..32 {
+            client_pub.push(pub_k[i])
+            pms.push(sh[i])
+        }
+    } else {
+        fail .WebSocket("unsupported TLS 1.2 ECDHE group: $ske_curve")
+    }
+
+    let cke = std.bytes.Bytes.with_capacity(5 + client_pub.len())
+    cke.push_byte(TLS_HS_CLIENT_KEY_EXCHANGE)
+    push_u24_be(mut cke, 1 + client_pub.len())
+    cke.push_byte(client_pub.len().to_u8())
+    cke.push_bytes(client_pub.view_of())
+    transcript.push_bytes(cke.view_of())
+    send_tls_record(fd, TLS_CT_HANDSHAKE, cke.view_of())?
+
+    let master_secret: Vec<u8> = if use_ems {
+        let th = hash_transcript(use_sha384, transcript.view_of())
+        tls12_prf(use_sha384, pms.view_of(), "extended master secret", th.view_of(), 48)
+    } else {
+        let seed = std.bytes.Bytes.with_capacity(64)
+        seed.push_bytes(cr_vec.view_of())
+        seed.push_bytes(server_random.view_of())
+        tls12_prf(use_sha384, pms.view_of(), "master secret", seed.view_of(), 48)
+    }
+    wipe_vec(mut pms)
+
+    let kb_seed = std.bytes.Bytes.with_capacity(64)
+    kb_seed.push_bytes(server_random.view_of())
+    kb_seed.push_bytes(cr_vec.view_of())
+    let kb_len = key_len * 2 + 8
+    let kb = tls12_prf(use_sha384, master_secret.view_of(), "key expansion", kb_seed.view_of(), kb_len)
+    let client_key = kb.slice(0, key_len)
+    let server_key = kb.slice(key_len, key_len * 2)
+    let client_iv = kb.slice(key_len * 2, key_len * 2 + 4)
+    let server_iv = kb.slice(key_len * 2 + 4, key_len * 2 + 8)
+    wipe_vec(mut kb)
+
+    let ccs: [u8; 1] = [1]
+    send_tls_record(fd, TLS_CT_CCS, ccs)?
+
+    let cf_hash = hash_transcript(use_sha384, transcript.view_of())
+    let cf_vd = tls12_prf(use_sha384, master_secret.view_of(), "client finished", cf_hash.view_of(), 12)
+    let cf_msg = std.bytes.Bytes.with_capacity(16)
+    cf_msg.push_byte(TLS_HS_FINISHED)
+    push_u24_be(mut cf_msg, 12)
+    cf_msg.push_bytes(cf_vd.view_of())
+    transcript.push_bytes(cf_msg.view_of())
+
+    let cf_frag = std.bytes.Bytes.with_capacity(64)
+    tls12_aead_seal(client_key.view_of(), client_iv.view_of(), 0, TLS_CT_HANDSHAKE, cf_msg.view_of(), mut cf_frag)?
+    send_tls_record(fd, TLS_CT_HANDSHAKE, cf_frag.view_of())?
+
+    let (ccs_ct, ccs_body) = read_tls_record_blocking(fd, mut rx_buf)?
+    if ccs_ct != TLS_CT_CCS || ccs_body.len() != 1 || ccs_body[0] != 1 {
+        wipe_vec(mut master_secret)
+        fail .WebSocket("expected server ChangeCipherSpec")
+    }
+    let (sf_ct, sf_frag) = read_tls_record_blocking(fd, mut rx_buf)?
+    if sf_ct != TLS_CT_HANDSHAKE {
+        wipe_vec(mut master_secret)
+        fail .WebSocket("expected encrypted server Finished")
+    }
+    let sf_plain = std.bytes.Bytes.with_capacity(64)
+    tls12_aead_open(server_key.view_of(), server_iv.view_of(), 0, TLS_CT_HANDSHAKE, sf_frag.view_of(), mut sf_plain)?
+    let sfv = sf_plain.view_of()
+    if sfv.len() != 16 || sfv[0] != TLS_HS_FINISHED || read_u24_be(sfv, 1) != 12 {
+        wipe_vec(mut master_secret)
+        fail .WebSocket("invalid server Finished message")
+    }
+    let sf_hash = hash_transcript(use_sha384, transcript.view_of())
+    let expected_sf = tls12_prf(use_sha384, master_secret.view_of(), "server finished", sf_hash.view_of(), 12)
+    wipe_vec(mut master_secret)
+    if !ct_eq(sfv[4..16], expected_sf.view_of()) {
+        fail .WebSocket("server Finished verify_data mismatch")
+    }
+
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        _ => fail .WebSocket("failed to set non-blocking socket"),
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => fail .WebSocket("failed to open poller"),
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TLS_POLL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    if reg_res is .Err(_) {
+        if (try std.sys.Poll.close(mut poller)) is .Err(cerr) {
+            fail .WebSocket("failed to register socket and close poller: ${cerr.path}")
+        }
+        fail .WebSocket("failed to register socket on poller")
+    }
+
+    Tls12Stream {
+        fd,
+        poller,
+        client_key,
+        server_key,
+        client_iv,
+        server_iv,
+        client_seq: 1,
+        server_seq: 1,
+        rx_buf,
+        closed: false,
+    }
+}

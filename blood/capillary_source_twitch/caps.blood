@@ -1,0 +1,11 @@
+namespace capillary_source_twitch
+
+/// Returns the full unfiltered capability contract for the Twitch source adapter.
+pub fn twitch_raw_caps() -> capillary_caps.SourceCaps {
+    capillary_caps.default_source_caps(.Twitch)
+}
+
+/// Returns effective Twitch source capabilities given current authentication status.
+pub fn twitch_caps(authenticated: bool) -> capillary_caps.SourceCaps {
+    capillary_caps.default_source_caps(.Twitch).effective_for_auth(authenticated)
+}

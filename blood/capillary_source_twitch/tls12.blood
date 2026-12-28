@@ -1,0 +1,405 @@
+namespace capillary_source_twitch
+
+priv const TLS_CT_CCS: u8 = 20
+priv const TLS_CT_ALERT: u8 = 21
+priv const TLS_CT_HANDSHAKE: u8 = 22
+priv const TLS_CT_APP_DATA: u8 = 23
+
+priv const TLS_HS_CLIENT_HELLO: u8 = 1
+priv const TLS_HS_SERVER_HELLO: u8 = 2
+priv const TLS_HS_CERTIFICATE: u8 = 11
+priv const TLS_HS_SERVER_KEY_EXCHANGE: u8 = 12
+priv const TLS_HS_SERVER_HELLO_DONE: u8 = 14
+priv const TLS_HS_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const TLS_HS_FINISHED: u8 = 20
+
+priv const CS_ECDHE_ECDSA_AES128_GCM_SHA256: u16 = 0xC02B
+priv const CS_ECDHE_RSA_AES128_GCM_SHA256: u16 = 0xC02F
+priv const CS_ECDHE_ECDSA_AES256_GCM_SHA384: u16 = 0xC02C
+priv const CS_ECDHE_RSA_AES256_GCM_SHA384: u16 = 0xC030
+
+priv const GROUP_SECP256R1: u16 = 0x0017
+priv const GROUP_X25519: u16 = 0x001D
+
+priv const MAX_TLS_RECORD_PLAIN: u64 = 16384
+priv const MAX_TLS_RECORD_WIRE: u64 = 16384 + 2048
+priv const MAX_HANDSHAKE_MSG: u64 = 256 * 1024
+priv const TLS_POLL_TOKEN: u64 = 1
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v >> 8).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn push_u24_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xFF).to_u8())
+    out.push_byte(((v >> 48) & 0xFF).to_u8())
+    out.push_byte(((v >> 40) & 0xFF).to_u8())
+    out.push_byte(((v >> 32) & 0xFF).to_u8())
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn read_u24_be(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 16) | (b[off + 1].to_u64() << 8) | b[off + 2].to_u64()
+}
+
+priv fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+priv fn hash_transcript(use_sha384: bool, transcript: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if use_sha384 {
+        let d = std.crypto.sha384(transcript)
+        for i in 0..48 {
+            out.push(d[i])
+        }
+    } else {
+        let d = std.crypto.sha256(transcript)
+        for i in 0..32 {
+            out.push(d[i])
+        }
+    }
+    out
+}
+
+priv fn hmac_for_suite(use_sha384: bool, secret: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if use_sha384 {
+        let d = std.crypto.hmac_sha384(secret, data)
+        for i in 0..48 {
+            out.push(d[i])
+        }
+    } else {
+        let d = std.crypto.hmac_sha256(secret, data)
+        for i in 0..32 {
+            out.push(d[i])
+        }
+    }
+    out
+}
+
+/// TLS 1.2 PRF (RFC 5246 §5) using HMAC-SHA256 or HMAC-SHA384.
+pub fn tls12_prf(use_sha384: bool, secret: [u8], label: str, seed: [u8], out_len: u64) -> Vec<u8> {
+    let label_seed = std.bytes.Bytes.with_capacity(label.len() + seed.len())
+    label_seed.push_str(label)
+    label_seed.push_bytes(seed)
+    let a = hmac_for_suite(use_sha384, secret, label_seed.view_of())
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let block_in = std.bytes.Bytes.with_capacity(a.len() + label_seed.len())
+    while out.len() < out_len {
+        block_in.clear()
+        block_in.push_bytes(a.view_of())
+        block_in.push_bytes(label_seed.view_of())
+        let p = hmac_for_suite(use_sha384, secret, block_in.view_of())
+        for i in 0..p.len() {
+            if out.len() < out_len {
+                out.push(p[i])
+            }
+        }
+        if out.len() < out_len {
+            a = hmac_for_suite(use_sha384, secret, a.view_of())
+        }
+    }
+    out
+}
+
+/// Seals one TLS 1.2 AES-GCM record payload (`explicit_nonce (8B) || ciphertext || tag (16B)`).
+pub fn tls12_aead_seal(
+    key: [u8],
+    implicit_iv: [u8],
+    seq: u64,
+    content_type: u8,
+    plain: [u8],
+    mut out_fragment: std.bytes.Bytes,
+) fails { capillary_media.NetError } {
+    let nonce = std.bytes.Bytes.with_capacity(12)
+    nonce.push_bytes(implicit_iv)
+    push_u64_be(mut nonce, seq)
+    let aad = std.bytes.Bytes.with_capacity(13)
+    push_u64_be(mut aad, seq)
+    aad.push_byte(content_type)
+    aad.push_byte(3)
+    aad.push_byte(3)
+    push_u16_be(mut aad, plain.len().to_u16())
+    push_u64_be(mut out_fragment, seq)
+    try {
+        std.crypto.aes_gcm_seal(key, nonce.view_of(), aad.view_of(), plain, mut out_fragment)?
+    } catch {
+        _ => fail .WebSocket("TLS 1.2 AES-GCM seal failed"),
+    }
+}
+
+/// Opens one TLS 1.2 AES-GCM record fragment (`explicit_nonce (8B) || ciphertext || tag (16B)`).
+pub fn tls12_aead_open(
+    key: [u8],
+    implicit_iv: [u8],
+    seq: u64,
+    content_type: u8,
+    fragment: [u8],
+    mut out_plain: std.bytes.Bytes,
+) fails { capillary_media.NetError } {
+    if fragment.len() < 24 {
+        fail .WebSocket("TLS 1.2 AEAD fragment too short")
+    }
+    let explicit_nonce = fragment[0..8]
+    let sealed = fragment[8..fragment.len()]
+    let plain_len = sealed.len() - 16
+    let nonce = std.bytes.Bytes.with_capacity(12)
+    nonce.push_bytes(implicit_iv)
+    nonce.push_bytes(explicit_nonce)
+    let aad = std.bytes.Bytes.with_capacity(13)
+    push_u64_be(mut aad, seq)
+    aad.push_byte(content_type)
+    aad.push_byte(3)
+    aad.push_byte(3)
+    push_u16_be(mut aad, plain_len.to_u16())
+    try {
+        std.crypto.aes_gcm_open(key, nonce.view_of(), aad.view_of(), sealed, mut out_plain)?
+    } catch {
+        _ => fail .WebSocket("TLS 1.2 AES-GCM decrypt/verify failed"),
+    }
+}
+
+priv fn send_all_blocking(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { capillary_media.NetError } {
+    try { std.sys.Net.send(fd, data)? } catch {
+        err => fail .WebSocket("TCP send failed: ${err.path}"),
+    }
+}
+
+priv fn send_tls_record(fd: std.os.Fd, content_type: u8, payload: [u8]) needs { std.sys.Net } fails { capillary_media.NetError } {
+    let rec = std.bytes.Bytes.with_capacity(5 + payload.len())
+    rec.push_byte(content_type)
+    rec.push_byte(3)
+    rec.push_byte(3)
+    push_u16_be(mut rec, payload.len().to_u16())
+    rec.push_bytes(payload)
+    send_all_blocking(fd, rec.view_of())?
+}
+
+priv fn read_exact_blocking(fd: std.os.Fd, need: u64, mut rx_buf: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } fails { capillary_media.NetError } {
+    while rx_buf.len() < need {
+        let missing = need - rx_buf.len()
+        let want = if missing < 4096 { 4096 } else { missing }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx_buf, want)? } catch {
+            err => fail .WebSocket("TCP recv failed: ${err.path}"),
+        }
+        if n == 0 {
+            fail .WebSocket("TLS server closed connection during handshake")
+        }
+    }
+    let v = rx_buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(need)
+    for i in 0..need {
+        out.push(v[i])
+    }
+    let rem = rx_buf.len() - need
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0 {
+        tail.push_bytes(v[need..rx_buf.len()])
+    }
+    rx_buf = tail
+    out
+}
+
+priv fn read_tls_record_blocking(fd: std.os.Fd, mut rx_buf: std.bytes.Bytes) -> (u8, Vec<u8>) needs { std.sys.Net } fails { capillary_media.NetError } {
+    let hdr = read_exact_blocking(fd, 5, mut rx_buf)?
+    let ct = hdr[0]
+    let len = read_u16_be(hdr.view_of(), 3).to_u64()
+    if len > MAX_TLS_RECORD_WIRE {
+        fail .WebSocket("TLS record exceeds maximum allowed length")
+    }
+    let body = read_exact_blocking(fd, len, mut rx_buf)?
+    (ct, body)
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let v = buf.view_of()
+    let rem = v.len() - count
+    let next = std.bytes.Bytes.with_capacity(if rem < 4096 { 4096 } else { rem })
+    if rem > 0 {
+        next.push_bytes(v[count..v.len()])
+    }
+    buf = next
+}
+
+/// Active TLS 1.2 client stream over a non-blocking TCP socket.
+pub linear struct Tls12Stream {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv client_key: Vec<u8>
+    priv server_key: Vec<u8>
+    priv client_iv: Vec<u8>
+    priv server_iv: Vec<u8>
+    priv client_seq: u64
+    priv server_seq: u64
+    priv rx_buf: std.bytes.Bytes
+    priv closed: bool
+}
+
+/// Connects to `host:port` over TCP and completes a verified TLS 1.2 handshake.
+pub fn Tls12Stream.connect(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+) -> Tls12Stream
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
+    fails { capillary_media.NetError } {
+    let server_name = try { tls.ServerName.parse(host)? } catch {
+        _ => fail .InvalidUrl("invalid TLS server name: $host"),
+    }
+    let roots = try { tls.TrustStore.system()? } catch {
+        _ => fail .WebSocket("failed to load system TLS root certificates"),
+    }
+    let fd = dial_tcp(host, port, timeout_ms)?
+    let res: Result<Tls12Stream, capillary_media.NetError> = try {
+        handshake_tls12(move fd, host, server_name, roots)?
+    }
+    match move res {
+        .Ok(stream) => stream
+        .Err(err) => fail err
+    }
+}
+
+/// Sends plaintext application data over TLS 1.2 in `<= 16 KiB` AEAD records.
+pub fn Tls12Stream.send_app_data(
+    mut s: Tls12Stream,
+    plain: [u8],
+) needs { std.sys.Net } fails { capillary_media.NetError } {
+    if s.closed {
+        fail .WebSocket("TLS 1.2 stream is closed")
+    }
+    let off: u64 = 0
+    let frag = std.bytes.Bytes.with_capacity(MAX_TLS_RECORD_PLAIN + 32)
+    while off < plain.len() {
+        let remain = plain.len() - off
+        let chunk_len = if remain > MAX_TLS_RECORD_PLAIN { MAX_TLS_RECORD_PLAIN } else { remain }
+        let chunk = plain[off..off + chunk_len]
+        frag.clear()
+        tls12_aead_seal(s.client_key.view_of(), s.client_iv.view_of(), s.client_seq, TLS_CT_APP_DATA, chunk, mut frag)?
+        send_tls_record(s.fd, TLS_CT_APP_DATA, frag.view_of())?
+        s.client_seq += 1
+        off += chunk_len
+    }
+}
+
+/// Reads and decrypts available TLS 1.2 application data, waiting up to `timeout_ms`.
+/// Returns `0` on timeout without error.
+pub fn Tls12Stream.recv_app_data(
+    mut s: Tls12Stream,
+    timeout_ms: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { capillary_media.NetError } {
+    if s.closed {
+        fail .WebSocket("TLS 1.2 stream is closed")
+    }
+    let total_plain: u64 = 0
+    let waited = false
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        while s.rx_buf.len() >= 5 {
+            let rv = s.rx_buf.view_of()
+            let ct = rv[0]
+            let rlen = read_u16_be(rv, 3).to_u64()
+            if rlen > MAX_TLS_RECORD_WIRE {
+                fail .WebSocket("TLS 1.2 record exceeds maximum length")
+            }
+            if rv.len() < 5 + rlen {
+                break
+            }
+            let frag: Vec<u8> = Vec.with_capacity(rlen)
+            for i in 0..rlen {
+                frag.push(rv[5 + i])
+            }
+            consume_prefix(mut s.rx_buf, 5 + rlen)
+            if ct == TLS_CT_APP_DATA {
+                let before = out.len()
+                tls12_aead_open(s.server_key.view_of(), s.server_iv.view_of(), s.server_seq, TLS_CT_APP_DATA, frag.view_of(), mut out)?
+                s.server_seq += 1
+                total_plain += out.len() - before
+            } else if ct == TLS_CT_ALERT {
+                let alert_plain = std.bytes.Bytes.with_capacity(16)
+                if (try tls12_aead_open(s.server_key.view_of(), s.server_iv.view_of(), s.server_seq, TLS_CT_ALERT, frag.view_of(), mut alert_plain)) is .Ok(_) {
+                    s.server_seq += 1
+                    let av = alert_plain.view_of()
+                    if av.len() >= 2 && av[1] == 0 {
+                        s.closed = true
+                        if total_plain > 0 {
+                            return total_plain
+                        }
+                        fail .WebSocket("server closed TLS connection cleanly")
+                    }
+                    let desc = if av.len() >= 2 { av[1] } else { 0 }
+                    s.closed = true
+                    fail .WebSocket("TLS alert received (desc=$desc)")
+                }
+                s.closed = true
+                fail .WebSocket("TLS alert received")
+            } else {
+                fail .WebSocket("unexpected TLS 1.2 record type: $ct")
+            }
+        }
+        if total_plain > 0 {
+            return total_plain
+        }
+        match (try std.sys.Net.recv_upto(s.fd, mut s.rx_buf, 8192)) {
+            .Ok(n) => {
+                if n == 0 {
+                    s.closed = true
+                    fail .WebSocket("Twitch IRC closed connection (EOF)")
+                }
+                continue
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if waited {
+                        return 0
+                    }
+                    events.clear()
+                    let ready = try {
+                        std.sys.Poll.wait(mut s.poller, mut events, .Some(timeout_ms * 1000000))?
+                    } catch {
+                        err => fail .WebSocket("poller wait failed: ${err.path}"),
+                    }
+                    waited = true
+                    if ready == 0 {
+                        return 0
+                    }
+                } else {
+                    s.closed = true
+                    fail .WebSocket("TCP recv failed: ${err.path}")
+                }
+            }
+        }
+    }
+}
+
+/// Closes the TLS 1.2 stream, poller, and underlying TCP socket.
+pub fn Tls12Stream.close(move s: Tls12Stream) needs { std.sys.Net, std.sys.Poll } {
+    let Tls12Stream { fd, poller, .. } = move s
+    if (try std.sys.Poll.close(mut poller)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    std.sys.Net.close_quiet(move fd)
+}

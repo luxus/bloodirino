@@ -1,0 +1,259 @@
+namespace capillary_source_twitch
+
+/// Unescapes an IRCv3 tag value (`\s`, `\:`, `\\`, `\r`, `\n`).
+pub fn unescape_tag_value(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = raw.byte(i)
+        if ch == '\\' {
+            if i + 1 < n {
+                let next = raw.byte(i + 1)
+                if next == 's' {
+                    std.text.push_byte(mut out, ' ')
+                    i += 2
+                } else if next == ':' {
+                    std.text.push_byte(mut out, ';')
+                    i += 2
+                } else if next == '\\' {
+                    std.text.push_byte(mut out, '\\')
+                    i += 2
+                } else if next == 'r' {
+                    std.text.push_byte(mut out, '\r')
+                    i += 2
+                } else if next == 'n' {
+                    std.text.push_byte(mut out, '\n')
+                    i += 2
+                } else if next < 128 {
+                    std.text.push_byte(mut out, next)
+                    i += 2
+                } else {
+                    let dec = std.text.decode_char(raw, i + 1)
+                    std.text.push_char(mut out, dec.c)
+                    i += 1 + dec.len
+                }
+            } else {
+                i += 1
+            }
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Parses a Twitch `badges` tag (`broadcaster/1,moderator/1,subscriber/12`).
+pub fn parse_badges(raw: str) -> Vec<capillary_core.Badge> {
+    let out: Vec<capillary_core.Badge> = []
+    if raw.is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        if try { std.text.split_once(part, "/")? } is .Ok(pair) {
+            let name = pair.before.clone()
+            let version = pair.after.clone()
+            if !name.is_empty() {
+                out.push(capillary_core.Badge { name, version })
+            }
+        }
+    }
+    out
+}
+
+/// Parses a Twitch `emotes` tag (`25:0-4,12-16/1902:6-10`) into normalized `NativeEmoteRange`s.
+pub fn parse_twitch_emotes(raw: str) -> Vec<capillary_core.NativeEmoteRange> {
+    let out: Vec<capillary_core.NativeEmoteRange> = []
+    if raw.is_empty() {
+        return out
+    }
+    let groups = raw.split("/")
+    for group in groups {
+        if group.is_empty() {
+            continue
+        }
+        let .Ok(pair) = try { std.text.split_once(group, ":")? } else {
+            continue
+        }
+        let id = pair.before.clone()
+        if id.is_empty() {
+            continue
+        }
+        let ranges_str = pair.after.clone()
+        let spans = ranges_str.split(",")
+        for span in spans {
+            if try { std.text.split_once(span, "-")? } is .Ok(bounds) {
+                let start_s = bounds.before.clone()
+                let end_s = bounds.after.clone()
+                let start_opt: Option<u64> = try { std.num.parse_u64(start_s)? }
+                let .Some(start) = start_opt else {
+                    continue
+                }
+                let end_opt: Option<u64> = try { std.num.parse_u64(end_s)? }
+                let .Some(end) = end_opt else {
+                    continue
+                }
+                if start <= end {
+                    let url = "https://static-cdn.jtvnw.net/emoticons/v2/$id/default/dark/2.0"
+                    out.push(capillary_core.NativeEmoteRange {
+                        id: id.clone(),
+                        start,
+                        end,
+                        provider: .Twitch,
+                        url,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strips CTCP `\x01ACTION ...\x01` wrapper if present. Returns `(text, is_action)`.
+pub fn parse_action_text(text: str) -> (str, bool) {
+    let prefix = "\u{0001}ACTION "
+    let n = text.len()
+    if n >= 9 && text.starts_with(prefix) && text.byte(n - 1) == 1 {
+        let inner = text[8..n - 1].clone()
+        return (inner, true)
+    }
+    (text.clone(), false)
+}
+
+/// Removes `\r`, `\n`, and `\0` to prevent IRC command injection.
+pub fn sanitize_irc_field(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Removes `\r`, `\n`, `\0`, and ASCII whitespace for single-token IRC parameters.
+pub fn sanitize_irc_token(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Removes `\r`, `\n`, `\0`, ASCII whitespace, and `;` for single IRCv3 tag values.
+pub fn sanitize_irc_tag_value(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' || ch == ';' {
+            i += 1
+        } else if ch < 128 {
+            std.text.push_byte(mut out, ch)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Formats Twitch IRCv3 capability request line.
+pub fn format_cap_req() -> str {
+    "CAP REQ :twitch.tv/membership twitch.tv/tags twitch.tv/commands\r\n"
+}
+
+/// Formats `PASS` wire line with injection sanitization.
+pub fn format_pass(token: str) -> str {
+    let safe = sanitize_irc_token(token)
+    "PASS $safe\r\n"
+}
+
+/// Formats `NICK` wire line with lowercase ASCII and injection sanitization.
+pub fn format_nick(nick: str) -> str {
+    let safe = capillary_core.ascii_lower_str(sanitize_irc_token(nick))
+    "NICK $safe\r\n"
+}
+
+/// Formats `JOIN #<channel>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_join(channel: str) -> str {
+    let chan = capillary_core.normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    "JOIN #$chan\r\n"
+}
+
+/// Formats `PART #<channel>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_part(channel: str) -> str {
+    let chan = capillary_core.normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    "PART #$chan\r\n"
+}
+
+/// Formats `PRIVMSG #<channel> :<text>` wire line. Returns `""` if channel normalizes to empty.
+pub fn format_privmsg(channel: str, text: str) -> str {
+    let chan = capillary_core.normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    let safe = sanitize_irc_field(text)
+    "PRIVMSG #$chan :$safe\r\n"
+}
+
+/// Formats `@reply-parent-msg-id=<id> PRIVMSG #<channel> :<text>` wire line.
+/// Falls back to plain `format_privmsg` when `parent_msg_id` sanitizes to empty.
+pub fn format_reply_privmsg(channel: str, parent_msg_id: str, text: str) -> str {
+    let safe_id = sanitize_irc_tag_value(parent_msg_id)
+    if safe_id.is_empty() {
+        return format_privmsg(channel, text)
+    }
+    let chan = capillary_core.normalize_channel(channel)
+    if chan.is_empty() {
+        return ""
+    }
+    let safe = sanitize_irc_field(text)
+    "@reply-parent-msg-id=$safe_id PRIVMSG #$chan :$safe\r\n"
+}
+
+/// Formats `PONG :<payload>` wire line with injection sanitization.
+pub fn format_pong(payload: str) -> str {
+    let safe = sanitize_irc_field(payload)
+    "PONG :$safe\r\n"
+}

@@ -1,0 +1,264 @@
+namespace capillary_source_twitch
+
+test "twitch_caps reflects auth gating and full feature set" {
+    let raw = twitch_raw_caps()
+    assert(raw.platform == .Twitch)
+    assert(raw.can_read_anon())
+    assert(raw.can_send())
+    assert(raw.can_reply())
+    assert(raw.can_moderate())
+    assert(raw.emotes.supports_provider(.SevenTvGlobal))
+    assert(raw.emotes.supports_provider(.BttvChannel))
+    assert(raw.emotes.supports_provider(.FfzGlobal))
+    assert(raw.emotes.supports_provider(.Twitch))
+
+    let anon = twitch_caps(false)
+    assert(anon.can_read_anon())
+    assert(!anon.can_send())
+    assert(!anon.can_reply())
+    assert(!anon.can_moderate())
+
+    let authed = twitch_caps(true)
+    assert(authed.can_send())
+    assert(authed.can_reply())
+    assert(authed.can_moderate())
+}
+
+test "irc parse handles privmsg tags, bits, replies, actions, and normalizes source" {
+    let line = "@badge-info=;badges=moderator/1,subscriber/12;bits=100;color=#1E90FF;display-name=Alice;emotes=25:0-4;first-msg=1;id=msg-1;reply-parent-msg-id=parent-9;reply-parent-user-login=bob;reply-parent-display-name=Bob;reply-parent-msg-body=hello\\sthere;tmi-sent-ts=1700000000123 :alice!alice@alice.tmi.twitch.tv PRIVMSG #XqC :Kappacheer100"
+    let .Some(cmd) = parse_irc_command(line) else {
+        fail capillary_media.NetError.Parse("expected PRIVMSG")
+    }
+    let .Some(msg) = irc_command_to_chat_message(move cmd) else {
+        fail capillary_media.NetError.Parse("expected ChatMessage")
+    }
+    assert(msg.source == capillary_core.ChannelId { platform: .Twitch, channel: "xqc" })
+    assert(msg.id == "msg-1")
+    assert(msg.author == "alice")
+    assert(msg.display_name == "Alice")
+    assert(msg.badges.len() == 2)
+    assert(msg.badges[0].name == "moderator")
+    assert(msg.native_emotes.len() == 1)
+    assert(msg.native_emotes[0].id == "25")
+    assert(msg.native_emotes[0].provider == .Twitch)
+    assert(msg.is_first_msg)
+    assert(msg.timestamp_ms == 1700000000123)
+    assert(msg.reply is .Some(r) && r.source.platform == .Twitch && r.source.channel == "xqc" && r.parent_msg_id == "parent-9" && r.parent_body == "hello there")
+    assert(msg.monetary is .Some(m) && m.amount_label == "100 bits" && m.currency == "BITS")
+
+    let action_line = ":bob!bob@bob.tmi.twitch.tv PRIVMSG #xqc :\u{0001}ACTION waves\u{0001}"
+    let .Some(acmd) = parse_irc_command(action_line) else {
+        fail capillary_media.NetError.Parse("expected action PRIVMSG")
+    }
+    let .Some(amsg) = irc_command_to_chat_message(move acmd) else {
+        fail capillary_media.NetError.Parse("expected action ChatMessage")
+    }
+    assert(amsg.kind == .Action)
+    assert(amsg.raw_text == "waves")
+}
+
+test "irc format helpers sanitize injection and build wire lines" {
+    assert(unescape_tag_value("a\\sb\\:c\\\\d\\re\\n") == "a b;c\\d\re\n")
+    assert(sanitize_irc_field("hi\r\nQUIT\0") == "hiQUIT")
+    assert(sanitize_irc_token("tok en\r\n") == "token")
+    assert(sanitize_irc_tag_value("id;evil \t\r\n") == "idevil")
+    assert(format_cap_req().contains("twitch.tv/tags"))
+    assert(format_pass("oauth:abc\r\n") == "PASS oauth:abc\r\n")
+    assert(format_nick("MyNick\n") == "NICK mynick\r\n")
+    assert(format_join("#Forsen") == "JOIN #forsen\r\n")
+    assert(format_part("Forsen") == "PART #forsen\r\n")
+    assert(format_privmsg("#Forsen", "hi\r\nQUIT") == "PRIVMSG #forsen :hiQUIT\r\n")
+    assert(format_reply_privmsg("#Forsen", "p-1;bad", "yo") == "@reply-parent-msg-id=p-1bad PRIVMSG #forsen :yo\r\n")
+    assert(format_pong("tmi.twitch.tv\r\n") == "PONG :tmi.twitch.tv\r\n")
+}
+
+test "irc ws multi-line framing and strict command validation" {
+    let lines: Vec<str> = split_irc_lines("PING :tmi.twitch.tv\r\n:u!u@u.tmi.twitch.tv PRIVMSG #chan :hi\r\n\r\n")
+    assert(lines.len() == 2)
+    assert(lines[0] == "PING :tmi.twitch.tv")
+    assert(lines[1] == ":u!u@u.tmi.twitch.tv PRIVMSG #chan :hi")
+
+    assert(ws_format_cap_req().contains("twitch.tv/tags"))
+    assert(ws_format_pass("oauth:abc")? == "PASS oauth:abc")
+    assert(ws_format_pass("abc")? == "PASS oauth:abc")
+    assert(ws_format_nick("justinfan12345")? == "NICK justinfan12345")
+    assert(ws_format_join("#Forsen")? == "JOIN #forsen")
+    assert(ws_format_part("Forsen")? == "PART #forsen")
+    assert(ws_format_privmsg("#Forsen", "Kappa")? == "PRIVMSG #forsen :Kappa")
+    assert(ws_format_pong("tmi.twitch.tv")? == "PONG :tmi.twitch.tv")
+    assert(ws_format_reply_privmsg("#xQc", "abc-123-def", "hello chat")? == "@reply-parent-msg-id=abc-123-def PRIVMSG #xqc :hello chat")
+    assert((try ws_format_reply_privmsg("#xqc", "", "hi")) is .Err(_))
+    assert((try ws_format_reply_privmsg("#xqc", "bad;tag", "hi")) is .Err(_))
+    assert((try ws_format_privmsg("#chan", "hi\r\nQUIT")) is .Err(_))
+}
+
+test "irc tls drain_complete_lines reassembles split frames" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("PING :tmi.tw")
+    let l1 = drain_complete_lines(mut buf)
+    assert(l1.is_empty())
+    buf.push_str("itch.tv\r\n:u!u@u.tmi.twitch.tv PRIVMSG #xqc :Pog\r\npartial")
+    let l2 = drain_complete_lines(mut buf)
+    assert(l2.len() == 2)
+    assert(l2[0] == "PING :tmi.twitch.tv")
+    assert(l2[1] == ":u!u@u.tmi.twitch.tv PRIVMSG #xqc :Pog")
+    buf.push_str(" line\r\n")
+    let l3 = drain_complete_lines(mut buf)
+    assert(l3.len() == 1)
+    assert(l3[0] == "partial line")
+}
+
+test "tls12 prf and aead seal/open round-trip" {
+    let secret: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let seed: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]
+    let a = tls12_prf(false, secret, "master secret", seed, 48)
+    let b = tls12_prf(false, secret, "master secret", seed, 48)
+    let c = tls12_prf(false, secret, "key expansion", seed, 48)
+    assert(a.len() == 48)
+    assert(a == b)
+    assert(a != c)
+    let s384 = tls12_prf(true, secret, "master secret", seed, 48)
+    assert(s384.len() == 48)
+    assert(s384 != a)
+
+    let key: [u8; 16] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]
+    let iv: [u8; 4] = [0xA1, 0xB2, 0xC3, 0xD4]
+    let msg = std.bytes.of_str("PRIVMSG #xqc :hello\r\n")
+    let frag = std.bytes.Bytes.new()
+    tls12_aead_seal(key, iv, 7, 23, msg.view_of(), mut frag)?
+    let plain = std.bytes.Bytes.new()
+    tls12_aead_open(key, iv, 7, 23, frag.view_of(), mut plain)?
+    assert(plain.view_of() == msg.view_of())
+
+    let bad = std.bytes.Bytes.new()
+    let bad_res: Result<(), capillary_media.NetError> = try {
+        tls12_aead_open(key, iv, 8, 23, frag.view_of(), mut bad)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    assert(bad_res.is_err())
+}
+
+test "twitch validate_token sets platform Twitch and rejects 401" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/oauth2/validate",
+            200,
+            "{\"login\":\"streamer\",\"user_id\":\"777\",\"scopes\":[\"chat:read\",\"chat:edit\"]}",
+        )
+        let creds: capillary_core.AuthCredentials = validate_token("oauth:tok_abc")?
+        assert(creds.platform == .Twitch)
+        assert(creds.login == "streamer")
+        assert(creds.user_id == "777")
+        assert(creds.access_token == "tok_abc")
+        assert(creds.scopes == ["chat:read", "chat:edit"])
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/oauth2/validate", 401, "{\"status\":401,\"message\":\"invalid access token\"}")
+        assert((try validate_token("bad_tok")) is .Err(_))
+    }
+}
+
+test "twitch device code flow, implicit url, and anon nick" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/oauth2/device",
+            200,
+            "{\"device_code\":\"dev123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}",
+        )
+        let started: DeviceCodeResponse = start_device_flow("cid123")?
+        assert(started.device_code == "dev123")
+        assert(started.user_code == "ABCD-EFGH")
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/oauth2/token", 400, "{\"status\":400,\"message\":\"authorization_pending\"}")
+        assert(poll_device_token("cid123", "dev123")? == .Pending)
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/oauth2/token",
+            200,
+            "{\"access_token\":\"newtok\",\"refresh_token\":\"reftok\",\"scope\":[\"chat:read\",\"chat:edit\"]}",
+        )
+        assert(poll_device_token("cid123", "dev123")? == .Authorized {
+            access_token: "newtok",
+            refresh_token: .Some("reftok"),
+            scopes: ["chat:read", "chat:edit"],
+        })
+    }
+
+    assert(parse_device_poll_response(400, "{\"message\":\"expired_token\"}")? == .Expired)
+    assert(parse_device_poll_response(400, "{\"error\":\"access_denied\"}")? == .Denied)
+    assert(parse_device_poll_response(400, "{\"message\":\"slow_down\"}")? == .SlowDown)
+
+    let url: str = build_implicit_auth_url("my client", "http://localhost:8080/cb")
+    assert(url.contains("client_id=my%20client"))
+    assert(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcb"))
+    assert(generate_anon_nick(42) == "justinfan00042")
+    assert(generate_anon_nick(123456) == "justinfan23456")
+}
+
+test "helix usercard, auth failure notice, and eventsub parsers" {
+    let ujson = "[{\"id\":\"275129193\",\"banned\":true,\"login\":\"alice\",\"displayName\":\"Alice\",\"bio\":\"hello\",\"createdAt\":\"2020-01-01\",\"followers\":1234,\"chatColor\":\"#FF00AA\",\"logo\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-600x600.png\",\"roles\":{\"isPartner\":true,\"isAffiliate\":false,\"isStaff\":false}}]"
+    assert(parse_ivr_user_profile(ujson) is .Some(p)
+        && p.id == "275129193"
+        && p.is_banned
+        && p.display_name == "Alice"
+        && p.followers == 1234
+        && p.is_partner
+        && p.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-70x70.png")
+
+    let sa_active = "{\"statusHidden\":false,\"followedAt\":\"2020-05-10T00:00:00Z\",\"streak\":{\"months\":6},\"cumulative\":{\"months\":14},\"meta\":{\"type\":\"paid\",\"tier\":\"1\"}}"
+    let rel1 = parse_ivr_subage(sa_active)
+    assert(rel1.sub_active && rel1.sub_months == 14 && rel1.sub_streak == 6 && rel1.sub_tier == "1" && rel1.sub_type == "paid")
+
+    assert(is_irc_auth_failure_notice("Login authentication failed"))
+    assert(is_irc_auth_failure_notice("Improperly formatted auth"))
+    assert(!is_irc_auth_failure_notice("Welcome to Twitch"))
+
+    let welcome = "{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"sess-1\"}}}"
+    assert(parse_eventsub_message(welcome) == .SessionWelcome { session_id: "sess-1" })
+
+    let poll = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.poll.begin\"},\"payload\":{\"event\":{\"id\":\"p1\",\"broadcaster_user_login\":\"xQc\",\"title\":\"Game?\",\"choices\":[{\"title\":\"A\",\"votes\":10},{\"title\":\"B\",\"votes\":20}]}}}"
+    assert(parse_eventsub_message(poll) is .Notification { channel, event, .. }
+        && channel == "xqc"
+        && event is .Some(ev)
+        && ev.kind == .Poll
+        && ev.summary.contains("A (10)"))
+
+    let hype = "{\"metadata\":{\"message_type\":\"notification\",\"subscription_type\":\"channel.hype_train.begin\"},\"payload\":{\"event\":{\"id\":\"h1\",\"broadcaster_user_login\":\"xqc\",\"level\":3,\"progress\":120,\"goal\":500}}}"
+    assert(parse_eventsub_message(hype) is .Notification { event, .. } && event is .Some(hv) && hv.kind == .HypeTrain && hv.title == "Hype Train Lv 3")
+}
+
+test "stream status, pinned messages, and recent messages" {
+    let live = "[{\"logo\":\"https://static-cdn.jtvnw.net/jtv_user_pictures/xqc-600x600.jpeg\",\"stream\":{\"title\":\"big stream\",\"viewersCount\":41641,\"game\":{\"displayName\":\"Just Chatting\"}}}]"
+    let st = parse_ivr_stream_status(live)?
+    assert(st.is_live && st.viewer_count == 41641 && st.game == "Just Chatting")
+    assert(st.logo_url == "https://static-cdn.jtvnw.net/jtv_user_pictures/xqc-70x70.jpeg")
+
+    let pin_json = "{\"data\":{\"channel\":{\"pinnedChatMessages\":{\"edges\":[{\"node\":{\"id\":\"p42\",\"pinnedBy\":{\"displayName\":\"ModAlice\",\"login\":\"modalice\"},\"pinnedMessage\":{\"sender\":{\"displayName\":\"xQc\",\"login\":\"xqc\"},\"content\":{\"text\":\"Welcome!\"}}}}]}}}}"
+    assert(parse_gql_pinned_message(pin_json)? is .Some(pm) && pm.id == "p42" && pm.pinned_by == "ModAlice" && pm.text == "Welcome!")
+
+    let payload = "{\"messages\":[\"@historical=1;rm-received-ts=1700000001000;id=m1;display-name=Alice :alice!alice@alice.tmi.twitch.tv PRIVMSG #xqc :hi chat\",\"@historical=1;rm-deleted=1;tmi-sent-ts=1700000002000;id=m2;display-name=Bob :bob!bob@bob.tmi.twitch.tv PRIVMSG #xqc :bad msg\",\"@historical=1;tmi-sent-ts=1700000003000;id=m3;msg-id=sub;system-msg=Carol\\\\ssubscribed;login=carol :tmi.twitch.tv USERNOTICE #xqc :pog\",\":tmi.twitch.tv CLEARCHAT #xqc :spammer\"],\"error\":null,\"error_code\":null}"
+    let parsed = parse_recent_messages_json(payload)?
+    assert(parsed.len() == 3)
+    assert(parsed[0].source == capillary_core.ChannelId { platform: .Twitch, channel: "xqc" })
+    assert(parsed[0].is_historical && !parsed[0].deleted && parsed[0].timestamp_ms == 1700000001000)
+    assert(parsed[1].deleted && parsed[1].timestamp_ms == 1700000002000)
+    assert(parsed[2].kind == .UserNotice)
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v2/recent-messages/xqc", 200, payload)
+        let fetched = fetch_recent_messages("xQc", 50)?
+        assert(fetched.len() == 3)
+        assert(fetched[0].source.platform == .Twitch)
+
+        http.ClientStubCtrl.on_get("/api/v2/recent-messages/missing", 404, "{}")
+        assert(fetch_recent_messages("missing", 25)?.is_empty())
+        assert(fetch_recent_messages("xqc", 0)?.is_empty())
+    }
+}

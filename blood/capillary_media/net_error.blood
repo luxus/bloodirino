@@ -1,0 +1,144 @@
+namespace capillary_media
+
+/// Errors returned by network, JSON parsing, image decoding, and WebSocket operations.
+@derive(Eq, Show)
+pub enum NetError {
+    Http(str)
+    Parse(str)
+    InvalidUrl(str)
+    TooLarge
+    Io(str)
+    ImageDecode(str)
+    WebSocket(str)
+    Unauthorized(str)
+}
+
+/// Lowercases ASCII letters in `s`.
+pub fn ascii_lower_copy(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn extract_https_host(url: str) -> str fails { NetError } {
+    if !url.starts_with("https://") {
+        fail .InvalidUrl("URL must use https scheme")
+    }
+    let rest: str = url[8..url.len()]
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let ch: u8 = rest.byte(i)
+        if ch == 64 {
+            fail .InvalidUrl("userinfo not permitted in CDN URL")
+        }
+        if ch == 47 || ch == 63 || ch == 35 {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        fail .InvalidUrl("empty host in CDN URL")
+    }
+    ascii_lower_copy(rest[0..end])
+}
+
+/// Validates that `url` uses `https://` and matches `expected_host` exactly.
+pub fn validate_https_host(url: str, expected_host: str) fails { NetError } {
+    let host: str = extract_https_host(url)?
+    if host != ascii_lower_copy(expected_host) {
+        fail .InvalidUrl("unexpected CDN host: $host")
+    }
+}
+
+/// Extracts a string field from a JSON object, returning `""` when missing or non-string.
+pub fn json_str_or_empty(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Extracts a boolean field from a JSON object, returning `false` when missing or non-bool.
+pub fn json_bool_or_false(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// Returns `true` when `s` is non-empty and contains only ASCII decimal digits.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a cache filename component (ASCII alphanumeric, `-`, `_` only).
+pub fn sanitize_cache_component(s: str) -> str fails { NetError } {
+    if s.is_empty() {
+        fail .InvalidUrl("empty cache key component")
+    }
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        let ok: bool = (ch >= 65 && ch <= 90)
+            || (ch >= 97 && ch <= 122)
+            || (ch >= 48 && ch <= 57)
+            || ch == 45
+            || ch == 95
+        if !ok {
+            fail .InvalidUrl("invalid character in cache key component")
+        }
+    }
+    s.clone()
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 45
+        || b == 95
+        || b == 46
+        || b == 126
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+/// Percent-encodes a string for URL query parameters or `application/x-www-form-urlencoded` bodies.
+pub fn percent_encode_query(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_unreserved_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 15))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes an HTTP response body as strict UTF-8 text.
+pub fn response_body_str(resp: http.ClientResponse) -> str fails { NetError } {
+    try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("HTTP response body is not valid UTF-8"),
+    }
+}
