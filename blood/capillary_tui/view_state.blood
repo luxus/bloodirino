@@ -1,0 +1,496 @@
+namespace capillary_tui
+
+/// Interactive UI messages emitted by clickable widgets in the pure TUI view.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    SelectTab(u64)
+    JoinPrompt
+    ToggleScroll
+    ReplyToMessage(u64)
+    CancelReply
+    ContextAction(u64)
+    Noop
+}
+
+/// Pure snapshot of an emote's image metadata and Kitty upload state for view rendering.
+@derive(Eq, Show)
+pub struct TuiEmoteInfo {
+    pub id: str
+    pub code: str
+    pub width: u32
+    pub height: u32
+    pub decoded: bool
+    pub kitty_id: u32
+}
+
+/// Per-feed tab state rendered by the pure view modules.
+@derive(Eq)
+pub struct TuiFeedTab {
+    pub name: str
+    pub sources: Vec<capillary_core.ChannelId>
+    pub send_target: capillary_core.SendTarget
+    pub conn_state: capillary_core.ChannelConnState
+    pub messages: Vec<capillary_core.ChatMessage>
+    pub unread: u64
+    pub mentions: u64
+    pub scroll_offset: u64
+    pub reply_target: Option<capillary_core.ReplyInfo> = .None
+    pub stream_status: capillary_core.StreamStatus = capillary_core.StreamStatus {}
+    pub live_event: Option<capillary_core.ChannelLiveEvent> = .None
+    pub show_clock: bool = true
+    pub hide_input: bool = false
+}
+
+/// Returns `true` when this feed merges two or more sources.
+pub fn TuiFeedTab.is_merged(tab: TuiFeedTab) -> bool {
+    tab.sources.len() > 1
+}
+
+/// Returns `true` when this feed includes two or more sources on `platform`.
+pub fn TuiFeedTab.has_same_platform_multi(tab: TuiFeedTab, platform: capillary_caps.Platform) -> bool {
+    let count: u64 = 0
+    for i in 0..tab.sources.len() {
+        if tab.sources[i].platform == platform {
+            count += 1
+            if count >= 2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the primary source of this feed, if any.
+pub fn TuiFeedTab.primary_source(tab: TuiFeedTab) -> Option<capillary_core.ChannelId> {
+    if tab.sources.is_empty() {
+        return .None
+    }
+    .Some(tab.sources[0].clone())
+}
+
+/// Pure UI state snapshot shared between the live loop, `--demo`, and headless tests.
+pub struct TuiState {
+    pub tabs: Vec<TuiFeedTab>
+    pub active_tab: u64
+    pub input_buf: str
+    pub input_cursor: u64
+    pub auth_statuses: Map<u32, capillary_core.AuthStatus>
+    pub platform_auth: Map<u32, bool>
+    pub source_caps: Map<u32, capillary_caps.SourceCaps>
+    pub output_caps: capillary_caps.OutputCaps
+    pub kitty_mode: capillary_core.KittyMode
+    pub emote_count: u64
+    pub emotes: Map<str, TuiEmoteInfo>
+    pub status_notice: str
+    pub single_pane: bool = false
+    pub mention_sound: bool = true
+    pub input_history: Vec<str> = []
+    pub history_idx: Option<u64> = .None
+    pub history_draft: str = ""
+    pub comp_matches: Vec<str> = []
+    pub comp_idx: u64 = 0
+    pub comp_word_start: u64 = 0
+    pub comp_word_end: u64 = 0
+    pub search_mode: bool = false
+    pub search_query: str = ""
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    pub context_menu: Option<UserContextMenu> = .None
+}
+
+/// Direct Kitty Graphics Protocol placement emitted by `render_tui` for post-flush overlay writes.
+@derive(Eq, Show)
+pub struct PlannedEmotePlacement {
+    pub emote_id: str
+    pub kitty_id: u32
+    pub row_1based: u16
+    pub col_1based: u16
+    pub cols: u16
+    pub rows: u16
+}
+
+/// Styled run inside one wrapped chat line.
+@derive(Eq, Show)
+pub struct StyledSpan {
+    pub text: str
+    pub fg: tui.Color
+    pub bg: tui.Color
+    pub bold: bool
+    pub dim: bool
+    pub italic: bool
+    pub underline: bool = false
+}
+
+/// Emote coordinate relative to the start of a wrapped line.
+@derive(Eq, Show)
+pub struct WrappedEmote {
+    pub emote_id: str
+    pub kitty_id: u32
+    pub col_offset: u16
+    pub cols: u16
+}
+
+/// One visual wrapped row in the chat pane with precomputed Kitty placement offsets.
+@derive(Eq)
+pub struct WrappedLine {
+    pub spans: Vec<StyledSpan>
+    pub emotes: Vec<WrappedEmote>
+    pub col_width: u64
+    pub msg_index: Option<u64> = .None
+    pub is_reply_selected: bool = false
+}
+
+priv fn init_default_source_caps() -> Map<u32, capillary_caps.SourceCaps> {
+    let m: Map<u32, capillary_caps.SourceCaps> = Map.new()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        let p = all[i]
+        m.insert(p.to_u32(), capillary_caps.default_source_caps(p))
+    }
+    m
+}
+
+priv fn init_default_auth_statuses() -> Map<u32, capillary_core.AuthStatus> {
+    let m: Map<u32, capillary_core.AuthStatus> = Map.new()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        let p = all[i]
+        let nick = if p == .Twitch { "justinfan" } else { "anon" }
+        m.insert(p.to_u32(), .Anonymous { platform: p, nick })
+    }
+    m
+}
+
+/// Builds default `OutputCaps` for a TUI session given its Kitty mode and overlay/Rex flags.
+priv fn default_tui_output_caps(
+    kitty_mode: capillary_core.KittyMode,
+    in_rex: bool,
+    overlay: bool,
+) -> capillary_caps.OutputCaps {
+    let inline = kitty_mode == .Direct || kitty_mode == .Unicode
+    capillary_caps.OutputCaps.tui(capillary_caps.TuiOutputOptions {
+        inline_images: inline,
+        animated: inline,
+        in_rex,
+        overlay,
+    })
+}
+
+/// Creates an empty `TuiState` with default platform capabilities and requested Kitty mode.
+pub fn TuiState.new(kitty_mode: capillary_core.KittyMode) -> TuiState {
+    TuiState {
+        tabs: Vec.new(),
+        active_tab: 0,
+        input_buf: "",
+        input_cursor: 0,
+        auth_statuses: init_default_auth_statuses(),
+        platform_auth: Map.new(),
+        source_caps: init_default_source_caps(),
+        output_caps: default_tui_output_caps(kitty_mode, false, false),
+        kitty_mode,
+        emote_count: 0,
+        emotes: Map.new(),
+        status_notice: "",
+    }
+}
+
+/// Returns the raw `SourceCaps` registered for `platform`.
+pub fn TuiState.source_caps_for(s: TuiState, platform: capillary_caps.Platform) -> capillary_caps.SourceCaps {
+    s.source_caps.lookup(platform.to_u32()) ?? capillary_caps.default_source_caps(platform)
+}
+
+/// Returns `true` when `platform` is currently authenticated.
+pub fn TuiState.is_platform_authed(s: TuiState, platform: capillary_caps.Platform) -> bool {
+    s.platform_auth.lookup(platform.to_u32()) ?? false
+}
+
+/// Returns effective `SourceCaps` for `platform` respecting auth state.
+pub fn TuiState.effective_caps_for(s: TuiState, platform: capillary_caps.Platform) -> capillary_caps.SourceCaps {
+    s.source_caps_for(platform).effective_for_auth(s.is_platform_authed(platform))
+}
+
+/// Computes aggregated `FeedCaps` for the active feed's `send_target`.
+pub fn TuiState.active_send_caps(s: TuiState) -> capillary_caps.FeedCaps {
+    if s.active_tab >= s.tabs.len() {
+        return capillary_caps.FeedCaps.compute([])
+    }
+    let tab = s.tabs[s.active_tab]
+    let list: Vec<capillary_caps.SourceCaps> = []
+    match tab.send_target {
+        .Single(cid) => {
+            list.push(s.effective_caps_for(cid.platform))
+        }
+        .AllWritable => {
+            for i in 0..tab.sources.len() {
+                list.push(s.effective_caps_for(tab.sources[i].platform))
+            }
+        }
+    }
+    capillary_caps.FeedCaps.compute(list.view_of())
+}
+
+/// Adds a single-source feed tab if not already present and returns its index.
+pub fn TuiState.ensure_tab(
+    mut s: TuiState,
+    source: capillary_core.ChannelId,
+    conn_state: capillary_core.ChannelConnState,
+) -> u64 {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].sources.len() == 1 && s.tabs[i].sources[0] == source {
+            return i
+        }
+    }
+    let idx = s.tabs.len()
+    s.tabs.push(TuiFeedTab {
+        name: source.display_label(),
+        sources: [source.clone()],
+        send_target: .Single(source.clone()),
+        conn_state,
+        messages: Vec.new(),
+        unread: 0,
+        mentions: 0,
+        scroll_offset: 0,
+    })
+    idx
+}
+
+/// Adds a merged feed tab combining `sources` under `name` and returns its index.
+pub fn TuiState.ensure_merged_tab(
+    mut s: TuiState,
+    name: str,
+    sources: Vec<capillary_core.ChannelId>,
+    conn_state: capillary_core.ChannelConnState,
+) -> u64 {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].name == name {
+            return i
+        }
+    }
+    let target: capillary_core.SendTarget = if sources.len() == 1 {
+        .Single(sources[0].clone())
+    } else {
+        .AllWritable
+    }
+    let idx = s.tabs.len()
+    s.tabs.push(TuiFeedTab {
+        name: name.clone(),
+        sources: sources.clone(),
+        send_target: target,
+        conn_state,
+        messages: Vec.new(),
+        unread: 0,
+        mentions: 0,
+        scroll_offset: 0,
+    })
+    idx
+}
+
+/// Returns the active tab's display name, or empty string if no tabs exist.
+pub fn TuiState.active_tab_name(s: TuiState) -> str {
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].name.clone()
+    } else {
+        ""
+    }
+}
+
+/// Selects tab `idx` (clamped) and clears its unread and mention counters.
+pub fn TuiState.select_tab(mut s: TuiState, idx: u64) {
+    if s.tabs.is_empty() {
+        s.active_tab = 0
+        return
+    }
+    let target = if idx >= s.tabs.len() { s.tabs.len() - 1 } else { idx }
+    s.active_tab = target
+    s.tabs[target].unread = 0
+    s.tabs[target].mentions = 0
+}
+
+/// Cycles to the next tab (wrapping around).
+pub fn TuiState.next_tab(mut s: TuiState) {
+    if s.tabs.len() <= 1 {
+        return
+    }
+    let next = (s.active_tab + 1) % s.tabs.len()
+    s.select_tab(next)
+}
+
+/// Cycles to the previous tab (wrapping around).
+pub fn TuiState.prev_tab(mut s: TuiState) {
+    if s.tabs.len() <= 1 {
+        return
+    }
+    let prev = if s.active_tab == 0 { s.tabs.len() - 1 } else { s.active_tab - 1 }
+    s.select_tab(prev)
+}
+
+/// Scrolls the active tab upward by `lines` rows.
+pub fn TuiState.scroll_up(mut s: TuiState, lines: u64) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    s.tabs[s.active_tab].scroll_offset += lines
+}
+
+/// Scrolls the active tab downward by `lines` rows, pinning at `0`.
+pub fn TuiState.scroll_down(mut s: TuiState, lines: u64) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    let cur = s.tabs[s.active_tab].scroll_offset
+    s.tabs[s.active_tab].scroll_offset = if lines >= cur { 0 } else { cur - lines }
+}
+
+/// Resumes live auto-scroll at the bottom of the active tab.
+pub fn TuiState.scroll_to_bottom(mut s: TuiState) {
+    if s.active_tab >= s.tabs.len() {
+        return
+    }
+    s.tabs[s.active_tab].scroll_offset = 0
+}
+
+/// Appends a message to `tab_idx`, incrementing unread/mention badges when hidden or scrolled up.
+pub fn TuiState.push_message(mut s: TuiState, tab_idx: u64, move msg: capillary_core.ChatMessage) {
+    if tab_idx >= s.tabs.len() {
+        return
+    }
+    let is_mention = msg.is_mention
+    let active = tab_idx == s.active_tab
+    let paused = s.tabs[tab_idx].scroll_offset > 0
+    s.tabs[tab_idx].messages.push(move msg)
+    if !active || paused {
+        s.tabs[tab_idx].unread += 1
+        if is_mention {
+            s.tabs[tab_idx].mentions += 1
+        }
+    }
+}
+
+/// Inserts sanitized text into the input buffer at the end/cursor position.
+pub fn TuiState.input_insert(mut s: TuiState, text: str) {
+    let clean = sanitize_control_chars(text)
+    if clean.is_empty() {
+        return
+    }
+    s.input_buf.push(clean)
+    s.input_cursor = s.input_buf.len()
+}
+
+/// Deletes one UTF-8 scalar before the end of the input buffer.
+pub fn TuiState.input_backspace(mut s: TuiState) {
+    let len = s.input_buf.len()
+    if len == 0 {
+        return
+    }
+    let prev = std.text.char_start_before(s.input_buf, len)
+    let next = s.input_buf[0..prev].clone()
+    s.input_buf = next
+    s.input_cursor = s.input_buf.len()
+}
+
+/// Takes and clears the current input buffer contents.
+pub fn TuiState.input_take(mut s: TuiState) -> str {
+    let out = s.input_buf.clone()
+    s.input_buf = ""
+    s.input_cursor = 0
+    out
+}
+
+/// Strips ASCII control characters (`< 0x20` and `0x7F`) while preserving valid UTF-8 scalars so
+/// untrusted chat messages cannot inject ANSI escapes.
+pub fn sanitize_control_chars(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.c >= 32 && dec.c != 127 && dec.c != 847 && dec.c != 917504 {
+            std.text.push_char(mut out, dec.c)
+        }
+        pos += dec.len
+    }
+    out
+}
+
+/// Formats a Unix millisecond timestamp as UTC `HH:MM`.
+pub fn format_timestamp_hhmm(ts_ms: u64) -> str {
+    let secs_in_day = (ts_ms / 1000) % 86400
+    let hh = secs_in_day / 3600
+    let mm = (secs_in_day % 3600) / 60
+    "${hh / 10}${hh % 10}:${mm / 10}${mm % 10}"
+}
+
+/// Formats viewer counts compactly (`0`, `842`, `12.4k`, `125k`).
+pub fn format_viewer_count(count: u64) -> str {
+    if count < 1000 {
+        return "$count"
+    }
+    if count < 100000 {
+        let whole = count / 1000
+        let tenths = (count % 1000) / 100
+        return "$whole.${tenths}k"
+    }
+    "${count / 1000}k"
+}
+
+/// Registers decoded and pending badges and emotes referenced by visible feeds into `state.emotes`
+/// so wrapping reserves exact cell widths before images finish downloading (zero layout shift).
+pub fn sync_decoded_badge_entries(
+    app: capillary_core.AppState,
+    kitty_cache: capillary_kitty.KittyImageCache,
+    mut state: TuiState,
+) {
+    for fi in 0..app.feeds.len() {
+        let f = app.feeds[fi]
+        for mi in 0..f.messages.len() {
+            let m = f.messages[mi]
+            let src_key = m.source.key()
+            for bi in 0..m.badges.len() {
+                let b = m.badges[bi]
+                let key = "badge:$src_key:${b.name}/${b.version}"
+                if app.badges.resolve(m.source, b.name, b.version) is .Some(be) {
+                    if app.failed_emotes.contains(be.image_id) {
+                        let _ = state.emotes.remove(key)
+                    } else if app.decoded_emotes.get_view(be.image_id) is .Some(sz) {
+                        let kid = kitty_cache.lookup(be.image_id) ?? 0
+                        state.emotes.insert(key, TuiEmoteInfo {
+                            id: be.image_id.clone(),
+                            code: be.title.clone(),
+                            width: sz.width,
+                            height: sz.height,
+                            decoded: true,
+                            kitty_id: kid,
+                        })
+                    } else {
+                        state.emotes.insert(key, TuiEmoteInfo {
+                            id: be.image_id.clone(),
+                            code: be.title.clone(),
+                            width: 36,
+                            height: 36,
+                            decoded: false,
+                            kitty_id: 0,
+                        })
+                    }
+                }
+            }
+            for si in 0..m.segments.len() {
+                if m.segments[si] is .Emote { id, code, .. } {
+                    if app.failed_emotes.contains(id) {
+                        let _ = state.emotes.remove(id)
+                    } else if !app.decoded_emotes.contains(id) && !state.emotes.contains(id) {
+                        let (w, h): (u32, u32) = match app.emotes.lookup_by_id(id) {
+                            .Some(e) => (e.asset.width, e.asset.height)
+                            .None => (56u32, 56u32)
+                        }
+                        state.emotes.insert(id.clone(), TuiEmoteInfo {
+                            id: id.clone(),
+                            code: code.clone(),
+                            width: w,
+                            height: h,
+                            decoded: false,
+                            kitty_id: 0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}

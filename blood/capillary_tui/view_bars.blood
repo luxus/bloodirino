@@ -1,0 +1,321 @@
+namespace capillary_tui
+
+/// Computes the input bar target prefix label (e.g. `[TW] > `, `[KC] > `, `[YT] > `, `[X] > `,
+/// `[ALL 4] > `), its accent color, and the active `max_chars` limit from `SendTarget`.
+pub fn send_target_prefix(state: TuiState) -> (str, tui.Color, u64) {
+    if state.active_tab >= state.tabs.len() {
+        return ("[--] > ", tui.Color.rgb(145, 70, 255), 0)
+    }
+    let tab = state.tabs[state.active_tab]
+    let send_caps = state.active_send_caps()
+    match tab.send_target {
+        .Single(cid) => {
+            let tag = cid.platform.short_tag()
+            let col = platform_accent_tui_color(cid.platform)
+            let max_c = state.source_caps_for(cid.platform).limits.max_chars
+            ("[$tag] > ", col, max_c)
+        }
+        .AllWritable => {
+            let n = tab.sources.len()
+            let max_c = send_caps.max_send_chars
+            if max_c == 0 {
+                // Compute read-side minimum char limit so users still see a sensible counter pre-auth
+                let min_c: u64 = 0
+                for i in 0..n {
+                    let lim = state.source_caps_for(tab.sources[i].platform).limits.max_chars
+                    if lim > 0 && (min_c == 0 || lim < min_c) {
+                        min_c = lim
+                    }
+                }
+                max_c = min_c
+            }
+            ("[ALL $n] > ", tui.Color.rgb(190, 155, 255), max_c)
+        }
+    }
+}
+
+/// Renders the top multi-feed tab bar, recording any direct Kitty avatar placements.
+pub fn render_tab_bar(
+    state: TuiState,
+    mut placements: Vec<PlannedEmotePlacement>,
+    mut v: tui.View<UiMsg>,
+) {
+    let tab_bar_bg = tui.Color.rgb(24, 24, 31)
+    let active_tab_bg = tui.Color.rgb(48, 40, 68)
+    let allow_img = state.output_caps.has(capillary_caps.OUT_INLINE_IMAGES)
+
+    let tab_bar = v.open_row_keyed("tab_bar", tui.Box {
+        background: tab_bar_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        gap: 1,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    let tab_col_1based: u64 = 2
+    for i in 0..state.tabs.len() {
+        let tab = state.tabs[i]
+        let is_active = i == state.active_tab
+        let (dot, dot_col) = if tab.stream_status.is_live {
+            ("●", tui.Color.rgb(235, 4, 0))
+        } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
+            ("◐", tui.Color.rgb(255, 196, 0))
+        } else {
+            ("○", tui.Color.rgb(115, 115, 130))
+        }
+        let bg = if is_active { active_tab_bg } else { tab_bar_bg }
+        let name_fg = if is_active { tui.Color.rgb(255, 255, 255) } else { tui.Color.rgb(185, 185, 198) }
+        let avatar_key = "avatar_${tab.name}"
+        let avatar_opt: Option<view TuiEmoteInfo> = state.emotes.get_view(avatar_key)
+        let show_avatar = allow_img && avatar_opt is .Some(av) && av.decoded && av.kitty_id > 0 && (state.kitty_mode == .Direct || state.kitty_mode == .Unicode)
+        let label = if tab.is_merged() {
+            "${tab.name} (${tab.sources.len()})"
+        } else if tab.primary_source() is .Some(src) {
+            "${src.platform.short_tag()}:${tab.name}"
+        } else {
+            tab.name.clone()
+        }
+        let tg = v.open_row_keyed("tab_$i", tui.Box {
+            background: bg,
+            height: .Fixed { cells: 1 },
+            padding: tui.Insets { left: 1, right: 1 },
+        })
+        let used_cols: u64 = 1
+        v.rich(tui.TextOptions { background: bg }) { mut v =>
+            if show_avatar && avatar_opt is .Some(av) {
+                if state.kitty_mode == .Unicode {
+                    let (r, g, bl) = capillary_kitty.image_id_rgb(av.kitty_id)
+                    let ph = capillary_kitty.encode_unicode_placeholder_row(2, 0)
+                    v.span(ph, tui.Style { foreground: tui.Color.rgb(r, g, bl), background: bg })
+                } else {
+                    v.span("  ", tui.Style { background: bg })
+                    placements.push(PlannedEmotePlacement {
+                        emote_id: av.id.clone(),
+                        kitty_id: av.kitty_id,
+                        row_1based: 1,
+                        col_1based: (tab_col_1based + used_cols).to_u16(),
+                        cols: 2,
+                        rows: 1,
+                    })
+                }
+                v.span(" ", tui.Style { background: bg })
+                used_cols += 3
+            }
+            v.span("$dot ", tui.Style { foreground: dot_col, background: bg })
+            used_cols += 2
+            v.span(label, tui.Style { foreground: name_fg, background: bg, bold: is_active })
+            used_cols += display_col_len_with(label, v.width_method)
+            if tab.mentions > 0 {
+                let badge = " (!${tab.mentions})"
+                v.span(badge, tui.Style {
+                    foreground: tui.Color.rgb(255, 92, 92),
+                    background: bg,
+                    bold: true,
+                })
+                used_cols += display_col_len_with(badge, v.width_method)
+            } else if tab.unread > 0 {
+                let badge = " (${tab.unread})"
+                v.span(badge, tui.Style {
+                    foreground: tui.Color.rgb(145, 180, 255),
+                    background: bg,
+                })
+                used_cols += display_col_len_with(badge, v.width_method)
+            }
+        }
+        v.end(move tg)
+        v.on_click(UiMsg.SelectTab(i))
+        used_cols += 1
+        tab_col_1based += used_cols + 1
+    }
+
+    let add_g = v.open_row_keyed("tab_join_btn", tui.Box {
+        background: tab_bar_bg,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.text("[+ /join]", tui.TextOptions {
+        foreground: tui.Color.rgb(160, 140, 255),
+        background: tab_bar_bg,
+        bold: true,
+    })
+    v.end(move add_g)
+    v.on_click(UiMsg.JoinPrompt)
+    v.end(move tab_bar)
+}
+
+/// Renders the optional active live event banner (poll, prediction, hype train).
+pub fn render_event_banner(
+    lev: capillary_core.ChannelLiveEvent,
+    cols: u16,
+    mut v: tui.View<UiMsg>,
+) {
+    let (ev_badge, ev_bg, ev_fg) = match lev.kind {
+        .Poll => ("[POLL] ", tui.Color.rgb(34, 48, 72), tui.Color.rgb(125, 205, 255))
+        .Prediction => ("[PREDICTION] ", tui.Color.rgb(54, 34, 72), tui.Color.rgb(220, 165, 255))
+        .HypeTrain => ("[HYPE] ", tui.Color.rgb(74, 42, 22), tui.Color.rgb(255, 200, 110))
+    }
+    let ev_g = v.open_row_keyed("event_banner", tui.Box {
+        background: ev_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    let ev_line = if lev.summary.is_empty() { lev.title } else { "${lev.title} — ${lev.summary}" }
+    let ev_max = if cols.to_u64() > 16 { cols.to_u64() - 16 } else { 16 }
+    v.rich(tui.TextOptions { background: ev_bg }) { mut v =>
+        v.span(ev_badge, tui.Style { foreground: ev_fg, background: ev_bg, bold: true })
+        v.span(truncate_chars_with(sanitize_control_chars(ev_line), ev_max, v.width_method), tui.Style { foreground: tui.Color.rgb(238, 238, 245), background: ev_bg })
+    }
+    v.end(move ev_g)
+}
+
+/// Renders the optional paused-scroll banner.
+pub fn render_scroll_banner(mut v: tui.View<UiMsg>) {
+    let banner_bg = tui.Color.rgb(74, 52, 18)
+    let banner_g = v.open_row_keyed("scroll_banner", tui.Box {
+        background: banner_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .Center,
+    })
+    v.text("-- SCROLLED UP (End to resume) --", tui.TextOptions {
+        foreground: tui.Color.rgb(255, 224, 130),
+        background: banner_bg,
+        bold: true,
+    })
+    v.end(move banner_g)
+    v.on_click(UiMsg.ToggleScroll)
+}
+
+/// Renders the optional active reply target compose banner.
+pub fn render_reply_banner(
+    rt: capillary_core.ReplyInfo,
+    cols: u16,
+    mut v: tui.View<UiMsg>,
+) {
+    let reply_bar_bg = tui.Color.rgb(42, 34, 64)
+    let rbar_g = v.open_row_keyed("reply_banner", tui.Box {
+        background: reply_bar_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    let ruser_raw = if !rt.parent_display_name.is_empty() { rt.parent_display_name } else { rt.parent_user_login }
+    let ruser = sanitize_control_chars(ruser_raw)
+    let tag = rt.source.platform.short_tag()
+    let rprefix = "↳ [$tag] Replying to @$ruser"
+    let rbody = sanitize_control_chars(rt.parent_body)
+    let max_left = if cols.to_u64() > 20 { cols.to_u64() - 18 } else { 16 }
+    let rlabel = if rbody.is_empty() {
+        truncate_chars_with(rprefix, max_left, v.width_method)
+    } else {
+        let plen = display_col_len_with(rprefix, v.width_method)
+        if max_left > plen + 4 {
+            let pview = truncate_chars_with(rbody, max_left - plen - 2, v.width_method)
+            "$rprefix: $pview"
+        } else {
+            truncate_chars_with(rprefix, max_left, v.width_method)
+        }
+    }
+    v.text(rlabel, tui.TextOptions {
+        foreground: tui.Color.rgb(215, 200, 255),
+        background: reply_bar_bg,
+        italic: true,
+    })
+    v.text("[Esc / ×]", tui.TextOptions {
+        foreground: tui.Color.rgb(180, 165, 220),
+        background: reply_bar_bg,
+    })
+    v.end(move rbar_g)
+    v.on_click(UiMsg.CancelReply)
+}
+
+/// Renders the optional search filter bar.
+pub fn render_search_bar(state: TuiState, mut v: tui.View<UiMsg>) {
+    let search_bg = tui.Color.rgb(32, 36, 52)
+    let sg = v.open_row_keyed("search_bar", tui.Box {
+        background: search_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.rich(tui.TextOptions { background: search_bg }) { mut v =>
+        v.span("Search: ", tui.Style { foreground: tui.Color.rgb(125, 205, 255), background: search_bg, bold: true })
+        v.span(state.search_query, tui.Style { foreground: tui.Color.rgb(240, 240, 248), background: search_bg })
+        if state.search_mode {
+            v.span("▏", tui.Style { foreground: tui.Color.rgb(125, 205, 255), background: search_bg, bold: true })
+        }
+    }
+    v.text(if state.search_mode { "Enter:done  Esc:clear" } else { "Ctrl+F:edit  Esc:clear" }, tui.TextOptions {
+        foreground: tui.Color.rgb(145, 155, 180),
+        background: search_bg,
+    })
+    v.end(move sg)
+}
+
+/// Renders the bottom input bar with active `SendTarget` prefix and character limit counter.
+pub fn render_input_bar(state: TuiState, mut v: tui.View<UiMsg>) {
+    let has_active = state.active_tab < state.tabs.len()
+    let input_bg = tui.Color.default()
+    let (target_prefix, target_col, max_chars) = send_target_prefix(state)
+    let char_count = capillary_core.utf8_char_count(state.input_buf)
+    let over_limit = max_chars > 0 && char_count > max_chars
+
+    let (ind_dot, ind_col, status_right, status_col) = if has_active {
+        let tab = state.tabs[state.active_tab]
+        if tab.stream_status.is_live {
+            (
+                "● ",
+                tui.Color.rgb(235, 4, 0),
+                "◉ ${format_viewer_count(tab.stream_status.viewer_count)}",
+                tui.Color.rgb(235, 105, 105),
+            )
+        } else if tab.conn_state == .Connecting || tab.conn_state == .Reconnecting {
+            ("◐ ", tui.Color.rgb(255, 196, 0), "sync", tui.Color.rgb(140, 130, 90))
+        } else {
+            ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
+        }
+    } else {
+        ("○ ", tui.Color.rgb(115, 115, 130), "offline", tui.Color.rgb(100, 100, 114))
+    }
+
+    let right_text = if max_chars > 0 {
+        "$char_count/$max_chars  $status_right"
+    } else {
+        status_right
+    }
+    let right_col = if over_limit {
+        tui.Color.rgb(255, 95, 95)
+    } else {
+        status_col
+    }
+
+    let input_g = v.open_row_keyed("input_bar", tui.Box {
+        background: input_bg,
+        width: .Fill,
+        height: .Fixed { cells: 1 },
+        justify: .SpaceBetween,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    v.rich(tui.TextOptions { background: input_bg }) { mut v =>
+        v.span(ind_dot, tui.Style { foreground: ind_col, background: input_bg, bold: true })
+        v.span(target_prefix, tui.Style { foreground: target_col, background: input_bg, bold: true })
+        let cur = clamp_cursor(state.input_buf, state.input_cursor)
+        let buf_before = state.input_buf[0..cur]
+        let buf_after = state.input_buf[cur..state.input_buf.len()]
+        v.span(buf_before, tui.Style { foreground: tui.Color.rgb(240, 240, 248), background: input_bg })
+        if !state.search_mode {
+            v.span("▏", tui.Style { foreground: tui.Color.rgb(190, 140, 255), background: input_bg, bold: true })
+        }
+        if !buf_after.is_empty() {
+            v.span(buf_after, tui.Style { foreground: tui.Color.rgb(240, 240, 248), background: input_bg })
+        }
+    }
+    v.text(right_text, tui.TextOptions {
+        foreground: right_col,
+        background: input_bg,
+        bold: over_limit,
+    })
+    v.end(move input_g)
+}

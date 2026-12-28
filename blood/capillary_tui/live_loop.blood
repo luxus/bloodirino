@@ -1,0 +1,657 @@
+namespace capillary_tui
+
+/// Synchronizes the pure `TuiState` snapshot from the live `AppState`, including `SourceCaps`,
+/// per-platform `AuthStatus`, feed sources, `SendTarget`, and decoded Kitty emote metadata.
+pub fn sync_tui_snapshot(
+    app: capillary_core.AppState,
+    kitty_cache: capillary_kitty.KittyImageCache,
+    mut state: TuiState,
+) {
+    state.active_tab = app.active_idx
+    state.emote_count = app.emote_count()
+    state.mention_sound = app.config.mention_sound
+    let all_p = capillary_caps.all_platforms()
+    for pi in 0..all_p.len() {
+        let p = all_p[pi]
+        let pk = p.to_u32()
+        state.source_caps.insert(pk, app.source_caps_for(p))
+        state.platform_auth.insert(pk, app.is_platform_authenticated(p))
+        state.auth_statuses.insert(pk, app.auth_status_for(p))
+    }
+
+    state.tabs.clear()
+    for i in 0..app.feeds.len() {
+        let f = app.feeds[i]
+        let conn = capillary_core.ChannelConnState.Disconnected
+        let st = capillary_core.StreamStatus {}
+        let lev: Option<capillary_core.ChannelLiveEvent> = .None
+        if f.primary_source() is .Some(psrc) {
+            if app.source_state(psrc) is .Some(rt) {
+                conn = rt.conn_state
+                st = rt.stream_status.clone()
+                lev = rt.live_event.clone()
+            }
+        }
+        let settings_key = if !f.is_merged() {
+            match f.primary_source() {
+                .Some(psrc) => psrc.key()
+                .None => f.name.clone()
+            }
+        } else {
+            f.name.clone()
+        }
+        state.tabs.push(TuiFeedTab {
+            name: f.name.clone(),
+            sources: f.sources.clone(),
+            send_target: f.send_target.clone(),
+            conn_state: conn,
+            messages: f.messages.clone(),
+            unread: f.unread_count,
+            mentions: f.mention_count,
+            scroll_offset: f.scroll_offset,
+            reply_target: f.reply_target.clone(),
+            stream_status: st,
+            live_event: lev,
+            show_clock: capillary_core.effective_show_clock(app.config, settings_key),
+            hide_input: capillary_core.effective_hide_input(app.config, settings_key),
+        })
+    }
+
+    let keys = app.decoded_emotes.keys_view()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if app.decoded_emotes.get_view(id) is .Some(sz) {
+            let kid = kitty_cache.lookup(id) ?? 0
+            let code = match app.emotes.lookup_by_id(id) {
+                .Some(e) => e.code.clone()
+                .None => id.clone()
+            }
+            state.emotes.insert(id.clone(), TuiEmoteInfo {
+                id: id.clone(),
+                code,
+                width: sz.width,
+                height: sz.height,
+                decoded: true,
+                kitty_id: kid,
+            })
+        }
+    }
+    sync_decoded_badge_entries(app, kitty_cache, mut state)
+}
+
+/// Uploads newly decoded emotes and writes direct Kitty placement overlays after `rt.flush`.
+pub fn flush_kitty_overlay(
+    kitty_mode: capillary_core.KittyMode,
+    placements: [PlannedEmotePlacement],
+    decoded_map: Map<str, capillary_core.DecodedEmote>,
+    state: TuiState,
+    mut uploaded: Map<str, bool>,
+    evicted_ids: [u32],
+    mut next_pid: u32,
+    mut kitty_buf: std.bytes.Bytes,
+    mut h: terminal.Host,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !state.output_caps.has(capillary_caps.OUT_INLINE_IMAGES) {
+        return
+    }
+    if kitty_mode != .Direct && kitty_mode != .Unicode {
+        return
+    }
+    kitty_buf.clear()
+    for i in 0..evicted_ids.len() {
+        capillary_kitty.encode_delete_image(evicted_ids[i], mut kitty_buf)
+    }
+    if kitty_mode == .Direct {
+        capillary_kitty.encode_delete_placements(mut kitty_buf)
+    }
+    for i in 0..placements.len() {
+        let p = placements[i]
+        if !uploaded.contains(p.emote_id) && p.kitty_id > 0 {
+            if decoded_map.get_view(p.emote_id) is .Some(em) {
+                if em.frames.len() > 1 {
+                    capillary_kitty.encode_transmit_animated_rgba(
+                        p.kitty_id,
+                        em.width,
+                        em.height,
+                        em.frames.view_of(),
+                        mut kitty_buf,
+                    )
+                } else {
+                    capillary_kitty.encode_transmit_rgba(
+                        p.kitty_id,
+                        em.width,
+                        em.height,
+                        em.rgba.view_of(),
+                        mut kitty_buf,
+                    )
+                }
+                if kitty_mode == .Unicode {
+                    let cw = capillary_kitty.emote_cell_width(em.width, em.height)
+                    capillary_kitty.encode_virtual_placement(p.kitty_id, cw, 1, mut kitty_buf)
+                }
+                uploaded.insert(p.emote_id.clone(), true)
+            }
+        }
+    }
+    if kitty_mode == .Unicode {
+        let keys = state.emotes.keys_view()
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if !uploaded.contains(eid) {
+                if state.emotes.get_view(eid) is .Some(info) && info.kitty_id > 0 {
+                    if decoded_map.get_view(eid) is .Some(em) {
+                        if em.frames.len() > 1 {
+                            capillary_kitty.encode_transmit_animated_rgba(
+                                info.kitty_id,
+                                em.width,
+                                em.height,
+                                em.frames.view_of(),
+                                mut kitty_buf,
+                            )
+                        } else {
+                            capillary_kitty.encode_transmit_rgba(
+                                info.kitty_id,
+                                em.width,
+                                em.height,
+                                em.rgba.view_of(),
+                                mut kitty_buf,
+                            )
+                        }
+                        let cw = capillary_kitty.emote_cell_width(em.width, em.height)
+                        capillary_kitty.encode_virtual_placement(info.kitty_id, cw, 1, mut kitty_buf)
+                        uploaded.insert(eid.clone(), true)
+                    }
+                }
+            }
+        }
+    }
+    if kitty_mode == .Direct {
+        for i in 0..placements.len() {
+            let p = placements[i]
+            capillary_kitty.encode_place_direct(
+                p.kitty_id,
+                next_pid,
+                p.row_1based,
+                p.col_1based,
+                p.cols,
+                p.rows,
+                mut kitty_buf,
+            )
+            next_pid += 1
+        }
+    }
+    if kitty_buf.len() > 0 {
+        let _ = h.write(kitty_buf.view_of())
+    }
+}
+
+priv fn emit_status(
+    state: capillary_kitty.RexStatusState,
+    kind: capillary_kitty.RexBlockedKind,
+    title: Option<str>,
+    msg: Option<str>,
+    mut out: std.bytes.Bytes,
+    mut h: terminal.Host,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    out.clear()
+    capillary_kitty.encode_osc7501(state, kind, "capillary", title, msg, mut out)
+    if out.len() > 0 {
+        let _ = h.write(out.view_of())
+    }
+}
+
+priv fn build_resume_argv(
+    exe_path: str,
+    source_key: str,
+    kitty_flag: Option<str>,
+    no_sound: bool,
+) -> Vec<str> {
+    let argv: Vec<str> = [exe_path.clone(), "--pane", "--channels", source_key.clone()]
+    if kitty_flag is .Some(kf) {
+        argv.push("--kitty")
+        argv.push(kf.clone())
+    }
+    if no_sound {
+        argv.push("--no-sound")
+    }
+    argv
+}
+
+priv fn hit_message_index_at(rt: tui.Runtime<UiMsg>, col: u16, row: u16) -> Option<u64> {
+    let .Some(hit) = rt.hit_node_at(col, row) else {
+        return .None
+    }
+    let cur = hit.node
+    let steps: u64 = 0
+    while steps < 16 {
+        if rt.node_click_msg(cur) is .Some(mi) {
+            if rt.msg_at(mi) is .Some(.ReplyToMessage(midx)) {
+                return .Some(midx)
+            }
+        }
+        let .Some(parent) = rt.node_parent(cur) else {
+            break
+        }
+        cur = parent
+        steps += 1
+    }
+    .None
+}
+
+priv fn active_feed_label(app: capillary_core.AppState, fallback: str) -> str {
+    match app.active_feed() {
+        .Some(f) => f.name.clone()
+        .None => fallback.clone()
+    }
+}
+
+/// Runs the live multi-platform TUI event loop wired to `capillary_hub`.
+pub fn run_live_tui_inner(
+    cfg: capillary_core.AppConfig,
+    eff_kitty: capillary_core.KittyMode,
+    worker: HubHandle,
+    single_pane: bool,
+    rex_block: str,
+    exe_path: str,
+    resume_cmd: str,
+    kitty_flag: Option<str>,
+    osc7577_token: Option<str>,
+) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let caps = terminal.caps_from_env()
+    let rcfg = tui.RunConfig {}
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        let _ = write_stdout("capillary: stdout is not a TTY (use --demo or --dump-demo-frame for headless output)\n")
+        return 0
+    }
+    let wch = terminal.WakeChannel.open()
+    let ws = h.size()
+    let cols = if ws.ws_col > 0 { ws.ws_col } else { 100 }
+    let rows = if ws.ws_row > 0 { ws.ws_row } else { 30 }
+    let rt = tui.Runtime.new<UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
+
+    let app = capillary_core.AppState.new(cfg)
+    let state = TuiState.new(eff_kitty)
+    state.single_pane = single_pane
+    state.mention_sound = cfg.mention_sound
+    state.output_caps = default_tui_output_caps(eff_kitty, !rex_block.is_empty(), cfg.hide_input)
+    state.width_method = rt.caps.width_method
+
+    let kitty_cache = capillary_kitty.KittyImageCache.new(1024)
+    let decoded_map: Map<str, capillary_core.DecodedEmote> = Map.new()
+    let kitty_buf = std.bytes.Bytes.with_capacity(16384)
+    let osc_buf = std.bytes.Bytes.with_capacity(512)
+    let uploaded: Map<str, bool> = Map.new()
+    let evicted_ids: Vec<u32> = []
+    let events: Vec<terminal.Event> = Vec.with_capacity(64)
+    let engine_events: Vec<capillary_core.EngineEvent> = Vec.with_capacity(32)
+    let scratch: [u8; 4096] = [0; 4096]
+
+    let init_label = active_feed_label(app, "capillary")
+    let init_src_key = match app.active_primary_source() {
+        .Some(c) => c.key()
+        .None => "twitch:capillary"
+    }
+    let last_title_label = init_label.clone()
+    let title_str = if single_pane { init_label.clone() } else { "capillary" }
+    rt.set_title(title_str)
+    osc_buf.clear()
+    capillary_kitty.encode_osc2_title(title_str, mut osc_buf)
+    let _ = h.write(osc_buf.view_of())
+
+    emit_status(.Working, .None, .Some(init_label.clone()), .Some("Connecting to $init_label"), mut osc_buf, mut h)
+    let my_pid = std.os.current_pid()
+    let reported_resume = false
+    if osc7577_token is .Some(rtok) && !resume_cmd.is_empty() && single_pane {
+        let now_ns = std.sys.Clock.wall().ns
+        let unix_sec: u64 = if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 }
+        let argv = build_resume_argv(resume_cmd, init_src_key, kitty_flag, !cfg.mention_sound)
+        osc_buf.clear()
+        if capillary_kitty.encode_osc7577_resume(my_pid, unix_sec, argv.view_of(), .None, rtok, mut osc_buf) {
+            let _ = h.write(osc_buf.view_of())
+            reported_resume = true
+        }
+    }
+
+    let quit = false
+    let next_pid: u32 = 1
+    let need_sync = true
+    let has_active_mention = false
+    let show_details_inline = false
+    let pane_unread_mentions: u64 = 0
+    let last_pane_live = false
+    let rex_session_opt: Option<RexSessionInfo> = if !rex_block.is_empty() { rex_inspect_session() } else { .None }
+    let rex_session_label = match rex_session_opt {
+        .Some(ri) => ri.base_label.clone()
+        .None => ""
+    }
+
+    while !quit && h.is_tty() {
+        engine_events.clear()
+        let got_ev = poll_events(worker, mut engine_events)
+        if got_ev > 0 {
+            for i in 0..got_ev {
+                let ev = engine_events[i].clone()
+                if ev is .EmoteImageReady(decoded) {
+                    let em_id = decoded.id.clone()
+                    let em_w = decoded.width
+                    let em_h = decoded.height
+                    let (_, evicted) = kitty_cache.insert(em_id)
+                    for ei in 0..evicted.len() {
+                        evicted_ids.push(evicted[ei])
+                    }
+                    decoded_map.insert(em_id.clone(), decoded.clone())
+                    app.register_decoded_emote(em_id, em_w, em_h)
+                }
+                if ev is .Connected { platform, .. } {
+                    let lbl = active_feed_label(app, init_label)
+                    emit_status(.Idle, .None, .Some(lbl), .Some("Connected: ${platform.display_name()}"), mut osc_buf, mut h)
+                } else if ev is .Disconnected { platform, reason } {
+                    let lbl = active_feed_label(app, init_label)
+                    emit_status(.Error, .None, .Some(lbl), .Some("${platform.display_name()}: $reason"), mut osc_buf, mut h)
+                } else if ev is .AuthUpdated(.DeviceCodePending { platform, user_code, .. }) {
+                    emit_status(.Blocked, .Auth, .Some("${platform.display_name()} login"), .Some("Enter code $user_code"), mut osc_buf, mut h)
+                } else if ev is .StreamStatusUpdated { source: ssrc, status: st } {
+                    if app.active_primary_source() is .Some(psrc) && psrc == ssrc {
+                        let was_known = match app.source_state(ssrc) {
+                            .Some(rt_st) => rt_st.stream_status_known
+                            .None => false
+                        }
+                        let was_live = last_pane_live
+                        if st.is_live != last_pane_live {
+                            last_pane_live = st.is_live
+                            let label = format_rex_pane_label(ssrc.short_label(), last_pane_live, pane_unread_mentions)
+                            rt.set_title(label)
+                            osc_buf.clear()
+                            capillary_kitty.encode_osc2_title(label, mut osc_buf)
+                            let _ = h.write(osc_buf.view_of())
+                            if !rex_block.is_empty() {
+                                rex_rename_current_block(rex_block, label)
+                                rex_rename_current_window(label)
+                            }
+                        }
+                        if was_known && !was_live && st.is_live {
+                            let lmsg = if !st.game.is_empty() && !st.title.is_empty() {
+                                "${st.game}: ${st.title}"
+                            } else if !st.title.is_empty() {
+                                st.title.clone()
+                            } else {
+                                "Stream started"
+                            }
+                            emit_status(.Done, .None, .Some("• ${ssrc.short_label()} LIVE"), .Some(lmsg), mut osc_buf, mut h)
+                        }
+                    }
+                } else if ev is .MessageReceived(m) {
+                    if m.is_mention || m.is_highlight {
+                        capillary_platform.append_mention_log(capillary_platform.MentionLogEntry {
+                            timestamp_ms: m.timestamp_ms,
+                            platform: m.source.platform,
+                            channel: m.source.channel.clone(),
+                            author: m.display_name.clone(),
+                            text: m.raw_text.clone(),
+                        })
+                        has_active_mention = true
+                        pane_unread_mentions += 1
+                        if !rex_block.is_empty() {
+                            let label = format_rex_pane_label(m.source.short_label(), last_pane_live, pane_unread_mentions)
+                            rex_rename_current_block(rex_block, label)
+                            rex_rename_current_window(label)
+                            if rex_session_opt is .Some(rsi) {
+                                rex_update_session_mentions(rsi, rex_block, pane_unread_mentions)
+                            }
+                        }
+                        osc_buf.clear()
+                        capillary_kitty.encode_bel(mut osc_buf)
+                        capillary_kitty.encode_osc7501(
+                            .Blocked,
+                            .Question,
+                            "capillary",
+                            .Some(m.source.short_label()),
+                            .Some("@${m.display_name}: ${m.raw_text}"),
+                            mut osc_buf,
+                        )
+                        let _ = h.write(osc_buf.view_of())
+                    }
+                }
+                let follow_cmds = app.apply_event(move ev)
+                forward_cmds(worker, move follow_cmds)
+            }
+            need_sync = true
+            rt.mark_dirty()
+        }
+
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) {
+            break
+        }
+
+        if need_sync {
+            sync_tui_snapshot(app, kitty_cache, mut state)
+            let cur_lbl = active_feed_label(app, init_label)
+            if cur_lbl != last_title_label {
+                last_title_label = cur_lbl.clone()
+                let t = if single_pane { format_rex_pane_label(cur_lbl, last_pane_live, pane_unread_mentions) } else { "capillary — $cur_lbl" }
+                rt.set_title(t)
+                osc_buf.clear()
+                capillary_kitty.encode_osc2_title(t, mut osc_buf)
+                let _ = h.write(osc_buf.view_of())
+            }
+            need_sync = false
+        }
+
+        if rt.is_dirty() {
+            let placements: Vec<PlannedEmotePlacement> = []
+            let now = h.now()
+            let cur_cols = rt.cols
+            let cur_rows = rt.rows
+            if show_details_inline {
+                let snap = build_details_snapshot(app, state, rex_block, rex_session_label)
+                let _ = rt.render(now, { mut v => render_details_view(snap, mut v) })
+                if !rt.flush(mut h) { break }
+            } else {
+                let max_s = compute_active_max_scroll(state, cur_cols, cur_rows)
+                app.clamp_active_scroll(max_s)
+                if state.active_tab < state.tabs.len() && state.tabs[state.active_tab].scroll_offset > max_s {
+                    state.tabs[state.active_tab].scroll_offset = max_s
+                }
+                let _ = rt.render(now, { mut v =>
+                    placements = render_tui(state, cur_cols, cur_rows, mut v)
+                })
+                if !rt.flush(mut h) { break }
+                flush_kitty_overlay(
+                    state.kitty_mode,
+                    placements.view_of(),
+                    decoded_map,
+                    state,
+                    mut uploaded,
+                    evicted_ids.view_of(),
+                    mut next_pid,
+                    mut kitty_buf,
+                    mut h,
+                )
+                evicted_ids.clear()
+            }
+        }
+
+        let dl = h.now() + 50_000_000u64
+        let ready = rt.poll_host(mut h, wch, dl, mut scratch)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0 {
+            events.clear()
+            let now_ev = h.now()
+            loop {
+                let ev = terminal.decode(mut rt.keys, rt.rx.view_of(), now_ev)
+                if ev is .None { break }
+                events.push(ev)
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev is .Resize { cols: rcols, rows: rrows, .. } {
+                    rt.resize(rcols.to_u16(), rrows.to_u16())
+                    rt.mark_dirty()
+                } else if ev is .Focus { gained } {
+                    if gained {
+                        if (try capillary_platform.load_config()) is .Ok(reloaded) {
+                            app.config.mention_sound = reloaded.mention_sound
+                            app.config.live_sound = reloaded.live_sound
+                            app.config.show_clock = reloaded.show_clock
+                            app.config.hide_input = reloaded.hide_input
+                            app.config.channel_settings = reloaded.channel_settings
+                            app.config.recent_messages_limit = reloaded.recent_messages_limit
+                            app.config.startup_windows = reloaded.startup_windows
+                            app.config.highlight_words = reloaded.highlight_words
+                            app.config.ignored_users = reloaded.ignored_users
+                            app.config.stream_player = reloaded.stream_player
+                            state.mention_sound = reloaded.mention_sound
+                        }
+                        if pane_unread_mentions > 0 {
+                            pane_unread_mentions = 0
+                            has_active_mention = false
+                            let lbl_base = active_feed_label(app, init_label)
+                            let label = format_rex_pane_label(lbl_base, last_pane_live, 0)
+                            if !rex_block.is_empty() {
+                                rex_rename_current_block(rex_block, label)
+                                rex_rename_current_window(label)
+                                if rex_session_opt is .Some(rsi) {
+                                    rex_update_session_mentions(rsi, rex_block, 0)
+                                }
+                            }
+                            emit_status(.Idle, .None, .Some(lbl_base.clone()), .Some("Watching $lbl_base"), mut osc_buf, mut h)
+                        }
+                        rt.mark_dirty()
+                    }
+                } else if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                    if state.context_menu.is_some() {
+                        state.context_menu = .None
+                    } else if kind == terminal.MOUSE_SCROLL_UP {
+                        app.scroll_up(3)
+                    } else {
+                        app.scroll_down(3)
+                    }
+                    need_sync = true
+                    rt.mark_dirty()
+                } else if ev is .Mouse { kind, button, col, row, .. } && kind == terminal.MOUSE_PRESS && button == 2 {
+                    if state.context_menu.is_some() {
+                        state.context_menu = .None
+                    } else if hit_message_index_at(rt, col.to_u16(), row.to_u16()) is .Some(midx) {
+                        if app.active_feed() is .Some(feed) && midx < feed.messages.len() {
+                            let m = feed.messages[midx]
+                            if !m.author.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice) {
+                                let eff_caps = app.effective_caps_for(m.source.platform)
+                                state.context_menu = .Some(UserContextMenu {
+                                    msg_index: midx,
+                                    msg_id: m.id.clone(),
+                                    source: m.source.clone(),
+                                    author: m.author.clone(),
+                                    display_name: if m.display_name.is_empty() { m.author.clone() } else { m.display_name.clone() },
+                                    raw_text: m.raw_text.clone(),
+                                    anchor_col: col.to_u16(),
+                                    anchor_row: row.to_u16(),
+                                    selected: 0,
+                                    is_ignored: capillary_core.is_user_ignored(app.config.ignored_users.view_of(), m.author),
+                                    mod_caps: eff_caps.moderation,
+                                    allow_mod_ui: state.output_caps.has(capillary_caps.OUT_MODERATION_UI),
+                                })
+                            }
+                        }
+                    }
+                    need_sync = true
+                    rt.mark_dirty()
+                } else if ev is .Mouse { kind, button, .. } && kind == terminal.MOUSE_PRESS && button == 0 {
+                    if rt.route_event(ev) is .Some(ix) {
+                        if rt.msg_at(ix) is .Some(ui_msg) {
+                            if show_details_inline {
+                                show_details_inline = false
+                            } else if ui_msg is .ContextAction(aidx) {
+                                if state.context_menu is .Some(menu) {
+                                    let wall_ns = std.sys.Clock.wall().ns
+                                    let now_ms: u64 = if wall_ns > 0 { (wall_ns / 1000000).to_u64() } else { 0 }
+                                    execute_context_menu_action(mut app, mut state, menu.clone(), aidx, worker, now_ms, rex_block, exe_path)
+                                }
+                            } else {
+                                state.context_menu = .None
+                                apply_live_ui_msg(mut app, mut state, ui_msg)
+                            }
+                            need_sync = true
+                            rt.mark_dirty()
+                        }
+                    } else if state.context_menu.is_some() {
+                        state.context_menu = .None
+                        need_sync = true
+                        rt.mark_dirty()
+                    }
+                } else if ev is .Paste { span } {
+                    let rx_v = rt.rx.view_of()
+                    let s_off = span.off.to_u64()
+                    let s_end = s_off + span.len.to_u64()
+                    if s_end <= rx_v.len() {
+                        let pasted = paste_bytes_to_line(rx_v[s_off..s_end])
+                        if state.search_mode { search_insert(mut state, pasted) } else { input_insert_at(mut state, pasted) }
+                        need_sync = true
+                        rt.mark_dirty()
+                    }
+                } else if ev is .Mouse { .. } {
+                    // Passive mouse move / release
+                } else if ev is .Key { .. } {
+                    if has_active_mention || pane_unread_mentions > 0 {
+                        has_active_mention = false
+                        pane_unread_mentions = 0
+                        let lbl_base = active_feed_label(app, init_label)
+                        let label = format_rex_pane_label(lbl_base, last_pane_live, 0)
+                        if !rex_block.is_empty() {
+                            rex_rename_current_block(rex_block, label)
+                            rex_rename_current_window(label)
+                            if rex_session_opt is .Some(rsi) {
+                                rex_update_session_mentions(rsi, rex_block, 0)
+                            }
+                        }
+                        emit_status(.Idle, .None, .Some(lbl_base.clone()), .Some("Watching $lbl_base"), mut osc_buf, mut h)
+                    }
+                    let pending_mode: Option<capillary_core.KittyMode> = .None
+                    let wall_ns = std.sys.Clock.wall().ns
+                    let now_ms: u64 = if wall_ns > 0 { (wall_ns / 1000000).to_u64() } else { 0 }
+                    if handle_live_key_event(mut app, mut state, ev, worker, now_ms, single_pane, rex_block, exe_path, kitty_flag, rex_session_label, mut show_details_inline, mut pending_mode) {
+                        quit = true
+                        break
+                    }
+                    if pending_mode is .Some(m) {
+                        state.kitty_mode = m
+                        state.output_caps = default_tui_output_caps(m, !rex_block.is_empty(), cfg.hide_input)
+                        uploaded.clear()
+                    }
+                    need_sync = true
+                    rt.mark_dirty()
+                } else {
+                    let _ = rt.route_event(ev)
+                }
+            }
+            rt.compact_rx()
+        }
+    }
+
+    if state.kitty_mode == .Direct || state.kitty_mode == .Unicode {
+        kitty_buf.clear()
+        capillary_kitty.encode_delete_placements(mut kitty_buf)
+        let _ = h.write(kitty_buf.view_of())
+    }
+    emit_status(.Clear, .None, .None, .None, mut osc_buf, mut h)
+    if pane_unread_mentions > 0 && !rex_block.is_empty() {
+        if rex_session_opt is .Some(rsi) {
+            rex_update_session_mentions(rsi, rex_block, 0)
+        }
+    }
+    if reported_resume {
+        if osc7577_token is .Some(rtok) {
+            let now_ns = std.sys.Clock.wall().ns
+            let unix_sec: u64 = if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 }
+            osc_buf.clear()
+            if capillary_kitty.encode_osc7577_clear(my_pid, unix_sec, rtok, mut osc_buf) {
+                let _ = h.write(osc_buf.view_of())
+            }
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move h)
+    0
+}

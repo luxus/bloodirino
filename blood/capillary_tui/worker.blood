@@ -1,0 +1,50 @@
+namespace capillary_tui
+
+/// Non-blocking channel handle bridging the TUI loop and the `capillary_hub` worker.
+pub linear struct HubHandle {
+    pub cmd_tx: std.sync.Sink<capillary_core.EngineCmd>
+    pub evt_rx: std.sync.Channel<capillary_core.EngineEvent>
+}
+
+/// Connected frontend handle and worker-side endpoints passed to `capillary_hub.run_hub_worker`.
+pub linear struct HubWorkerPair {
+    pub handle: HubHandle
+    pub cmd_rx: std.sync.Channel<capillary_core.EngineCmd>
+    pub evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+}
+
+/// Creates a connected channel pair for bridging `capillary_tui` to `capillary_hub.run_hub_worker`.
+pub fn create_hub_pair() -> HubWorkerPair {
+    let cmd_ch = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+    let evt_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let cmd_tx = cmd_ch.sink()
+    let evt_tx = evt_ch.sink()
+    HubWorkerPair {
+        handle: HubHandle { cmd_tx, evt_rx: evt_ch },
+        cmd_rx: cmd_ch,
+        evt_tx,
+    }
+}
+
+/// Attempts to enqueue a command to the hub worker without blocking the UI thread.
+pub fn send_cmd(h: HubHandle, move cmd: capillary_core.EngineCmd) -> bool {
+    h.cmd_tx.try_send(move cmd).is_ok()
+}
+
+/// Non-blockingly drains all pending `EngineEvent` items into `out`.
+pub fn poll_events(h: HubHandle, mut out: Vec<capillary_core.EngineEvent>) -> u64 {
+    h.evt_rx.drain(mut out)
+}
+
+/// Requests hub shutdown and releases both channel endpoints cleanly.
+pub fn shutdown_hub(move h: HubHandle) {
+    let _ = h.cmd_tx.try_send(.Shutdown)
+    h.cmd_tx.close()
+    h.evt_rx.close()
+    match h {
+        HubHandle { cmd_tx, evt_rx } => {
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Channel.release(move evt_rx)
+        }
+    }
+}

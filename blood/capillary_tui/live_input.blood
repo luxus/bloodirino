@@ -1,0 +1,409 @@
+namespace capillary_tui
+
+/// Forwards a batch of `EngineCmd`s to the hub worker without blocking.
+pub fn forward_cmds(worker: HubHandle, move cmds: Vec<capillary_core.EngineCmd>) {
+    for i in 0..cmds.len() {
+        let _ = send_cmd(worker, cmds[i].clone())
+    }
+}
+
+/// Executes the selected right-click context menu action using the menu's capability-filtered list.
+pub fn execute_context_menu_action(
+    mut app: capillary_core.AppState,
+    mut state: TuiState,
+    menu: UserContextMenu,
+    action_idx: u64,
+    worker: HubHandle,
+    now_ms: u64,
+    rex_block: str,
+    exe_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    state.context_menu = .None
+    let items = context_menu_items(menu)
+    if action_idx >= items.len() {
+        return
+    }
+    match items[action_idx].kind {
+        .Profile => {
+            if !open_usercard_popup(app, menu.author, rex_block, exe_path) {
+                state.search_query = "@${menu.author}"
+                state.search_mode = false
+                state.status_notice = "filtered messages from @${menu.author}"
+            }
+        }
+        .Reply => {
+            let _ = app.set_reply_by_msg_index(menu.msg_index)
+        }
+        .Mention => {
+            input_insert_at(mut state, "@${menu.author} ")
+        }
+        .FilterUser => {
+            state.search_query = "@${menu.author}"
+            state.search_mode = false
+        }
+        .ToggleIgnore => {
+            let cmd_str = if menu.is_ignored { "/unignore ${menu.author}" } else { "/ignore ${menu.author}" }
+            let cmds = app.submit_input_at(cmd_str, now_ms)
+            if (try capillary_platform.save_config(app.config)) is .Err(e) {
+                state.status_notice = "config save failed: $e"
+            }
+            forward_cmds(worker, move cmds)
+        }
+        .Timeout10m => {
+            let cmds = app.submit_input_at("/timeout ${menu.author} 600", now_ms)
+            forward_cmds(worker, move cmds)
+        }
+        .DeleteMsg => {
+            if !menu.msg_id.is_empty() {
+                let cmds = app.submit_input_at("/delete ${menu.msg_id}", now_ms)
+                forward_cmds(worker, move cmds)
+            }
+        }
+    }
+}
+
+priv fn active_settings_key_str(app: capillary_core.AppState) -> Option<str> {
+    let .Some(feed) = app.active_feed() else { return .None }
+    if !feed.is_merged() {
+        if feed.primary_source() is .Some(src) {
+            return .Some(src.key())
+        }
+    }
+    .Some(feed.name.clone())
+}
+
+/// Handles a single keyboard event in the live TUI loop. Returns `true` when the app should quit.
+priv fn handle_live_key_event(
+    mut app: capillary_core.AppState,
+    mut state: TuiState,
+    ev: terminal.Event,
+    worker: HubHandle,
+    now_ms: u64,
+    single_pane: bool,
+    rex_block: str,
+    exe_path: str,
+    kitty_flag: Option<str>,
+    rex_session_label: str,
+    mut show_details_inline: bool,
+    mut pending_kitty_mode: Option<capillary_core.KittyMode>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return false
+            }
+            if show_details_inline {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 113 || code == 81 {
+                    show_details_inline = false
+                }
+                return false
+            }
+            if state.context_menu is .Some(menu) {
+                let m = menu.clone()
+                let items = context_menu_items(m)
+                let count = items.len()
+                if code == terminal.KEY_ESCAPE || code == 113 || code == 81 {
+                    state.context_menu = .None
+                } else if code == terminal.KEY_UP || code == 107 || code == 75 {
+                    let prev = if m.selected == 0 { if count > 0 { count - 1 } else { 0 } } else { m.selected - 1 }
+                    m.selected = prev
+                    state.context_menu = .Some(m)
+                } else if code == terminal.KEY_DOWN || code == 106 || code == 74 {
+                    if count > 0 {
+                        m.selected = (m.selected + 1) % count
+                    }
+                    state.context_menu = .Some(m)
+                } else if code == terminal.KEY_ENTER || code == 32 {
+                    execute_context_menu_action(mut app, mut state, m, m.selected, worker, now_ms, rex_block, exe_path)
+                } else if code >= 49 && code <= 55 {
+                    let pick = (code - 49).to_u64()
+                    if pick < count {
+                        execute_context_menu_action(mut app, mut state, m, pick, worker, now_ms, rex_block, exe_path)
+                    }
+                }
+                return false
+            }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            let alt = (mods & terminal.MOD_ALT) != 0
+            if ctrl && (code == 113 || code == 81 || code == 99 || code == 67) {
+                return true
+            }
+            if ctrl && (code == 103 || code == 71) {
+                let _ = app.cycle_send_target()
+                return false
+            }
+            if ctrl && (code == 102 || code == 70) {
+                state.search_mode = !state.search_mode
+                return false
+            }
+            if state.search_mode {
+                if code == terminal.KEY_ESCAPE {
+                    state.search_mode = false
+                    state.search_query = ""
+                } else if code == terminal.KEY_ENTER {
+                    state.search_mode = false
+                } else if code == terminal.KEY_BACKSPACE {
+                    search_backspace(mut state)
+                } else if !ctrl && !alt && is_printable_input_scalar(code) {
+                    search_insert(mut state, std.text.from_scalar(code))
+                }
+                return false
+            }
+            if code == terminal.KEY_ESCAPE {
+                if !state.search_query.is_empty() {
+                    state.search_query = ""
+                } else {
+                    app.clear_reply_target()
+                }
+                return false
+            }
+            if ctrl && (code == 111 || code == 79) {
+                let _ = open_latest_chat_url(app, !rex_block.is_empty())
+                return false
+            }
+            if ctrl && (code == 114 || code == 82) {
+                let _ = app.cycle_reply_target(true)
+                return false
+            }
+            if ctrl && (code == 97 || code == 65) {
+                input_move_home(mut state)
+                return false
+            }
+            if ctrl && (code == 101 || code == 69) {
+                input_move_end(mut state)
+                return false
+            }
+            if ctrl && (code == 119 || code == 87) {
+                input_delete_word_back(mut state)
+                return false
+            }
+            if ctrl && (code == 117 || code == 85) {
+                input_clear_to_start(mut state)
+                return false
+            }
+            if ctrl && (code == 112 || code == 80) {
+                input_history_prev(mut state)
+                return false
+            }
+            if ctrl && (code == 110 || code == 78) {
+                input_history_next(mut state)
+                return false
+            }
+            if ctrl && code == terminal.KEY_UP {
+                let _ = app.cycle_reply_target(true)
+                return false
+            }
+            if ctrl && code == terminal.KEY_DOWN {
+                let _ = app.cycle_reply_target(false)
+                return false
+            }
+            if ctrl && (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) {
+                let left = code == terminal.KEY_PAGE_UP
+                if single_pane && !rex_block.is_empty() {
+                    let _ = rex_move_current_window(rex_block, left)
+                } else {
+                    let _ = app.move_feed(left)
+                }
+                return false
+            }
+            if ctrl && (code == 98 || code == 66) {
+                if active_settings_key_str(app) is .Some(key) {
+                    let next_hide = !capillary_core.effective_hide_input(app.config, key)
+                    capillary_core.set_channel_hide_input(mut app.config, key, .Some(next_hide))
+                    if (try capillary_platform.save_config(app.config)) is .Err(e) {
+                        state.status_notice = "config save failed: $e"
+                    }
+                }
+                return false
+            }
+            if ctrl && (code == 116 || code == 84) {
+                if active_settings_key_str(app) is .Some(key) {
+                    let next_clock = !capillary_core.effective_show_clock(app.config, key)
+                    capillary_core.set_channel_show_clock(mut app.config, key, .Some(next_clock))
+                    if (try capillary_platform.save_config(app.config)) is .Err(e) {
+                        state.status_notice = "config save failed: $e"
+                    }
+                }
+                return false
+            }
+            if code == terminal.KEY_LEFT {
+                input_move_left(mut state)
+                return false
+            }
+            if code == terminal.KEY_RIGHT {
+                input_move_right(mut state)
+                return false
+            }
+            if code == terminal.KEY_HOME {
+                input_move_home(mut state)
+                return false
+            }
+            if code == terminal.KEY_DELETE {
+                input_delete_at(mut state)
+                return false
+            }
+            if !ctrl && !alt && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && ((mods & terminal.MOD_SHIFT) != 0 || state.input_buf.is_empty()) {
+                if code == terminal.KEY_UP { app.scroll_up(1) } else { app.scroll_down(1) }
+                return false
+            }
+            if code == terminal.KEY_TAB {
+                let back = (mods & terminal.MOD_SHIFT) != 0
+                if !input_cycle_completion(app, mut state, back) {
+                    if back { app.prev_feed() } else { app.next_feed() }
+                }
+                return false
+            }
+            if code == terminal.KEY_PAGE_UP {
+                app.scroll_up(5)
+                return false
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                app.scroll_down(5)
+                return false
+            }
+            if code == terminal.KEY_END {
+                if !state.input_buf.is_empty() && state.input_cursor < state.input_buf.len() {
+                    input_move_end(mut state)
+                } else {
+                    app.scroll_bottom()
+                }
+                return false
+            }
+            if code == terminal.KEY_BACKSPACE {
+                input_backspace_at(mut state)
+                return false
+            }
+            if code == terminal.KEY_ENTER {
+                let text = state.input_take().trim()
+                if text.is_empty() {
+                    return false
+                }
+                input_history_push(mut state, text)
+                let save_cfg = false
+                if text.starts_with("/") {
+                    match capillary_core.parse_slash_command(text) {
+                        .Quit => return true
+                        .Kitty(mode) => {
+                            pending_kitty_mode = .Some(mode)
+                            return false
+                        }
+                        .Search(q) => {
+                            state.search_query = q
+                            state.search_mode = false
+                            return false
+                        }
+                        .Watch(src_opt) => {
+                            let target = match src_opt {
+                                .Some(c) => c.key()
+                                .None => match app.active_primary_source() {
+                                    .Some(c) => c.key()
+                                    .None => ""
+                                }
+                            }
+                            if !target.is_empty() {
+                                let _ = launch_watch_stream(target, app.config.stream_player, !rex_block.is_empty())
+                            }
+                            return false
+                        }
+                        .OpenLink => {
+                            let _ = open_latest_chat_url(app, !rex_block.is_empty())
+                            return false
+                        }
+                        .UserCard(u) => {
+                            let _ = open_usercard_popup(app, u, rex_block, exe_path)
+                            return false
+                        }
+                        .EmotePicker(flt) => {
+                            open_emotes_popup(app, flt, rex_block, exe_path)
+                            return false
+                        }
+                        .Mentions => {
+                            open_mentions_popup(rex_block, exe_path)
+                            return false
+                        }
+                        .HighlightAdd(_) | .HighlightRemove(_) | .IgnoreAdd(_) | .IgnoreRemove(_) | .Clock { .. } | .HideInput { .. } | .ChannelSound { .. } => {
+                            save_cfg = true
+                        }
+                        .MoveTab(move_left) if single_pane && !rex_block.is_empty() => {
+                            let _ = rex_move_current_window(rex_block, move_left)
+                            return false
+                        }
+                        .SortTabs if single_pane && !rex_block.is_empty() => {
+                            let _ = rex_sort_windows(rex_block)
+                            return false
+                        }
+                        .Join(src) if single_pane && !rex_block.is_empty() => {
+                            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
+                            let _ = rex_open_tab(opts, src.key(), true)
+                            return false
+                        }
+                        .Split { source, direction } if !rex_block.is_empty() => {
+                            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !app.config.mention_sound }
+                            let _ = rex_open_split(opts, rex_block, source.key(), direction)
+                            return false
+                        }
+                        .Details => {
+                            let snap = build_details_snapshot(app, state, rex_block, rex_session_label)
+                            if !rex_block.is_empty() {
+                                let base_dir = std.path.join(capillary_platform.cache_dir(), "..")
+                                let snap_path = std.path.join(base_dir, "details_${snap.feed_name}.json")
+                                write_details_snapshot(base_dir, snap_path, snap)
+                                let cmd: Vec<str> = [exe_path.clone(), "--details-pane", snap_path]
+                                let bounds: [str; 4] = ["0.16", "0.12", "0.68", "0.76"]
+                                if !rex_open_floating_layer(rex_block, "Details — ${snap.feed_name}", cmd.view_of(), bounds) {
+                                    show_details_inline = true
+                                }
+                            } else {
+                                show_details_inline = true
+                            }
+                            return false
+                        }
+                        .Settings => {
+                            if !rex_block.is_empty() {
+                                let cur_key = active_settings_key_str(app) ?? ""
+                                let cmd: Vec<str> = if cur_key.is_empty() {
+                                    [exe_path.clone(), "--settings-pane"]
+                                } else {
+                                    [exe_path.clone(), "--settings-pane", cur_key]
+                                }
+                                let bounds: [str; 4] = ["0.14", "0.10", "0.72", "0.80"]
+                                let _ = rex_open_floating_layer(rex_block, "Capillary Settings", cmd.view_of(), bounds)
+                            }
+                            return false
+                        }
+                        _ => {}
+                    }
+                }
+                let cmds = app.submit_input_at(text, now_ms)
+                if save_cfg {
+                    if (try capillary_platform.save_config(app.config)) is .Err(e) {
+                        state.status_notice = "config save failed: $e"
+                    }
+                }
+                forward_cmds(worker, move cmds)
+                return false
+            }
+            if !ctrl && !alt && is_printable_input_scalar(code) {
+                input_insert_at(mut state, std.text.from_scalar(code))
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Applies a clickable widget message in the live TUI loop.
+pub fn apply_live_ui_msg(mut app: capillary_core.AppState, mut state: TuiState, msg: UiMsg) {
+    match msg {
+        .SelectTab(idx) => { let _ = app.switch_feed(idx) }
+        .JoinPrompt => {
+            state.input_buf = "/join "
+            state.input_cursor = state.input_buf.len()
+        }
+        .ToggleScroll => { app.scroll_bottom() }
+        .ReplyToMessage(midx) => { let _ = app.toggle_reply_by_msg_index(midx) }
+        .CancelReply => { app.clear_reply_target() }
+        .ContextAction(_) => {}
+        .Noop => {}
+    }
+}

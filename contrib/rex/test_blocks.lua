@@ -1,9 +1,9 @@
--- Live E2E test for Rex `rex.block(...)` integration with Bloodirino.
+-- Live E2E test for Rex `rex.block(...)` integration with Capillary.
 -- Run with: rex do contrib/rex/test_blocks.lua --json
 --
--- Creates a detached Bloodirino terminal block so no open tabs are disturbed,
+-- Creates a detached Capillary terminal block so no open tabs are disturbed,
 -- exercises handle lookup, resize, OSC 7501/7577 inspection, input/format,
--- block renaming, and `rex.invoke("bloodirino_status")`, then always closes it.
+-- block renaming, and `rex.invoke("capillary_status")`, then always closes it.
 
 local function extract_text(fmt_res)
   if type(fmt_res) ~= "table" then
@@ -12,10 +12,10 @@ local function extract_text(fmt_res)
   return fmt_res.text or fmt_res.content or fmt_res.output or ""
 end
 
-local function has_bloodirino_status(st_res)
+local function has_capillary_status(st_res)
   local records = (st_res and st_res.records) or {}
   for _, rec in ipairs(records) do
-    if rec.app == "bloodirino" or rec.effective_app == "bloodirino" then
+    if rec.app == "capillary" or rec.effective_app == "capillary" then
       return true, rec
     end
   end
@@ -35,9 +35,9 @@ end
 
 local created, create_err = rex.session.new_block({
   flavor = "com.superlogical.terminal.shell",
-  label = "bloodirino-block-test",
+  label = "capillary-block-test",
   options = {
-    command = { "bloodirino", "--pane", "--channels", "bloodirino", "--no-sound" },
+    command = { "capillary", "--pane", "--channels", "twitch:capillary", "--no-sound" },
   },
 })
 if create_err ~= nil or not created or not created.block_id then
@@ -68,7 +68,7 @@ local ok, run_err = pcall(function()
   summary.checks.resize = { columns = 100, rows = 30 }
 
   -- 3. Label lookup returns same block
-  local by_label, label_err = rex.block("bloodirino-block-test")
+  local by_label, label_err = rex.block("capillary-block-test")
   assert(label_err == nil and by_label ~= nil, "label lookup failed: " .. tostring(label_err))
   assert(by_label.id == b.id, "label lookup returned different block")
   summary.checks.label_lookup = true
@@ -78,7 +78,7 @@ local ok, run_err = pcall(function()
   local screen_text = ""
   for _ = 1, 16 do
     local st = b:program_status({})
-    local found, rec = has_bloodirino_status(st)
+    local found, rec = has_capillary_status(st)
     if found then
       osc_rec = rec
     end
@@ -92,7 +92,7 @@ local ok, run_err = pcall(function()
     end
     rex.sleep(0.25)
   end
-  assert(osc_rec ~= nil, "timed out waiting for OSC 7501 app=bloodirino status")
+  assert(osc_rec ~= nil, "timed out waiting for OSC 7501 app=capillary status")
   assert(screen_text ~= "", "timed out waiting for non-empty active screen")
   summary.checks.osc7501 = {
     app = osc_rec.app,
@@ -140,7 +140,7 @@ local ok, run_err = pcall(function()
     })
     screen_text = extract_text(fmt)
     if screen_text:find("/join", 1, true)
-      or screen_text:find("/details", 1, true)
+      or screen_text:find("/merge", 1, true)
       or screen_text:find("Commands", 1, true)
     then
       help_seen = true
@@ -156,7 +156,7 @@ local ok, run_err = pcall(function()
   -- 7. Rename block and confirm original handle stays valid
   local _, ren_err = rex.session.set_block_label({
     block_id = b,
-    label = "bloodirino-block-renamed",
+    label = "capillary-block-renamed",
   })
   assert(ren_err == nil, "set_block_label failed: " .. tostring(ren_err))
   local sz, sz_err = b:size({})
@@ -164,19 +164,19 @@ local ok, run_err = pcall(function()
   assert(sz.columns == 100, "unexpected columns after rename: " .. tostring(sz.columns))
   summary.checks.rename_keeps_handle = { columns = sz.columns, rows = sz.rows }
 
-  -- 8. Verify init.lua action bloodirino_status sees the renamed detached block
-  local status_list, inv_err = rex.invoke("bloodirino_status")
-  assert(inv_err == nil and type(status_list) == "table", "rex.invoke bloodirino_status failed: " .. tostring(inv_err))
+  -- 8. Verify capillary.lua action capillary_status sees the renamed detached block
+  local status_list, inv_err = rex.invoke("capillary_status")
+  assert(inv_err == nil and type(status_list) == "table", "rex.invoke capillary_status failed: " .. tostring(inv_err))
   local seen_in_action = false
   for _, entry in ipairs(status_list) do
     if entry.block_id == b.id then
-      assert(entry.label == "bloodirino-block-renamed", "unexpected label in bloodirino_status: " .. tostring(entry.label))
+      assert(entry.label == "capillary-block-renamed", "unexpected label in capillary_status: " .. tostring(entry.label))
       seen_in_action = true
       break
     end
   end
-  assert(seen_in_action, "bloodirino_status did not include detached test block")
-  summary.checks.bloodirino_status_action = { count = #status_list, saw_renamed = true }
+  assert(seen_in_action, "capillary_status did not include detached test block")
+  summary.checks.capillary_status_action = { count = #status_list, saw_renamed = true }
 
   -- 8b. Verify bracketed paste handling delivers /highlights locally
   local paste_inp, paste_err = b:input({
@@ -204,9 +204,9 @@ local ok, run_err = pcall(function()
     highlights_seen = true,
   }
 
-  -- 8c. Verify bloodirino_next_mention action runs cleanly
-  local nm_res, nm_err = rex.invoke("bloodirino_next_mention")
-  assert(nm_err == nil and type(nm_res) == "table", "bloodirino_next_mention failed: " .. tostring(nm_err))
+  -- 8c. Verify capillary_next_mention action runs cleanly
+  local nm_res, nm_err = rex.invoke("capillary_next_mention")
+  assert(nm_err == nil and type(nm_res) == "table", "capillary_next_mention failed: " .. tostring(nm_err))
   summary.checks.next_mention_action = nm_res
 end)
 

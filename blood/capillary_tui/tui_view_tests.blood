@@ -1,0 +1,161 @@
+namespace capillary_tui
+
+test "render_tui merged feed shows platform pills and monetary badge" {
+    let (state, _, _) = build_demo_state(.Direct)
+    let app = tui.TestApp.new<UiMsg>(110, 22)
+    let placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        placements = render_tui(state, 110, 22, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("multichat (4)")
+    assert txt.contains("[TW]")
+    assert txt.contains("[KC]")
+    assert txt.contains("[YT]")
+    assert txt.contains("[X]")
+    assert txt.contains("[$5.00]")
+    assert placements.len() > 0
+}
+
+test "render_tui disambiguates same platform multi channels" {
+    let state = TuiState.new(.Off)
+    let tw1 = capillary_core.ChannelId { platform: .Twitch, channel: "alpha" }
+    let tw2 = capillary_core.ChannelId { platform: .Twitch, channel: "beta" }
+    let idx = state.ensure_merged_tab("twins", [tw1.clone(), tw2.clone()], .Joined)
+    state.push_message(idx, capillary_core.ChatMessage {
+        id: "1",
+        source: tw1,
+        timestamp_ms: 0,
+        author: "u1",
+        display_name: "u1",
+        color: .None,
+        badges: [],
+        raw_text: "from alpha",
+        segments: [.Text("from alpha")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    })
+    state.push_message(idx, capillary_core.ChatMessage {
+        id: "2",
+        source: tw2,
+        timestamp_ms: 0,
+        author: "u2",
+        display_name: "u2",
+        color: .None,
+        badges: [],
+        raw_text: "from beta",
+        segments: [.Text("from beta")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    })
+
+    let app = tui.TestApp.new<UiMsg>(100, 16)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 16, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("[TW:alpha]")
+    assert txt.contains("[TW:beta]")
+}
+
+test "render_tui send target prefix and char limit counter" {
+    let (state, _, _) = build_demo_state(.Off)
+    state.input_buf = "hello"
+    state.input_cursor = 5
+
+    let app = tui.TestApp.new<UiMsg>(100, 18)
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 18, mut v)
+    }
+    assert app.text().contains("[ALL 4] >")
+    assert app.text().contains("5/500")
+
+    // With no authenticated sources, fallback shows strictest read-side limit (YouTube 200)
+    state.platform_auth = Map.new()
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 18, mut v)
+    }
+    assert app.text().contains("[ALL 4] >")
+    assert app.text().contains("5/200")
+
+    state.tabs[0].send_target = .Single(capillary_core.ChannelId { platform: .X, channel: "capillary" })
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 18, mut v)
+    }
+    assert app.text().contains("[X] >")
+    assert app.text().contains("5/280")
+
+    state.tabs[0].send_target = .Single(capillary_core.ChannelId { platform: .Twitch, channel: "capillary" })
+    let _ = app.draw { mut v =>
+        let _ = render_tui(state, 100, 18, mut v)
+    }
+    assert app.text().contains("[TW] >")
+    assert app.text().contains("5/500")
+}
+
+test "render_tui overlay output caps hides input and gates images" {
+    let (state, _, _) = build_demo_state(.Direct)
+    state.output_caps = capillary_caps.OutputCaps.tui(capillary_caps.TuiOutputOptions {
+        inline_images: false,
+        animated: false,
+        in_rex: true,
+        overlay: true,
+    })
+    let app = tui.TestApp.new<UiMsg>(100, 20)
+    let placements: Vec<PlannedEmotePlacement> = []
+    let _ = app.draw { mut v =>
+        placements = render_tui(state, 100, 20, mut v)
+    }
+    let txt = app.text()
+    assert !txt.contains("[ALL 4] >")
+    assert placements.len() == 0
+}
+
+test "render_details_view displays capabilities" {
+    let snap = DetailsSnapshot {
+        feed_name: "multichat",
+        sources_text: "twitch:capillary, kick:capillary",
+        send_target_text: "TW:#capillary",
+        source_caps_text: "read_anon, send, native_reply",
+        emote_caps_text: "unicode, seventv, bttv",
+        mod_caps_text: "timeout, delete_msg",
+        max_chars: 500,
+    }
+    let app = tui.TestApp.new<UiMsg>(100, 26)
+    let _ = app.draw { mut v =>
+        render_details_view(snap, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("SourceCaps:")
+    assert txt.contains("EmoteCaps:")
+    assert txt.contains("ModCaps:")
+    assert txt.contains("max 500 chars")
+}
+
+test "render_mentions_view shows platform tags" {
+    let entries: [capillary_platform.MentionLogEntry; 2] = [
+        capillary_platform.MentionLogEntry {
+            timestamp_ms: 1735275600000,
+            platform: .Kick,
+            channel: "xqc",
+            author: "alice",
+            text: "hey @you",
+        },
+        capillary_platform.MentionLogEntry {
+            timestamp_ms: 1735275660000,
+            platform: .YouTube,
+            channel: "@capillary",
+            author: "bob",
+            text: "super mention",
+        },
+    ]
+    let app = tui.TestApp.new<UiMsg>(90, 14)
+    let _ = app.draw { mut v =>
+        render_mentions_view(entries, 0, 14, mut v)
+    }
+    let txt = app.text()
+    assert txt.contains("[KC]")
+    assert txt.contains("[YT]")
+}

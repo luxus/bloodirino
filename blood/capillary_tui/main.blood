@@ -1,0 +1,277 @@
+namespace capillary_tui
+
+priv fn write_stdout_bytes(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(bytes)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Writes UTF-8 text to stdout, returning `true` on success.
+pub fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    write_stdout_bytes(bytes.view_of())
+}
+
+priv fn collect_initial_sources(cfg: capillary_core.AppConfig) -> Vec<capillary_core.ChannelId> {
+    let out: Vec<capillary_core.ChannelId> = []
+    let seen: Set<str> = Set.new()
+    for fi in 0..cfg.feeds.len() {
+        let f = cfg.feeds[fi]
+        for si in 0..f.sources.len() {
+            if capillary_core.parse_channel_id(f.sources[si]) is .Some(cid) {
+                if seen.insert(cid.key()) {
+                    out.push(cid)
+                }
+            }
+        }
+    }
+    for ci in 0..cfg.channels.len() {
+        if capillary_core.parse_channel_id(cfg.channels[ci]) is .Some(cid) {
+            if seen.insert(cid.key()) {
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+priv fn apply_env_auth_overrides(
+    mut store: capillary_core.AuthStore,
+    ov: capillary_platform.EnvOverrides,
+) {
+    if ov.twitch_token is .Some(tok) {
+        store.set(capillary_core.AuthCredentials {
+            platform: .Twitch,
+            login: (ov.twitch_user ?? "authenticated").clone(),
+            user_id: "",
+            access_token: tok.clone(),
+            scopes: ["chat:read", "chat:edit"],
+        })
+    }
+    if ov.kick_token is .Some(tok) {
+        store.set(capillary_core.AuthCredentials {
+            platform: .Kick,
+            login: "kick",
+            user_id: "",
+            access_token: tok.clone(),
+            scopes: [],
+        })
+    }
+    if ov.youtube_token is .Some(tok) {
+        store.set(capillary_core.AuthCredentials {
+            platform: .YouTube,
+            login: "youtube",
+            user_id: "",
+            access_token: tok.clone(),
+            scopes: [],
+            api_key: (ov.youtube_api_key ?? "").clone(),
+        })
+    } else if ov.youtube_api_key is .Some(key) {
+        store.set(capillary_core.AuthCredentials {
+            platform: .YouTube,
+            login: "youtube",
+            user_id: "",
+            access_token: "",
+            scopes: [],
+            api_key: key.clone(),
+        })
+    }
+    if ov.x_token is .Some(tok) {
+        store.set(capillary_core.AuthCredentials {
+            platform: .X,
+            login: "x",
+            user_id: "",
+            access_token: tok.clone(),
+            scopes: [],
+        })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, capillary_platform.PrivateFsSys } {
+        let args = std.os.args()
+        let cli = parse_cli_args(args.view_of())
+        if cli.error is .Some(err) {
+            std.sys.Stdio.eprintln("capillary: $err")
+            std.sys.Stdio.eprintln("Run `capillary --help` for usage.")
+            return 2
+        }
+        if cli.show_help {
+            return if write_stdout(usage_text()) { 0 } else { 1 }
+        }
+
+        let base_cfg = match (try capillary_platform.load_config()) {
+            .Ok(c) => c
+            .Err(_) => capillary_platform.default_config()
+        }
+        let ov = capillary_platform.read_env_overrides()
+        let cfg = capillary_platform.apply_env_overrides(base_cfg, ov)
+        if !cli.channels.is_empty() {
+            cfg.channels = cli.channels.clone()
+        }
+        if !cli.feeds.is_empty() {
+            cfg.feeds = cli.feeds.clone()
+        }
+        if cli.kitty_mode != .Auto {
+            cfg.kitty_mode = cli.kitty_mode
+        }
+        if cli.no_sound {
+            cfg.mention_sound = false
+        }
+        if cli.hide_input {
+            cfg.hide_input = true
+        }
+        if cli.no_clock {
+            cfg.show_clock = false
+        }
+
+        let rex_block_opt = std.sys.Env.var("REX_BLOCK")
+        let in_rex = rex_block_opt.is_some()
+        let rex_block = rex_block_opt ?? ""
+        let osc7577_token = std.sys.Env.var("OSC7577_TOKEN")
+        let exe_path = match (try std.sys.Process.self_path()) {
+            .Ok(p) => p
+            .Err(_) => "capillary"
+        }
+        let kitty_flag: Option<str> = if cli.kitty_mode != .Auto {
+            .Some(capillary_kitty.kitty_mode_label(cli.kitty_mode))
+        } else {
+            .None
+        }
+
+        if cli.details_pane is .Some(dp) {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_details_pane(dp)
+            }
+        }
+        if cli.settings_pane {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_settings_pane(rex_block, exe_path, cli.settings_channel)
+            }
+        }
+        if cli.usercard_pane is .Some(up) {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_usercard_pane(up)
+            }
+        }
+        if cli.emotes_pane is .Some(ep) {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_emotes_pane(ep, cli.emotes_target_block)
+            }
+        }
+        if cli.mentions_pane {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_mentions_pane()
+            }
+        }
+        if cli.hud_pane {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_hud_pane()
+            }
+        }
+
+        if cli.rex_layout_cmd {
+            if !in_rex {
+                std.sys.Stdio.eprintln("capillary rex layout must be run inside Rex (REX_BLOCK is unset)")
+                return 2
+            }
+            if cfg.channels.is_empty() {
+                std.sys.Stdio.eprintln("usage: capillary rex layout <tabs|splits|vsplits|grid> <src1> [src2...]")
+                return 2
+            }
+            let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), cli.layout, kitty_flag, !cfg.mention_sound)
+            return if ok { 0 } else { 1 }
+        }
+
+        if cli.auth_cmd {
+            return run_auth_cli(cli, cfg, in_rex)
+        }
+
+        let eff_kitty = capillary_kitty.resolve_kitty_mode(
+            cfg.kitty_mode,
+            std.sys.Env.var("KITTY_WINDOW_ID"),
+            std.sys.Env.var("TERM"),
+            std.sys.Env.var("TERM_PROGRAM"),
+        )
+
+        if cli.dump_demo_frame {
+            let report = encode_demo_frame_report(100, 22, eff_kitty)
+            return if write_stdout_bytes(report.view_of()) { 0 } else { 1 }
+        }
+
+        if cli.demo {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                return run_demo_tui(eff_kitty)
+            }
+        }
+
+        let auth_store = match (try capillary_platform.load_auth_store()) {
+            .Ok(s) => s
+            .Err(_) => capillary_core.AuthStore.new()
+        }
+        apply_env_auth_overrides(mut auth_store, ov)
+
+        if cli.probe_live is .Some(pch) {
+            return run_probe_live(pch, eff_kitty, auth_store.get(.Twitch))
+        }
+
+        let use_single_pane = cli.pane || cli.hide_input || (in_rex && !cli.internal_tabs && cfg.feeds.is_empty())
+        if in_rex && !cli.internal_tabs && !cli.pane && cli.channels.is_empty() && cfg.feeds.is_empty() && !cli.layout_explicit && !cfg.startup_windows.is_empty() {
+            let ok = rex_launch_startup_windows(rex_block, exe_path, cfg.startup_windows.view_of(), kitty_flag, !cfg.mention_sound)
+            return if ok { 0 } else { 1 }
+        }
+        if in_rex && !cli.internal_tabs && !cli.pane && cfg.feeds.is_empty() && cfg.channels.len() > 1 {
+            let eff_layout = if cli.layout_explicit {
+                cli.layout
+            } else {
+                parse_rex_layout(cfg.startup_layout) ?? .Tabs
+            }
+            if eff_layout == .Splits || eff_layout == .VSplits || eff_layout == .Grid {
+                let ok = rex_launch_layout(rex_block, exe_path, cfg.channels.view_of(), eff_layout, kitty_flag, !cfg.mention_sound)
+                return if ok { 0 } else { 1 }
+            }
+            let opts = RexSpawnOpts { exe_path: exe_path.clone(), kitty_flag: kitty_flag.clone(), no_sound: !cfg.mention_sound }
+            for i in 1..cfg.channels.len() {
+                let _ = rex_open_tab(opts, cfg.channels[i], false)
+            }
+            cfg.channels = [cfg.channels[0].clone()]
+        }
+        if use_single_pane && in_rex && !cfg.channels.is_empty() {
+            rex_rename_current_block(rex_block, cfg.channels[0])
+            rex_rename_current_window(cfg.channels[0])
+        }
+
+        let resume_cmd = resume_command_name(exe_path)
+        let init_cfg = capillary_hub.HubInitConfig {
+            auth_store,
+            initial_sources: collect_initial_sources(cfg),
+            platform_configs: cfg.platform_configs.clone(),
+            recent_messages_limit: cfg.recent_messages_limit,
+        }
+        let pair = create_hub_pair()
+        let HubWorkerPair { handle, cmd_rx, evt_tx } = move pair
+        let exit_code: u8 = 0
+
+        provide { std.sys.Env.Snapshot } {
+            scope {
+                let worker_task = fork {
+                    capillary_hub.run_hub_worker(cmd_rx, evt_tx, init_cfg)
+                }
+
+                provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                    exit_code = run_live_tui_inner(cfg, eff_kitty, handle, use_single_pane, rex_block, exe_path, resume_cmd, kitty_flag, osc7577_token)
+                }
+
+                let _ = send_cmd(handle, .Shutdown)
+                cmd_rx.close()
+                let _ = std.tasks.Task.join_ok(move worker_task)
+                std.sync.Channel.release(move cmd_rx)
+                std.sync.Sink.release(move evt_tx)
+            }
+        }
+        shutdown_hub(move handle)
+
+        exit_code
+    }
+}

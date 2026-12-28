@@ -1,0 +1,180 @@
+namespace capillary_tui
+
+/// Renders the entire Capillary multi-feed layout into `v` and returns exact 1-based Kitty
+/// direct image placements corresponding to the visible frame rows.
+///
+/// Strictly pure: zero filesystem, network, process, sleep, or FFI operations.
+pub fn render_tui(
+    state: TuiState,
+    cols: u16,
+    rows: u16,
+    mut v: tui.View<UiMsg>,
+) -> Vec<PlannedEmotePlacement> {
+    let placements: Vec<PlannedEmotePlacement> = []
+    let chat_bg = tui.Color.default()
+    let has_active = state.active_tab < state.tabs.len()
+    let allow_img = state.output_caps.has(capillary_caps.OUT_INLINE_IMAGES)
+    let scroll_off = if has_active { state.tabs[state.active_tab].scroll_offset } else { 0 }
+    let show_banner = scroll_off > 0
+    let active_reply_opt: Option<capillary_core.ReplyInfo> = if has_active {
+        state.tabs[state.active_tab].reply_target.clone()
+    } else {
+        .None
+    }
+    let show_reply = active_reply_opt.is_some()
+    let active_reply_id = match active_reply_opt {
+        .Some(rt) => rt.parent_msg_id.clone()
+        .None => ""
+    }
+    let active_event_opt: Option<capillary_core.ChannelLiveEvent> = if has_active {
+        state.tabs[state.active_tab].live_event.clone()
+    } else {
+        .None
+    }
+    let show_event = active_event_opt.is_some()
+    let show_input = should_show_input_bar(state)
+    let tab_rows: u64 = if state.single_pane { 0 } else { 1 }
+    let input_rows: u64 = if show_input { 1 } else { 0 }
+    let chat_top_row: u64 = 1 + tab_rows + (if show_event { 1 } else { 0 })
+    let show_search = state.search_mode || !state.search_query.is_empty()
+    let chrome_rows: u64 = tab_rows + input_rows + (if show_event { 1 } else { 0 }) + (if show_banner { 1 } else { 0 }) + (if show_reply { 1 } else { 0 }) + (if show_search { 1 } else { 0 })
+    let chat_height: u64 = if rows.to_u64() > chrome_rows { rows.to_u64() - chrome_rows } else { 1 }
+    let wrap_cols: u64 = if cols.to_u64() > 2 { cols.to_u64() - 2 } else { 16 }
+    let reply_sel_bg = tui.Color.rgb(40, 34, 60)
+
+    let all_lines: Vec<WrappedLine> = []
+    if has_active {
+        let tab = state.tabs[state.active_tab]
+        let is_merged = tab.is_merged()
+        let has_filter = !state.search_query.is_empty()
+        for i in 0..tab.messages.len() {
+            let m = tab.messages[i]
+            if has_filter && !capillary_core.message_matches_search(m, state.search_query) {
+                continue
+            }
+            let is_sel = !active_reply_id.is_empty() && m.id == active_reply_id
+            let clickable = !m.id.is_empty() && (m.kind == .Chat || m.kind == .Action || m.kind == .UserNotice)
+            let opts = WrapLineOptions {
+                show_clock: tab.show_clock,
+                show_platform_pill: is_merged,
+                disambiguate_channel: is_merged && tab.has_same_platform_multi(m.source.platform),
+                allow_inline_images: allow_img,
+                width_method: v.width_method,
+            }
+            let wrapped = wrap_message_lines_cfg(m, wrap_cols, state.emotes, state.kitty_mode, opts)
+            for j in 0..wrapped.len() {
+                let wl = wrapped[j].clone()
+                wl.msg_index = if clickable { .Some(i) } else { .None }
+                wl.is_reply_selected = is_sel
+                all_lines.push(move wl)
+            }
+        }
+    }
+
+    let total_lines = all_lines.len()
+    let max_scroll = if total_lines > chat_height { total_lines - chat_height } else { 0 }
+    let eff_scroll = if scroll_off > max_scroll { max_scroll } else { scroll_off }
+    let end_idx = total_lines - eff_scroll
+    let start_idx = if end_idx > chat_height { end_idx - chat_height } else { 0 }
+
+    let root = v.open_col_keyed("capillary_root", tui.Box {
+        background: chat_bg,
+        width: .Fill,
+        height: .Fill,
+    })
+
+    if !state.single_pane {
+        render_tab_bar(state, mut placements, mut v)
+    }
+
+    if active_event_opt is .Some(lev) {
+        render_event_banner(lev, cols, mut v)
+    }
+
+    let chat_g = v.open_col_keyed("chat_area", tui.Box {
+        background: chat_bg,
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets { left: 1, right: 1 },
+    })
+    let visible_count = end_idx - start_idx
+    for k in 0..visible_count {
+        let line = all_lines[start_idx + k]
+        let row_1based = (chat_top_row + k).to_u16()
+        if allow_img && state.kitty_mode == .Direct {
+            for e in 0..line.emotes.len() {
+                let em = line.emotes[e]
+                let col_1based = (2 + em.col_offset.to_u64()).to_u16()
+                placements.push(PlannedEmotePlacement {
+                    emote_id: em.emote_id.clone(),
+                    kitty_id: em.kitty_id,
+                    row_1based,
+                    col_1based,
+                    cols: em.cols,
+                    rows: 1,
+                })
+            }
+        }
+        let line_bg = if line.is_reply_selected { reply_sel_bg } else { chat_bg }
+        let row_g = v.open_row_keyed("chat_line_$k", tui.Box {
+            background: line_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+        })
+        v.rich(tui.TextOptions { background: line_bg }) { mut v =>
+            for s_idx in 0..line.spans.len() {
+                let sp = line.spans[s_idx]
+                let span_bg = if line.is_reply_selected && sp.bg == tui.Color.default() {
+                    reply_sel_bg
+                } else {
+                    sp.bg
+                }
+                v.span(sp.text, tui.Style {
+                    foreground: sp.fg,
+                    background: span_bg,
+                    bold: sp.bold,
+                    dim: sp.dim,
+                    italic: sp.italic,
+                    underline: sp.underline,
+                })
+            }
+        }
+        v.end(move row_g)
+        if line.msg_index is .Some(midx) {
+            v.on_click(UiMsg.ReplyToMessage(midx))
+        }
+    }
+    if visible_count == 0 {
+        v.text("No messages yet. Type /join twitch:channel or /merge all tw:a kc:b.", tui.TextOptions {
+            foreground: tui.Color.rgb(120, 120, 134),
+            background: chat_bg,
+            italic: true,
+        })
+    }
+    v.end(move chat_g)
+
+    if show_banner {
+        render_scroll_banner(mut v)
+    }
+
+    if active_reply_opt is .Some(rt) {
+        render_reply_banner(rt, cols, mut v)
+    }
+
+    if show_search {
+        render_search_bar(state, mut v)
+    }
+
+    if show_input {
+        render_input_bar(state, mut v)
+    }
+
+    if state.context_menu is .Some(menu) {
+        let (rx, ry, rw, rh) = context_menu_rect(menu, cols, rows)
+        placements = filter_placements_for_rect(placements, rx, ry, rw, rh)
+        render_context_menu(menu, cols, rows, mut v)
+    }
+
+    v.end(move root)
+    placements
+}
