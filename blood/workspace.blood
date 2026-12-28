@@ -6,6 +6,17 @@ Workspace {
         "bloodirino_net",
         "bloodirino_tui",
         "bloodirino_tool",
+        "capillary_caps",
+        "capillary_core",
+        "capillary_platform",
+        "capillary_kitty",
+        "capillary_media",
+        "capillary_source_twitch",
+        "capillary_source_kick",
+        "capillary_source_youtube",
+        "capillary_source_x",
+        "capillary_hub",
+        "capillary_wasm",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
