@@ -1,0 +1,23 @@
+Package {
+    name: "capillary_source_x"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep {
+            name: "capillary_caps"
+            caps: []
+        }
+        Dep {
+            name: "capillary_core"
+            caps: []
+        }
+        Dep {
+            name: "http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+                path: "pkg/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

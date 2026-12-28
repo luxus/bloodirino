@@ -1,0 +1,486 @@
+namespace capillary_source_x
+
+priv const X_POLL_INTERVAL_MS: u64 = 5000
+priv const X_CONNECT_TIMEOUT_MS: u64 = 10000
+priv const X_POLL_SLICE_MS: u64 = 100
+priv const X_MAX_BACKOFF_MS: u64 = 300000
+
+priv fn emit_event(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    move ev: capillary_core.EngineEvent,
+) {
+    let _ = evt_tx.try_send(move ev)
+}
+
+priv fn emit_notice(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    move source: Option<capillary_core.ChannelId>,
+    move text: str,
+) {
+    emit_event(evt_tx, .SystemNotice { source, text })
+}
+
+priv fn emit_x_caps(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    authenticated: bool,
+    has_endpoint: bool,
+) {
+    emit_event(evt_tx, .SourceCapsRegistered {
+        caps: x_caps(XCapsOptions { authenticated, has_broadcast_chat: has_endpoint }),
+    })
+}
+
+priv fn emit_x_auth(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    bearer: str,
+    login: str,
+    user_id: str,
+) {
+    if !bearer.is_empty() {
+        let eff_login = if login.is_empty() { "x_user" } else { login.clone() }
+        emit_event(evt_tx, .AuthUpdated(.Authenticated {
+            platform: .X,
+            login: eff_login,
+            user_id: user_id.clone(),
+        }))
+    } else {
+        emit_event(evt_tx, .AuthUpdated(.Anonymous {
+            platform: .X,
+            nick: "x_guest",
+        }))
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn close_ws_opt(move ws_opt: Option<http.WsConn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ws_opt {
+        .Some(conn) => conn.close(http.WsClose.normal(), 2000)
+        .None => {}
+    }
+}
+
+priv fn add_channel_unique(mut channels: Vec<str>, raw: str) -> Option<str> {
+    let norm = capillary_core.normalize_channel_for_platform(.X, raw)
+    if norm.is_empty() {
+        return .None
+    }
+    for i in 0..channels.len() {
+        if channels[i] == norm {
+            return .None
+        }
+    }
+    channels.push(norm.clone())
+    .Some(norm)
+}
+
+priv fn remove_channel(mut channels: Vec<str>, raw: str) -> Option<str> {
+    let norm = capillary_core.normalize_channel_for_platform(.X, raw)
+    if norm.is_empty() {
+        return .None
+    }
+    let kept: Vec<str> = []
+    let removed = false
+    for i in 0..channels.len() {
+        if channels[i] == norm {
+            removed = true
+        } else {
+            kept.push(channels[i].clone())
+        }
+    }
+    if removed {
+        channels = kept
+        return .Some(norm)
+    }
+    .None
+}
+
+priv fn send_ws_frame(
+    move conn: http.WsConn,
+    room: str,
+    text: str,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) -> Option<http.WsConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let frame = format_chatman_chat(room, text)
+    if (try conn.send_text(frame, deadline)) is .Err(err) {
+        let src = capillary_core.ChannelId { platform: .X, channel: room.clone() }
+        emit_notice(evt_tx, .Some(src), "X Chatman send failed: ${ws_err_to_x(err)}")
+    }
+    .Some(conn)
+}
+
+priv fn handle_outbound_x_message(
+    channel: str,
+    text: str,
+    reply_to_id: Option<str>,
+    bearer: str,
+    move ws_opt: Option<http.WsConn>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) -> Option<http.WsConn>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let src = capillary_core.ChannelId { platform: .X, channel: channel.clone() }
+    match move ws_opt {
+        .Some(conn) => return send_ws_frame(move conn, channel, text, evt_tx)
+        .None => {}
+    }
+    if bearer.is_empty() {
+        emit_notice(
+            evt_tx,
+            .Some(src),
+            "Cannot send to X: configure CAPILLARY_X_TOKEN or CAPILLARY_X_CHAT_ENDPOINT",
+        )
+        return .None
+    }
+    match (try post_x_v2_message(bearer, text, reply_to_id)) {
+        .Ok(tweet_id) => {
+            emit_notice(evt_tx, .Some(src), "Posted X reply/tweet (id=$tweet_id)")
+        }
+        .Err(err) => {
+            emit_notice(evt_tx, .Some(src), "X send failed: $err")
+        }
+    }
+    .None
+}
+
+priv fn handle_chatman_event(
+    move ev: XChatEvent,
+    move source: capillary_core.ChannelId,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) {
+    match move ev {
+        .ChatMessage(msg) => emit_event(evt_tx, .MessageReceived(msg))
+        .Join { user } => emit_notice(evt_tx, .Some(source), "$user joined")
+        .Heart { user } => emit_notice(evt_tx, .Some(source), "$user sent a heart")
+        .Ban { user } => emit_notice(evt_tx, .Some(source), "$user was banned")
+        .System(text) => {
+            if !text.is_empty() {
+                emit_notice(evt_tx, .Some(source), text)
+            }
+        }
+        .Unknown => {}
+    }
+}
+
+priv fn poll_x_v2_channels(
+    channels: [str],
+    bearer: str,
+    mut since_ids: Map<str, str>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+) -> Option<XError> needs { http.Client } {
+    for i in 0..channels.len() {
+        let ch = channels[i]
+        let since = since_ids.lookup(ch) ?? ""
+        match (try fetch_x_v2_replies(ch, bearer, since)) {
+            .Ok(page) => {
+                if !page.newest_id.is_empty() {
+                    since_ids.insert(ch.clone(), page.newest_id.clone())
+                }
+                // Emit oldest-first so chat scrollback reads chronologically.
+                let count = page.messages.len()
+                let idx = count
+                while idx > 0 {
+                    idx -= 1
+                    emit_event(evt_tx, .MessageReceived(page.messages[idx].clone()))
+                }
+            }
+            .Err(err) => return .Some(err)
+        }
+    }
+    .None
+}
+
+/// Runs the long-lived X.com source worker supporting both Chatman live broadcast
+/// WebSocket streams (`wss://...`) and X API v2 recent search polling + reply posting.
+pub fn run_x_source(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    initial_auth: Option<capillary_core.AuthCredentials>,
+    initial_channels: Vec<str>,
+    chat_endpoint: str,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let endpoint = chat_endpoint.trim()
+        let has_endpoint = !endpoint.is_empty()
+        let bearer = ""
+        let login = ""
+        let user_id = ""
+        if initial_auth is .Some(creds) {
+            bearer = creds.access_token.trim()
+            login = creds.login.clone()
+            user_id = creds.user_id.clone()
+        }
+
+        emit_x_caps(evt_tx, !bearer.is_empty(), has_endpoint)
+        emit_x_auth(evt_tx, bearer, login, user_id)
+
+        let channels: Vec<str> = []
+        for i in 0..initial_channels.len() {
+            let _ = add_channel_unique(mut channels, initial_channels[i])
+        }
+
+        if bearer.is_empty() && !has_endpoint {
+            emit_notice(
+                evt_tx,
+                .None,
+                "X source is unconfigured. Set CAPILLARY_X_TOKEN for X API v2 live reply polling/posting, or CAPILLARY_X_CHAT_ENDPOINT (wss://...) for live broadcast chat.",
+            )
+        }
+
+        let ws_opt: Option<http.WsConn> = .None
+        let since_ids: Map<str, str> = Map.new()
+        let cmds: Vec<capillary_core.EngineCmd> = Vec.with_capacity(16)
+        let running = true
+        let next_poll_ms: u64 = 0
+        let next_ws_connect_ms: u64 = 0
+        let backoff_ms: u64 = 5000
+        let rate_limit_backoff_ms: u64 = 15000
+
+        while running {
+            cmds.clear()
+            let drained = cmd_rx.drain(mut cmds)
+            for i in 0..drained {
+                match cmds[i].clone() {
+                    .Connect { platform } => {
+                        if platform == .X {
+                            next_ws_connect_ms = 0
+                            next_poll_ms = 0
+                        }
+                    }
+                    .JoinChannel { source } => {
+                        if source.platform == .X {
+                            if add_channel_unique(mut channels, source.channel) is .Some(ch) {
+                                let ch_src = capillary_core.ChannelId { platform: .X, channel: ch.clone() }
+                                emit_event(evt_tx, .ChannelJoined { source: ch_src })
+                                match move ws_opt {
+                                    .Some(conn) => {
+                                        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+                                        if (try conn.send_text(format_chatman_join(ch), deadline)) is .Err(err) {
+                                            let err_src = capillary_core.ChannelId { platform: .X, channel: ch }
+                                            emit_notice(evt_tx, .Some(err_src), "X Chatman join failed: ${ws_err_to_x(err)}")
+                                        }
+                                        ws_opt = .Some(conn)
+                                    }
+                                    .None => {
+                                        ws_opt = .None
+                                    }
+                                }
+                                next_poll_ms = 0
+                            }
+                        }
+                    }
+                    .PartChannel { source } => {
+                        if source.platform == .X {
+                            if remove_channel(mut channels, source.channel) is .Some(ch) {
+                                let _ = since_ids.remove(ch)
+                            }
+                        }
+                    }
+                    .SendMessage { source, text } => {
+                        if source.platform == .X {
+                            ws_opt = handle_outbound_x_message(
+                                source.channel,
+                                text,
+                                .None,
+                                bearer,
+                                move ws_opt,
+                                evt_tx,
+                            )
+                        }
+                    }
+                    .SendReply { source, parent_msg_id, text } => {
+                        if source.platform == .X {
+                            let parent_opt: Option<str> = if parent_msg_id.is_empty() {
+                                .None
+                            } else {
+                                .Some(parent_msg_id)
+                            }
+                            ws_opt = handle_outbound_x_message(
+                                source.channel,
+                                text,
+                                parent_opt,
+                                bearer,
+                                move ws_opt,
+                                evt_tx,
+                            )
+                        }
+                    }
+                    .LoginWithToken { platform, token } => {
+                        if platform == .X {
+                            bearer = token.trim()
+                            login = if bearer.is_empty() { "" } else { "x_user" }
+                            user_id = ""
+                            rate_limit_backoff_ms = 15000
+                            next_poll_ms = 0
+                            next_ws_connect_ms = 0
+                            emit_x_caps(evt_tx, !bearer.is_empty(), has_endpoint)
+                            emit_x_auth(evt_tx, bearer, login, user_id)
+                        }
+                    }
+                    .Logout { platform } => {
+                        if platform == .X {
+                            bearer = ""
+                            login = ""
+                            user_id = ""
+                            close_ws_opt(move ws_opt)
+                            ws_opt = .None
+                            emit_x_caps(evt_tx, false, has_endpoint)
+                            emit_x_auth(evt_tx, bearer, login, user_id)
+                            if !has_endpoint {
+                                emit_notice(
+                                    evt_tx,
+                                    .None,
+                                    "Signed out of X. Set CAPILLARY_X_TOKEN or CAPILLARY_X_CHAT_ENDPOINT to reconnect.",
+                                )
+                            }
+                        }
+                    }
+                    .Shutdown => {
+                        running = false
+                    }
+                    _ => {}
+                }
+            }
+
+            if !running {
+                continue
+            }
+
+            let cur_ms = now_ms()
+
+            if has_endpoint {
+                if ws_opt.is_none() && cur_ms >= next_ws_connect_ms {
+                    let initial_room = if channels.is_empty() { "" } else { channels[0].clone() }
+                    match (try connect_chatman_ws(endpoint, bearer, initial_room, X_CONNECT_TIMEOUT_MS)) {
+                        .Ok(conn) => {
+                            for ci in 1..channels.len() {
+                                let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+                                if (try conn.send_text(format_chatman_join(channels[ci]), deadline)) is .Err(err) {
+                                    let err_src = capillary_core.ChannelId { platform: .X, channel: channels[ci].clone() }
+                                    emit_notice(evt_tx, .Some(err_src), "X Chatman join failed: ${ws_err_to_x(err)}")
+                                }
+                            }
+                            close_ws_opt(move ws_opt)
+                            ws_opt = .Some(conn)
+                            backoff_ms = 5000
+                            emit_event(evt_tx, .Connected {
+                                platform: .X,
+                                nick: if login.is_empty() { "x_guest" } else { login.clone() },
+                                authenticated: !bearer.is_empty(),
+                            })
+                            for ci in 0..channels.len() {
+                                emit_event(evt_tx, .ChannelJoined {
+                                    source: capillary_core.ChannelId { platform: .X, channel: channels[ci].clone() },
+                                })
+                            }
+                        }
+                        .Err(err) => {
+                            emit_event(evt_tx, .Disconnected {
+                                platform: .X,
+                                reason: "X Chatman connect failed: $err",
+                            })
+                            emit_notice(
+                                evt_tx,
+                                .None,
+                                "X Chatman connect failed: $err (retrying in ${backoff_ms / 1000}s)",
+                            )
+                            next_ws_connect_ms = cur_ms + backoff_ms
+                            backoff_ms = if backoff_ms * 2 < X_MAX_BACKOFF_MS {
+                                backoff_ms * 2
+                            } else {
+                                X_MAX_BACKOFF_MS
+                            }
+                        }
+                    }
+                }
+
+                match move ws_opt {
+                    .Some(conn) => {
+                        let deadline = http.read_deadline(std.sys.Clock.now(), X_POLL_SLICE_MS)
+                        let poll_res = try conn.next_event(deadline)
+                        match poll_res {
+                            .Ok(.Some(.Message(.Text(raw)))) => {
+                                let ch = if channels.is_empty() { "live" } else { channels[0].clone() }
+                                let src = capillary_core.ChannelId { platform: .X, channel: ch.clone() }
+                                handle_chatman_event(parse_chatman_frame(ch, raw), src, evt_tx)
+                                ws_opt = .Some(conn)
+                            }
+                            .Ok(.Some(.Closed(_))) | .Ok(.None) => {
+                                conn.close(http.WsClose.normal(), 2000)
+                                ws_opt = .None
+                                emit_event(evt_tx, .Disconnected {
+                                    platform: .X,
+                                    reason: "X Chatman connection closed",
+                                })
+                                next_ws_connect_ms = cur_ms + backoff_ms
+                            }
+                            .Err(.Transport(.Timeout {})) => {
+                                ws_opt = .Some(conn)
+                            }
+                            .Err(err) => {
+                                conn.close(http.WsClose.normal(), 2000)
+                                ws_opt = .None
+                                emit_event(evt_tx, .Disconnected {
+                                    platform: .X,
+                                    reason: "X Chatman error: ${ws_err_to_x(err)}",
+                                })
+                                next_ws_connect_ms = cur_ms + backoff_ms
+                            }
+                            .Ok(.Some(_)) => {
+                                ws_opt = .Some(conn)
+                            }
+                        }
+                    }
+                    .None => {
+                        ws_opt = .None
+                        if (try std.tasks.sleep(std.time.millis(X_POLL_SLICE_MS.to_i64()))) is .Err(_) {
+                            running = false
+                        }
+                    }
+                }
+            } else if !bearer.is_empty() && !channels.is_empty() && cur_ms >= next_poll_ms {
+                match poll_x_v2_channels(channels.view_of(), bearer, mut since_ids, evt_tx) {
+                    .None => {
+                        rate_limit_backoff_ms = 15000
+                        next_poll_ms = cur_ms + X_POLL_INTERVAL_MS
+                    }
+                    .Some(.RateLimited(msg)) => {
+                        emit_notice(
+                            evt_tx,
+                            .None,
+                            "$msg; backing off ${rate_limit_backoff_ms / 1000}s",
+                        )
+                        next_poll_ms = cur_ms + rate_limit_backoff_ms
+                        rate_limit_backoff_ms = if rate_limit_backoff_ms * 2 < X_MAX_BACKOFF_MS {
+                            rate_limit_backoff_ms * 2
+                        } else {
+                            X_MAX_BACKOFF_MS
+                        }
+                    }
+                    .Some(.Unauthorized(msg)) => {
+                        emit_event(evt_tx, .AuthUpdated(.Error {
+                            platform: .X,
+                            message: msg.clone(),
+                        }))
+                        emit_notice(evt_tx, .None, "X authorization error: $msg")
+                        next_poll_ms = cur_ms + 60000
+                    }
+                    .Some(err) => {
+                        emit_notice(evt_tx, .None, "X poll error: $err")
+                        next_poll_ms = cur_ms + 15000
+                    }
+                }
+            } else {
+                if (try std.tasks.sleep(std.time.millis(X_POLL_SLICE_MS.to_i64()))) is .Err(_) {
+                    running = false
+                }
+            }
+        }
+
+        close_ws_opt(move ws_opt)
+    }
+}

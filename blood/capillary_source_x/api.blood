@@ -1,0 +1,299 @@
+namespace capillary_source_x
+
+/// Maximum character length allowed for an X API v2 tweet/reply.
+pub const X_MAX_POST_CHARS: u64 = 280
+
+priv const X_API_SEARCH_URL: str = "https://api.x.com/2/tweets/search/recent"
+priv const X_API_TWEETS_URL: str = "https://api.x.com/2/tweets"
+priv const MAX_X_RESPONSE_BYTES: u64 = 524288
+
+/// Errors returned by X API v2 HTTP calls and Chatman WebSocket operations.
+@derive(Eq, Show)
+pub enum XError {
+    Http(str)
+    Parse(str)
+    Unauthorized(str)
+    RateLimited(str)
+    WebSocket(str)
+    InvalidInput(str)
+}
+
+priv fn is_unreserved_query_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'A' + (n - 10)
+    }
+}
+
+priv fn percent_encode_query(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_query_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4))
+            out.push_byte(hex_digit_upper(b & 0x0f))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn reject_crlf(s: str, label: str) fails { XError } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == '\r' || b == '\n' {
+            fail .InvalidInput("$label must not contain control characters")
+        }
+    }
+}
+
+/// Validates that a Chatman WebSocket endpoint uses the `wss://` scheme and has a host.
+pub fn validate_chatman_endpoint(endpoint: str) -> str fails { XError } {
+    reject_crlf(endpoint, "chat endpoint")?
+    let trimmed = endpoint.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput("chat endpoint must not be empty")
+    }
+    if !trimmed.starts_with("wss://") {
+        fail .InvalidInput("chat endpoint must use wss:// scheme")
+    }
+    let rest = trimmed[6..trimmed.len()]
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") {
+        fail .InvalidInput("chat endpoint must include a hostname")
+    }
+    trimmed
+}
+
+priv fn strip_leading_at(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.starts_with("@") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Builds the X API v2 recent search URL for a tweet conversation ID or user handle.
+pub fn build_x_v2_search_url(channel_key: str, since_id: str) -> str fails { XError } {
+    let target = strip_leading_at(channel_key)
+    if target.is_empty() {
+        fail .InvalidInput("X channel key must not be empty")
+    }
+    reject_crlf(target, "X channel key")?
+
+    let query = if is_x_tweet_id(target) {
+        "conversation_id:$target"
+    } else {
+        "(to:$target OR from:$target)"
+    }
+    let encoded = percent_encode_query(query)
+    let url = "$X_API_SEARCH_URL?query=$encoded&tweet.fields=author_id,created_at,referenced_tweets,conversation_id&expansions=author_id&user.fields=name,username,verified,verified_type&max_results=20"
+    if !since_id.is_empty() {
+        if !is_x_tweet_id(since_id) {
+            fail .InvalidInput("since_id must contain only ASCII digits")
+        }
+        url.push("&since_id=$since_id")
+    }
+    url
+}
+
+priv fn check_http_status(status: u16) fails { XError } {
+    if status == 401 || status == 403 {
+        fail .Unauthorized("X API returned HTTP $status")
+    }
+    if status == 429 {
+        fail .RateLimited("X API rate limited (HTTP 429)")
+    }
+    if status < 200 || status >= 300 {
+        fail .Http("X API returned HTTP $status")
+    }
+}
+
+priv fn build_auth_header_buf(bearer: str) -> std.bytes.Bytes fails { XError } {
+    let trimmed = bearer.trim()
+    if trimmed.is_empty() {
+        fail .Unauthorized("missing X bearer token")
+    }
+    reject_crlf(trimmed, "bearer token")?
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len() + 7)
+    buf.push_str("Bearer ")
+    buf.push_str(trimmed)
+    buf
+}
+
+priv fn decode_response_utf8(resp: http.ClientResponse) -> str fails { XError } {
+    std.text.from_utf8_slice(resp.body.view_of()) catch {
+        std.Malformed { .. } => fail .Parse("X API response body is not valid UTF-8")
+    }
+}
+
+/// Fetches recent replies/conversation messages via X API v2 `GET /2/tweets/search/recent`.
+/// Supports numeric tweet IDs (`conversation_id:<id>`) and handles (`to:<h> OR from:<h>`).
+pub fn fetch_x_v2_replies(
+    channel_key: str,
+    bearer: str,
+    since_id: str,
+) -> XPollPage needs { http.Client } fails { XError } {
+    let url = build_x_v2_search_url(channel_key, since_id)?
+    let auth_buf = build_auth_header_buf(bearer)?
+    let auth_val = auth_buf.to_str() catch {
+        std.Malformed { .. } => {
+            auth_buf.zeroize()
+            fail .InvalidInput("bearer token is not valid UTF-8")
+        }
+    }
+    let opts = http.RequestOptions {
+        headers: [
+            ("Authorization", auth_val),
+            ("Accept", "application/json"),
+        ],
+        max_response_bytes: .Some(MAX_X_RESPONSE_BYTES),
+    }
+    let resp_res: Result<http.ClientResponse, http.ClientError> = try http.Client.get(url, opts)
+    auth_buf.zeroize()
+    let resp = match move resp_res {
+        .Ok(r) => r
+        .Err(err) => fail .Http("X API search request failed: $err")
+    }
+    check_http_status(resp.status)?
+    let body = decode_response_utf8(resp)?
+    parse_x_v2_search_response(channel_key, body)
+}
+
+/// Posts a new tweet or reply via X API v2 `POST /2/tweets`, enforcing the 280-char limit.
+/// Returns the created tweet ID from `data.id`.
+pub fn post_x_v2_message(
+    bearer: str,
+    text: str,
+    reply_to_id: Option<str>,
+) -> str needs { http.Client } fails { XError } {
+    let trimmed_text = text.trim()
+    if trimmed_text.is_empty() {
+        fail .InvalidInput("X message must not be empty")
+    }
+    let char_len = capillary_core.utf8_char_count(text)
+    if char_len > X_MAX_POST_CHARS {
+        fail .InvalidInput("X message exceeds 280 character limit ($char_len)")
+    }
+    if reply_to_id is .Some(rid) && !rid.is_empty() && !is_x_tweet_id(rid) {
+        fail .InvalidInput("reply_to_id must contain only ASCII digits")
+    }
+    let payload = build_x_v2_reply_json(text, reply_to_id)
+    let auth_buf = build_auth_header_buf(bearer)?
+    let auth_val = auth_buf.to_str() catch {
+        std.Malformed { .. } => {
+            auth_buf.zeroize()
+            fail .InvalidInput("bearer token is not valid UTF-8")
+        }
+    }
+    let opts = http.RequestOptions {
+        headers: [
+            ("Authorization", auth_val),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        max_response_bytes: .Some(MAX_X_RESPONSE_BYTES),
+    }
+    let resp_res: Result<http.ClientResponse, http.ClientError> = try {
+        http.Client.post(X_API_TWEETS_URL, .Text { data: payload }, opts)?
+    }
+    auth_buf.zeroize()
+    let resp = match move resp_res {
+        .Ok(r) => r
+        .Err(err) => fail .Http("X API post request failed: $err")
+    }
+    check_http_status(resp.status)?
+    let body = decode_response_utf8(resp)?
+    let root = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => fail .Parse("invalid JSON in X API post response")
+    }
+    if root.get_view("data") is .Some(data) && data.is_object() {
+        if data.get_view("id") is .Some(id_val) {
+            if id_val.as_str() is .Some(tweet_id) && !tweet_id.is_empty() {
+                return tweet_id
+            }
+        }
+    }
+    fail .Parse("missing data.id in X API post response")
+}
+
+priv fn ws_err_to_x(err: http.WsConnError) -> XError {
+    match err {
+        .Protocol(p) => .WebSocket("Chatman protocol error: $p")
+        .Transport(t) => match t {
+            .Timeout {} => .WebSocket("Chatman transport timeout")
+            .Cancelled {} => .WebSocket("Chatman transport cancelled")
+            .BadUrl { url } => .InvalidInput("invalid Chatman URL: $url")
+            .Insecure { url } => .InvalidInput("insecure Chatman URL: $url")
+            .NoAddress { host } => .WebSocket("DNS failed for $host")
+            .PrivateAddress { host, addr } => .WebSocket("private address rejected: $host ($addr)")
+            .Network { .. } => .WebSocket("Chatman network I/O error")
+            .Tls { .. } => .WebSocket("Chatman TLS handshake error")
+            .Short {} => .WebSocket("Chatman unexpected EOF")
+            .BadRedirect { why } => .WebSocket("Chatman bad redirect: $why")
+            .BadAddress { addr } => .WebSocket("Chatman bad address: $addr")
+            .UnsupportedAddress { addr } => .WebSocket("Chatman unsupported address: $addr")
+            .Reply { .. } => .WebSocket("Chatman invalid upgrade reply")
+            .TooLarge { .. } => .WebSocket("Chatman frame too large")
+        }
+    }
+}
+
+/// Validates a `wss://` Chatman endpoint, opens the WebSocket, and sends optional
+/// auth (`kind: 3`) and room join (`kind: 2`) frames.
+pub fn connect_chatman_ws(
+    endpoint: str,
+    access_token: str,
+    room: str,
+    timeout_ms: u64,
+) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { XError } {
+    let url = validate_chatman_endpoint(endpoint)?
+    let config = http.WsDialConfig {
+        connect_timeout_ms: timeout_ms,
+    }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(url, [], .None, config)?
+    } catch {
+        err => fail ws_err_to_x(err)
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+
+    if !access_token.trim().is_empty() {
+        let auth_buf = std.bytes.Bytes.new()
+        let auth_frame = format_chatman_auth(access_token)
+        auth_buf.push_str(auth_frame)
+        let send_res: Result<(), http.WsConnError> = try conn.send_text(auth_frame, deadline)
+        auth_buf.zeroize()
+        if send_res is .Err(err) {
+            conn.abort()
+            fail ws_err_to_x(err)
+        }
+    }
+
+    if !room.trim().is_empty() {
+        let join_frame = format_chatman_join(room)
+        try { conn.send_text(join_frame, deadline)? } catch {
+            err => {
+                conn.abort()
+                fail ws_err_to_x(err)
+            }
+        }
+    }
+
+    conn
+}
