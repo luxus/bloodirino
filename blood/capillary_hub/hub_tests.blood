@@ -1,0 +1,348 @@
+namespace capillary_hub
+
+priv fn src_id(platform: capillary_caps.Platform, channel: str) -> capillary_core.ChannelId {
+    capillary_core.ChannelId { platform, channel: channel.clone() }
+}
+
+priv fn dummy_emote(id: str, provider: capillary_caps.EmoteProvider) -> capillary_core.EmoteEntry {
+    capillary_core.EmoteEntry {
+        id: id.clone(),
+        code: "TestEmote",
+        provider,
+        zero_width: false,
+        asset: capillary_core.EmoteAsset {
+            url: "https://cdn.7tv.app/emote/test/1x.png",
+            width: 28,
+            height: 28,
+            animated: false,
+            format: "png",
+        },
+    }
+}
+
+priv fn dummy_decoded(id: str, code: str) -> capillary_core.DecodedEmote {
+    capillary_core.DecodedEmote {
+        id: id.clone(),
+        code: code.clone(),
+        width: 1,
+        height: 1,
+        rgba: [255, 0, 0, 255],
+    }
+}
+
+priv fn repeat_ascii(ch: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+test "SourceRegistry seeds defaults, updates live caps, and negotiates emotes" {
+    let reg = SourceRegistry.new()
+    let all = reg.all_caps()
+    assert(all.len() == 4)
+    assert(reg.caps_for(.Twitch).platform == .Twitch)
+    assert(reg.caps_for(.Kick).platform == .Kick)
+    assert(reg.caps_for(.YouTube).platform == .YouTube)
+    assert(reg.caps_for(.X).platform == .X)
+
+    let masked_tw = reg.caps_for(.Twitch).effective_for_auth(false)
+    reg.update(masked_tw)
+    assert(!reg.caps_for(.Twitch).can_send())
+    assert(reg.caps_for(.Twitch).can_read_anon())
+    assert(reg.caps_for(.Kick).can_send())
+
+    let no_img_out = capillary_caps.OutputCaps.headless_stdio()
+    let neg_tw = reg.negotiated_emotes(.Twitch, no_img_out)
+    assert(neg_tw.has(capillary_caps.EMOTE_UNICODE))
+    assert(!neg_tw.has(capillary_caps.EMOTE_SEVENTV))
+    assert(!neg_tw.has(capillary_caps.EMOTE_ANIMATED))
+
+    let static_tui = capillary_caps.OutputCaps.tui(capillary_caps.TuiOutputOptions {
+        inline_images: true,
+        animated: false,
+    })
+    let neg_kick = reg.negotiated_emotes(.Kick, static_tui)
+    assert(neg_kick.has(capillary_caps.EMOTE_KICK_NATIVE))
+    assert(neg_kick.has(capillary_caps.EMOTE_SEVENTV))
+    assert(!neg_kick.has(capillary_caps.EMOTE_ANIMATED))
+}
+
+test "command_target_platform routes platform vs shared hub commands" {
+    assert(command_target_platform(.Connect { platform: .Twitch }) == .Some(.Twitch))
+    assert(command_target_platform(.JoinChannel { source: src_id(.Kick, "xqc") }) == .Some(.Kick))
+    assert(command_target_platform(.PartChannel { source: src_id(.YouTube, "abc") }) == .Some(.YouTube))
+    assert(command_target_platform(.SendMessage { source: src_id(.X, "room"), text: "hi" }) == .Some(.X))
+    assert(command_target_platform(.SendReply { source: src_id(.Twitch, "ch"), parent_msg_id: "1", text: "yo" }) == .Some(.Twitch))
+    assert(command_target_platform(.StartDeviceLogin { platform: .Twitch, client_id: "cid" }) == .Some(.Twitch))
+    assert(command_target_platform(.LoginWithToken { platform: .Kick, token: "tok" }) == .Some(.Kick))
+    assert(command_target_platform(.Logout { platform: .YouTube }) == .Some(.YouTube))
+    assert(command_target_platform(.LoadChannelEmotes { source: src_id(.Kick, "ch"), room_id: "42" }) == .Some(.Kick))
+    assert(command_target_platform(.RefreshStreamStatus { source: src_id(.Twitch, "ch") }) == .Some(.Twitch))
+    assert(command_target_platform(.ModBan {
+        source: src_id(.Twitch, "ch"),
+        room_id: "1",
+        target_login: "bad",
+        duration_s: .Some(60),
+        reason: "spam",
+    }) == .Some(.Twitch))
+    assert(command_target_platform(.ModUnban { source: src_id(.Kick, "ch"), room_id: "1", target_login: "ok" }) == .Some(.Kick))
+    assert(command_target_platform(.ModDeleteMsg { source: src_id(.YouTube, "v"), room_id: "1", msg_id: "m" }) == .Some(.YouTube))
+
+    assert(command_target_platform(.FetchEmoteImage { emote: dummy_emote("1", .SevenTvGlobal) }) == .None)
+    assert(command_target_platform(.PlayMentionSound) == .None)
+    assert(command_target_platform(.PlayLiveSound) == .None)
+    assert(command_target_platform(.Shutdown) == .None)
+}
+
+test "check_cmd_allowed gates auth, reply, mod, and length limits across platforms" {
+    let tw = capillary_caps.default_source_caps(.Twitch)
+    let kc = capillary_caps.default_source_caps(.Kick)
+    let yt = capillary_caps.default_source_caps(.YouTube)
+    let x = capillary_caps.default_source_caps(.X)
+
+    // Unauthenticated writes blocked
+    assert(check_cmd_allowed(tw, false, .SendMessage { source: src_id(.Twitch, "a"), text: "hi" }).is_some())
+    assert(check_cmd_allowed(kc, false, .SendReply { source: src_id(.Kick, "a"), parent_msg_id: "1", text: "hi" }).is_some())
+    assert(check_cmd_allowed(tw, false, .ModDeleteMsg { source: src_id(.Twitch, "a"), room_id: "1", msg_id: "m" }).is_some())
+
+    // Authenticated valid sends and replies
+    assert(check_cmd_allowed(tw, true, .SendMessage { source: src_id(.Twitch, "a"), text: "hello" }).is_none())
+    assert(check_cmd_allowed(tw, true, .SendReply { source: src_id(.Twitch, "a"), parent_msg_id: "1", text: "reply" }).is_none())
+    assert(check_cmd_allowed(kc, true, .SendReply { source: src_id(.Kick, "a"), parent_msg_id: "1", text: "reply" }).is_none())
+
+    // Empty message blocked
+    assert(check_cmd_allowed(tw, true, .SendMessage { source: src_id(.Twitch, "a"), text: "" }).is_some())
+
+    // YouTube does not support native threaded replies
+    let yt_reply = check_cmd_allowed(yt, true, .SendReply {
+        source: src_id(.YouTube, "v"),
+        parent_msg_id: "1",
+        text: "yo",
+    })
+    assert(yt_reply.is_some())
+    assert(check_cmd_allowed(yt, true, .ModDeleteMsg {
+        source: src_id(.YouTube, "v"),
+        room_id: "1",
+        msg_id: "m1",
+    }).is_none())
+
+    // X does not support moderation actions
+    assert(check_cmd_allowed(x, true, .ModBan {
+        source: src_id(.X, "r"),
+        room_id: "1",
+        target_login: "u",
+        duration_s: .None,
+        reason: "",
+    }).is_some())
+    assert(check_cmd_allowed(x, true, .ModBan {
+        source: src_id(.X, "r"),
+        room_id: "1",
+        target_login: "u",
+        duration_s: .Some(60),
+        reason: "",
+    }).is_some())
+    assert(check_cmd_allowed(x, true, .ModUnban {
+        source: src_id(.X, "r"),
+        room_id: "1",
+        target_login: "u",
+    }).is_some())
+    assert(check_cmd_allowed(x, true, .ModDeleteMsg {
+        source: src_id(.X, "r"),
+        room_id: "1",
+        msg_id: "m1",
+    }).is_some())
+
+    // Message length caps enforced per platform (YouTube=200, X=280, Twitch=500)
+    assert(check_cmd_allowed(yt, true, .SendMessage {
+        source: src_id(.YouTube, "v"),
+        text: repeat_ascii("a", 200),
+    }).is_none())
+    assert(check_cmd_allowed(yt, true, .SendMessage {
+        source: src_id(.YouTube, "v"),
+        text: repeat_ascii("a", 201),
+    }).is_some())
+    assert(check_cmd_allowed(x, true, .SendMessage {
+        source: src_id(.X, "r"),
+        text: repeat_ascii("x", 281),
+    }).is_some())
+    assert(check_cmd_allowed(tw, true, .SendMessage {
+        source: src_id(.Twitch, "ch"),
+        text: repeat_ascii("t", 501),
+    }).is_some())
+
+    // Device login only allowed on Twitch
+    assert(check_cmd_allowed(tw, false, .StartDeviceLogin { platform: .Twitch, client_id: "id" }).is_none())
+    assert(check_cmd_allowed(kc, false, .StartDeviceLogin { platform: .Kick, client_id: "id" }).is_some())
+}
+
+test "EmoteMemCache evicts LRU entries and separates provider keys" {
+    let cache = EmoteMemCache.new(2)
+    let k_tw = emote_cache_key(dummy_emote("10", .Twitch))
+    let k_kc = emote_cache_key(dummy_emote("10", .Kick))
+    let k_7tv = emote_cache_key(dummy_emote("10", .SevenTvGlobal))
+    assert(k_tw != k_kc)
+    assert(k_kc != k_7tv)
+
+    cache.insert(k_tw, dummy_decoded("10", "tw10"))
+    cache.insert(k_kc, dummy_decoded("10", "kc10"))
+    assert(cache.len() == 2)
+
+    // Touch k_tw so k_kc becomes LRU and gets evicted when k_7tv is inserted.
+    assert(cache.get(k_tw).is_some())
+    cache.insert(k_7tv, dummy_decoded("10", "7tv10"))
+    assert(cache.len() == 2)
+    assert(cache.get(k_kc).is_none())
+    assert(cache.get(k_tw).is_some())
+    assert(cache.get(k_7tv).is_some())
+}
+
+test "should_play_debounced enforces mention and live sound windows" {
+    assert(should_play_debounced(100, false, 0, MENTION_SOUND_DEBOUNCE_MS))
+    assert(!should_play_debounced(1599, true, 100, MENTION_SOUND_DEBOUNCE_MS))
+    assert(should_play_debounced(1600, true, 100, MENTION_SOUND_DEBOUNCE_MS))
+    assert(!should_play_debounced(5999, true, 1000, LIVE_SOUND_DEBOUNCE_MS))
+    assert(should_play_debounced(6000, true, 1000, LIVE_SOUND_DEBOUNCE_MS))
+}
+
+test "create_hub_pair send_cmd poll_events shutdown_hub round-trip" {
+    let pair = create_hub_pair()
+    match pair {
+        HubWorkerPair { handle, cmd_rx, evt_tx } => {
+            assert(send_cmd(handle, .JoinChannel { source: src_id(.Twitch, "blood") }))
+            assert(send_cmd(handle, .PlayMentionSound))
+
+            let cmds: Vec<capillary_core.EngineCmd> = []
+            let drained_cmds = cmd_rx.drain(mut cmds)
+            assert(drained_cmds == 2)
+            assert(cmds[0] == .JoinChannel { source: src_id(.Twitch, "blood") })
+            assert(cmds[1] == .PlayMentionSound)
+
+            let reg = SourceRegistry.new()
+            assert(evt_tx.try_send(.SourceCapsRegistered { caps: reg.caps_for(.Twitch) }).is_ok())
+            let evts: Vec<capillary_core.EngineEvent> = []
+            let drained_evts = poll_events(handle, mut evts)
+            assert(drained_evts == 1)
+            assert(evts[0] == .SourceCapsRegistered { caps: reg.caps_for(.Twitch) })
+
+            shutdown_hub(move handle)
+            let after: Vec<capillary_core.EngineCmd> = []
+            let n = cmd_rx.drain(mut after)
+            assert(n == 1)
+            assert(after[0] == .Shutdown)
+
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.release(move evt_tx)
+        }
+    }
+}
+
+test "handle_kick_channel_emotes fetches 7TV Kick emotes only when enabled" {
+    let payload = "{\"emote_set\":{\"emotes\":[{\"id\":\"k7\",\"name\":\"KickPog\",\"flags\":0,\"data\":{\"listed\":true,\"animated\":false,\"host\":{\"url\":\"//cdn.7tv.app/emote/k7\",\"files\":[{\"name\":\"1x.png\",\"width\":28,\"height\":28,\"format\":\"PNG\"}]}}}]}}"
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(payload) }),
+    }
+    let evt_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let evt_tx = evt_ch.sink()
+    let kick_caps = capillary_caps.default_source_caps(.Kick)
+    provide { http.Client.Stub(move cfg) } {
+        handle_kick_channel_emotes(src_id(.Kick, "xqc"), "12345", kick_caps, evt_tx)
+
+        let no_7tv_caps = capillary_caps.SourceCaps {
+            platform: .Kick,
+            features: kick_caps.features,
+            emotes: capillary_caps.EmoteCaps {
+                flags: kick_caps.emotes.flags.without(capillary_caps.EMOTE_SEVENTV),
+                max_per_msg: kick_caps.emotes.max_per_msg,
+            },
+            moderation: kick_caps.moderation,
+            limits: kick_caps.limits,
+            auth_kind: kick_caps.auth_kind,
+        }
+        handle_kick_channel_emotes(src_id(.Kick, "xqc"), "12345", no_7tv_caps, evt_tx)
+    }
+
+    let evts: Vec<capillary_core.EngineEvent> = []
+    let count = evt_ch.drain(mut evts)
+    assert(count == 2)
+    let saw_loaded = false
+    for i in 0..evts.len() {
+        if evts[i] is .ChannelEmotesLoaded { source, emotes } {
+            assert(source == src_id(.Kick, "xqc"))
+            assert(emotes.len() == 1)
+            assert(emotes[0].code == "KickPog")
+            saw_loaded = true
+        }
+    }
+    assert(saw_loaded)
+    evt_tx.close()
+    evt_ch.close()
+    std.sync.Sink.release(move evt_tx)
+    std.sync.Channel.release(move evt_ch)
+}
+
+test "run_hub_worker emits caps, gates disallowed cmds, and shuts down cleanly" {
+    let pair = create_hub_pair()
+    match pair {
+        HubWorkerPair { handle, cmd_rx, evt_tx } => {
+            let init_cfg = HubInitConfig {
+                platform_configs: [
+                    capillary_core.PlatformConfig {
+                        platform: .X,
+                        enabled: false,
+                    },
+                ],
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks } {
+                provide { std.sys.Env.Snapshot } {
+                    scope {
+                        let worker = fork {
+                            run_hub_worker(cmd_rx, evt_tx, init_cfg)
+                        }
+                        assert(send_cmd(handle, .SendMessage {
+                            source: src_id(.Twitch, "blood"),
+                            text: "blocked anon",
+                        }))
+                        assert(send_cmd(handle, .JoinChannel {
+                            source: src_id(.X, "room"),
+                        }))
+                        assert(send_cmd(handle, .Shutdown))
+                        worker.join_ok()
+                    }
+                }
+            }
+
+            let evts: Vec<capillary_core.EngineEvent> = []
+            let _ = poll_events(handle, mut evts)
+            let caps_count: u64 = 0
+            let saw_auth_block = false
+            let saw_disabled_notice = false
+            for i in 0..evts.len() {
+                match evts[i].clone() {
+                    .SourceCapsRegistered { .. } => {
+                        caps_count += 1
+                    }
+                    .SystemNotice { text, .. } => {
+                        if text.contains("login required") {
+                            saw_auth_block = true
+                        }
+                        if text.contains("disabled in configuration") {
+                            saw_disabled_notice = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert(caps_count == 4)
+            assert(saw_auth_block)
+            assert(saw_disabled_notice)
+
+            cmd_rx.close()
+            evt_tx.close()
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.release(move evt_tx)
+            shutdown_hub(move handle)
+        }
+    }
+}

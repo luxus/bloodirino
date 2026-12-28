@@ -1,0 +1,190 @@
+namespace capillary_hub
+
+/// Live per-platform capability registry seeded from `capillary_caps.default_source_caps`.
+@derive(Eq, Show)
+pub struct SourceRegistry {
+    pub twitch: capillary_caps.SourceCaps
+    pub kick: capillary_caps.SourceCaps
+    pub youtube: capillary_caps.SourceCaps
+    pub x: capillary_caps.SourceCaps
+}
+
+/// Creates a registry seeded with default capability contracts for all four platforms.
+pub fn SourceRegistry.new() -> SourceRegistry {
+    SourceRegistry {
+        twitch: capillary_caps.default_source_caps(.Twitch),
+        kick: capillary_caps.default_source_caps(.Kick),
+        youtube: capillary_caps.default_source_caps(.YouTube),
+        x: capillary_caps.default_source_caps(.X),
+    }
+}
+
+/// Updates the stored live capabilities for `caps.platform`.
+pub fn SourceRegistry.update(mut reg: SourceRegistry, caps: capillary_caps.SourceCaps) {
+    match caps.platform {
+        .Twitch => {
+            reg.twitch = caps
+        }
+        .Kick => {
+            reg.kick = caps
+        }
+        .YouTube => {
+            reg.youtube = caps
+        }
+        .X => {
+            reg.x = caps
+        }
+    }
+}
+
+/// Returns the current live `SourceCaps` registered for `p`.
+pub fn SourceRegistry.caps_for(reg: SourceRegistry, p: capillary_caps.Platform) -> capillary_caps.SourceCaps {
+    match p {
+        .Twitch => reg.twitch
+        .Kick => reg.kick
+        .YouTube => reg.youtube
+        .X => reg.x
+    }
+}
+
+/// Returns all registered `SourceCaps` in canonical platform order.
+pub fn SourceRegistry.all_caps(reg: SourceRegistry) -> Vec<capillary_caps.SourceCaps> {
+    [reg.twitch, reg.kick, reg.youtube, reg.x]
+}
+
+/// Computes negotiated emote capabilities between `p`'s source contract and `out`.
+pub fn SourceRegistry.negotiated_emotes(
+    reg: SourceRegistry,
+    p: capillary_caps.Platform,
+    out: capillary_caps.OutputCaps,
+) -> capillary_caps.EmoteCaps {
+    capillary_caps.EmoteCaps.negotiate(reg.caps_for(p).emotes, out)
+}
+
+/// Counts Unicode scalar values in `s` without slicing raw bytes.
+priv fn count_chars(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+/// Routes a command to its target platform, or `.None` for shared hub commands.
+pub fn command_target_platform(cmd: capillary_core.EngineCmd) -> Option<capillary_caps.Platform> {
+    match cmd {
+        .Connect { platform } => .Some(platform)
+        .JoinChannel { source } => .Some(source.platform)
+        .PartChannel { source } => .Some(source.platform)
+        .SendMessage { source, .. } => .Some(source.platform)
+        .SendReply { source, .. } => .Some(source.platform)
+        .StartDeviceLogin { platform, .. } => .Some(platform)
+        .LoginWithToken { platform, .. } => .Some(platform)
+        .Logout { platform } => .Some(platform)
+        .LoadChannelEmotes { source, .. } => .Some(source.platform)
+        .RefreshStreamStatus { source } => .Some(source.platform)
+        .ModBan { source, .. } => .Some(source.platform)
+        .ModUnban { source, .. } => .Some(source.platform)
+        .ModDeleteMsg { source, .. } => .Some(source.platform)
+        .FetchEmoteImage { .. } => .None
+        .PlayMentionSound => .None
+        .PlayLiveSound => .None
+        .Shutdown => .None
+    }
+}
+
+priv fn format_send_block(validation: capillary_caps.SendValidation) -> Option<str> {
+    match validation {
+        .Allowed => .None
+        .EmptyMessage => .Some("message is empty")
+        .ReadOnlySource { platform, reason } => .Some("${platform.display_name()} is read-only: $reason")
+        .NotAuthenticated { platform } => .Some("${platform.display_name()} login required to send messages")
+        .MessageTooLong { platform, actual_chars, max_chars } => {
+            .Some("${platform.display_name()} message too long ($actual_chars > $max_chars chars)")
+        }
+    }
+}
+
+/// Checks whether `cmd` is permitted under `caps` and `authenticated`.
+/// Returns `.None` when allowed or `.Some(reason)` when blocked.
+pub fn check_cmd_allowed(
+    caps: capillary_caps.SourceCaps,
+    authenticated: bool,
+    cmd: capillary_core.EngineCmd,
+) -> Option<str> {
+    let name = caps.platform.display_name()
+    match cmd {
+        .SendMessage { text, .. } => {
+            let validation = capillary_caps.validate_send(caps, authenticated, count_chars(text))
+            format_send_block(validation)
+        }
+        .SendReply { text, .. } => {
+            if !authenticated {
+                return .Some("$name login required to send replies")
+            }
+            if !caps.can_reply() {
+                return .Some("$name does not support native threaded replies")
+            }
+            let validation = capillary_caps.validate_send(caps, true, count_chars(text))
+            format_send_block(validation)
+        }
+        .ModBan { duration_s, .. } => {
+            if !authenticated {
+                return .Some("$name login required for moderation")
+            }
+            match duration_s {
+                .Some(_) => {
+                    if !caps.moderation.has(capillary_caps.MOD_TIMEOUT) {
+                        return .Some("$name does not support timeouts")
+                    }
+                }
+                .None => {
+                    if !caps.moderation.has(capillary_caps.MOD_BAN) {
+                        return .Some("$name does not support bans")
+                    }
+                }
+            }
+            .None
+        }
+        .ModUnban { .. } => {
+            if !authenticated {
+                return .Some("$name login required for moderation")
+            }
+            if !caps.moderation.has(capillary_caps.MOD_UNBAN) {
+                return .Some("$name does not support unbans")
+            }
+            .None
+        }
+        .ModDeleteMsg { .. } => {
+            if !authenticated {
+                return .Some("$name login required for moderation")
+            }
+            if !caps.moderation.has(capillary_caps.MOD_DELETE_MSG) {
+                return .Some("$name does not support deleting messages")
+            }
+            .None
+        }
+        .RefreshStreamStatus { .. } => {
+            if !caps.has(capillary_caps.CAP_STREAM_STATUS) {
+                return .Some("$name does not support stream status")
+            }
+            .None
+        }
+        .StartDeviceLogin { .. } => {
+            if caps.auth_kind != .OAuthDeviceOrToken {
+                return .Some("$name does not support device-code login")
+            }
+            .None
+        }
+        .Connect { .. }
+        | .JoinChannel { .. }
+        | .PartChannel { .. }
+        | .LoginWithToken { .. }
+        | .Logout { .. }
+        | .LoadChannelEmotes { .. }
+        | .FetchEmoteImage { .. }
+        | .PlayMentionSound
+        | .PlayLiveSound
+        | .Shutdown => .None
+    }
+}
