@@ -1,0 +1,446 @@
+namespace capillary_source_youtube
+
+priv struct YtChannelState {
+    channel_key: str
+    live_chat_id: str = ""
+    page_token: str = ""
+    innertube_boot: Option<YtInnerTubeBootstrap> = .None
+    innertube_cont: str = ""
+    use_innertube: bool = false
+    next_poll_ms: u64 = 0
+    backoff_ms: u64 = YT_MIN_POLL_MS
+    joined_emitted: bool = false
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn emit_event(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, move ev: capillary_core.EngineEvent) {
+    let _ = evt_tx.try_send(move ev)
+}
+
+priv fn emit_notice(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+    channel_key: str
+    move text: str
+) {
+    let src: Option<capillary_core.ChannelId> = if channel_key.is_empty() {
+        .None
+    } else {
+        .Some(capillary_core.ChannelId { platform: .YouTube, channel: channel_key.clone() })
+    }
+    emit_event(evt_tx, .SystemNotice { source: src, text })
+}
+
+priv fn emit_caps_and_auth(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+    auth_opt: Option<capillary_core.AuthCredentials>
+) {
+    match auth_opt {
+        .Some(c) if !c.access_token.is_empty() => {
+            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_caps(true) })
+            let login = if c.login.is_empty() { "youtube" } else { c.login.clone() }
+            emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                platform: .YouTube,
+                login: login.clone(),
+                user_id: c.user_id.clone(),
+            }))
+            emit_event(evt_tx, .Connected {
+                platform: .YouTube,
+                nick: login,
+                authenticated: true,
+            })
+        }
+        _ => {
+            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_caps(false) })
+            emit_event(evt_tx, .AuthUpdated(.Anonymous {
+                platform: .YouTube,
+                nick: "youtube-anon",
+            }))
+            emit_event(evt_tx, .Connected {
+                platform: .YouTube,
+                nick: "youtube-anon",
+                authenticated: false,
+            })
+        }
+    }
+}
+
+priv fn current_bearer(auth_opt: Option<capillary_core.AuthCredentials>) -> Option<str> {
+    match auth_opt {
+        .Some(c) if !c.access_token.is_empty() => .Some(c.access_token.clone())
+        _ => .None
+    }
+}
+
+priv fn find_channel_idx(channels: [YtChannelState], key: str) -> Option<u64> {
+    for i in 0..channels.len() {
+        if channels[i].channel_key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_channel(mut channels: Vec<YtChannelState>, raw: str) -> Option<str> {
+    let key = capillary_core.normalize_channel_for_platform(.YouTube, raw)
+    if key.is_empty() {
+        return .None
+    }
+    if find_channel_idx(channels.view_of(), key) is .None {
+        channels.push(YtChannelState { channel_key: key.clone() })
+    }
+    .Some(key)
+}
+
+priv fn remove_channel(mut channels: Vec<YtChannelState>, key: str) {
+    let kept: Vec<YtChannelState> = []
+    for i in 0..channels.len() {
+        if channels[i].channel_key != key {
+            kept.push(channels[i].clone())
+        }
+    }
+    channels = kept
+}
+
+priv fn emit_poll_page(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+    channel_key: str
+    page: YtPollPage
+) {
+    let src = capillary_core.ChannelId { platform: .YouTube, channel: channel_key.clone() }
+    for di in 0..page.deleted_ids.len() {
+        emit_event(evt_tx, .MessageDeleted {
+            source: src.clone(),
+            msg_id: page.deleted_ids[di].clone(),
+        })
+    }
+    for mi in 0..page.messages.len() {
+        emit_event(evt_tx, .MessageReceived(page.messages[mi].clone()))
+    }
+}
+
+priv fn bump_backoff(current: u64) -> u64 {
+    let next = current * 2
+    if next < YT_MIN_POLL_MS {
+        YT_MIN_POLL_MS
+    } else if next > YT_MAX_POLL_MS {
+        YT_MAX_POLL_MS
+    } else {
+        next
+    }
+}
+
+priv fn refresh_channel_status(
+    mut st: YtChannelState
+    api_key: str
+    bearer_opt: Option<str>
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+) needs { http.Client } {
+    let src = capillary_core.ChannelId { platform: .YouTube, channel: st.channel_key.clone() }
+    match (try fetch_yt_video_live_info(st.channel_key, api_key, bearer_opt)) {
+        .Ok(info) => {
+            if !info.live_chat_id.is_empty() {
+                st.live_chat_id = info.live_chat_id.clone()
+                emit_event(evt_tx, .ChannelRoomId { source: src.clone(), room_id: info.live_chat_id })
+            }
+            emit_event(evt_tx, .StreamStatusUpdated { source: src, status: info.stream_status })
+        }
+        .Err(err) => {
+            emit_notice(evt_tx, st.channel_key, "YouTube status refresh failed: $err")
+        }
+    }
+}
+
+priv fn poll_one_channel_innertube(
+    mut st: YtChannelState
+    now: u64
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+) needs { http.Client } {
+    let src = capillary_core.ChannelId { platform: .YouTube, channel: st.channel_key.clone() }
+    if st.innertube_boot is .None {
+        match (try fetch_yt_innertube_bootstrap(st.channel_key)) {
+            .Ok(boot) => {
+                st.innertube_cont = boot.continuation.clone()
+                st.innertube_boot = .Some(boot)
+                st.backoff_ms = YT_MIN_POLL_MS
+                if !st.joined_emitted {
+                    st.joined_emitted = true
+                    emit_event(evt_tx, .ChannelJoined { source: src })
+                    emit_notice(evt_tx, st.channel_key, "Connected to YouTube Live Chat via InnerTube fallback")
+                }
+            }
+            .Err(err) => {
+                st.next_poll_ms = now + st.backoff_ms
+                st.backoff_ms = bump_backoff(st.backoff_ms)
+                emit_notice(evt_tx, st.channel_key, "YouTube InnerTube bootstrap failed: $err")
+                return
+            }
+        }
+    }
+    let .Some(boot) = st.innertube_boot.clone() else { return }
+    match (try poll_yt_innertube(st.channel_key, boot, st.innertube_cont)) {
+        .Ok(page) => {
+            if !page.next_token.is_empty() {
+                st.innertube_cont = page.next_token.clone()
+            }
+            let wait_ms = clamp_yt_poll_interval(page.polling_interval_ms)
+            st.next_poll_ms = now + wait_ms
+            st.backoff_ms = YT_MIN_POLL_MS
+            emit_poll_page(evt_tx, st.channel_key, page)
+        }
+        .Err(.RateLimited(msg)) => {
+            st.next_poll_ms = now + YT_MAX_POLL_MS
+            emit_notice(evt_tx, st.channel_key, "YouTube InnerTube rate limited: $msg")
+        }
+        .Err(err) => {
+            st.innertube_boot = .None
+            st.innertube_cont = ""
+            st.next_poll_ms = now + st.backoff_ms
+            st.backoff_ms = bump_backoff(st.backoff_ms)
+            emit_notice(evt_tx, st.channel_key, "YouTube InnerTube poll failed: $err")
+        }
+    }
+}
+
+priv fn poll_one_channel(
+    mut st: YtChannelState
+    now: u64
+    api_key: str
+    bearer_opt: Option<str>
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+) needs { http.Client } {
+    let has_data_api = !api_key.is_empty() || match bearer_opt {
+        .Some(t) => !t.is_empty()
+        .None => false
+    }
+    if !has_data_api || st.use_innertube {
+        st.use_innertube = true
+        poll_one_channel_innertube(mut st, now, evt_tx)
+        return
+    }
+    let src = capillary_core.ChannelId { platform: .YouTube, channel: st.channel_key.clone() }
+    if st.live_chat_id.is_empty() {
+        match (try fetch_yt_video_live_info(st.channel_key, api_key, bearer_opt)) {
+            .Ok(info) => {
+                emit_event(evt_tx, .StreamStatusUpdated { source: src.clone(), status: info.stream_status })
+                if info.live_chat_id.is_empty() {
+                    st.use_innertube = true
+                    poll_one_channel_innertube(mut st, now, evt_tx)
+                    return
+                }
+                st.live_chat_id = info.live_chat_id.clone()
+                st.backoff_ms = YT_MIN_POLL_MS
+                emit_event(evt_tx, .ChannelRoomId { source: src.clone(), room_id: info.live_chat_id })
+                if !st.joined_emitted {
+                    st.joined_emitted = true
+                    emit_event(evt_tx, .ChannelJoined { source: src })
+                }
+            }
+            .Err(.Unauthorized(msg)) => {
+                emit_notice(evt_tx, st.channel_key, "YouTube Data API unauthorized ($msg); falling back to InnerTube")
+                st.use_innertube = true
+                poll_one_channel_innertube(mut st, now, evt_tx)
+                return
+            }
+            .Err(.RateLimited(msg)) => {
+                st.next_poll_ms = now + YT_MAX_POLL_MS
+                emit_notice(evt_tx, st.channel_key, "YouTube Data API rate limited: $msg")
+                return
+            }
+            .Err(err) => {
+                st.next_poll_ms = now + st.backoff_ms
+                st.backoff_ms = bump_backoff(st.backoff_ms)
+                emit_notice(evt_tx, st.channel_key, "YouTube live info failed: $err")
+                return
+            }
+        }
+    }
+    match (try poll_yt_data_api(st.channel_key, st.live_chat_id, st.page_token, api_key, bearer_opt)) {
+        .Ok(page) => {
+            if !page.next_token.is_empty() {
+                st.page_token = page.next_token.clone()
+            }
+            let wait_ms = clamp_yt_poll_interval(page.polling_interval_ms)
+            st.next_poll_ms = now + wait_ms
+            st.backoff_ms = YT_MIN_POLL_MS
+            emit_poll_page(evt_tx, st.channel_key, page)
+        }
+        .Err(.Unauthorized(msg)) => {
+            emit_notice(evt_tx, st.channel_key, "YouTube Data API poll unauthorized ($msg); falling back to InnerTube")
+            st.use_innertube = true
+            poll_one_channel_innertube(mut st, now, evt_tx)
+        }
+        .Err(.RateLimited(msg)) => {
+            st.next_poll_ms = now + YT_MAX_POLL_MS
+            emit_notice(evt_tx, st.channel_key, "YouTube Data API poll rate limited: $msg")
+        }
+        .Err(err) => {
+            st.next_poll_ms = now + st.backoff_ms
+            st.backoff_ms = bump_backoff(st.backoff_ms)
+            emit_notice(evt_tx, st.channel_key, "YouTube Data API poll failed: $err")
+        }
+    }
+}
+
+/// Runs the YouTube Live Chat source worker loop over `EngineCmd`/`EngineEvent` channels.
+/// Uses Data API v3 when an API key or OAuth bearer token is configured, and falls back to
+/// public InnerTube live chat polling when unauthenticated.
+pub fn run_youtube_source(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>
+    initial_auth: Option<capillary_core.AuthCredentials>
+    initial_channels: Vec<str>
+    initial_api_key: str
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let auth: Option<capillary_core.AuthCredentials> = initial_auth.clone()
+        let api_key = initial_api_key.clone()
+        let channels: Vec<YtChannelState> = []
+        for i in 0..initial_channels.len() {
+            let _ = ensure_channel(mut channels, initial_channels[i])
+        }
+        emit_caps_and_auth(evt_tx, auth)
+
+        let cmds: Vec<capillary_core.EngineCmd> = Vec.with_capacity(16)
+        let running = true
+
+        while running {
+            cmds.clear()
+            let drained = cmd_rx.drain(mut cmds)
+            for i in 0..drained {
+                match cmds[i].clone() {
+                    .JoinChannel { source } => {
+                        if source.platform == .YouTube {
+                            let _ = ensure_channel(mut channels, source.channel)
+                        }
+                    }
+                    .PartChannel { source } => {
+                        if source.platform == .YouTube {
+                            let key = capillary_core.normalize_channel_for_platform(.YouTube, source.channel)
+                            remove_channel(mut channels, key)
+                        }
+                    }
+                    .SendMessage { source, text } => {
+                        if source.platform != .YouTube {
+                            continue
+                        }
+                        let key = capillary_core.normalize_channel_for_platform(.YouTube, source.channel)
+                        let .Some(bearer) = current_bearer(auth) else {
+                            emit_notice(evt_tx, key, "YouTube OAuth login required to send messages.")
+                            continue
+                        }
+                        let .Some(idx) = find_channel_idx(channels.view_of(), key) else {
+                            emit_notice(evt_tx, key, "YouTube channel $key is not joined.")
+                            continue
+                        }
+                        let chat_id = channels[idx].live_chat_id.clone()
+                        if chat_id.is_empty() && !api_key.is_empty() {
+                            if (try fetch_yt_video_live_info(key, api_key, .Some(bearer.clone()))) is .Ok(info) {
+                                chat_id = info.live_chat_id.clone()
+                                channels[idx].live_chat_id = info.live_chat_id
+                            }
+                        }
+                        if chat_id.is_empty() {
+                            emit_notice(evt_tx, key, "Cannot send: active liveChatId not resolved for $key.")
+                            continue
+                        }
+                        if (try send_yt_chat_message(bearer, chat_id, text)) is .Err(err) {
+                            emit_notice(evt_tx, key, "YouTube send failed: $err")
+                        }
+                    }
+                    .ModDeleteMsg { source, msg_id, .. } => {
+                        if source.platform != .YouTube {
+                            continue
+                        }
+                        let key = capillary_core.normalize_channel_for_platform(.YouTube, source.channel)
+                        let .Some(bearer) = current_bearer(auth) else {
+                            emit_notice(evt_tx, key, "YouTube OAuth login required to delete messages.")
+                            continue
+                        }
+                        match (try delete_yt_chat_message(bearer, msg_id)) {
+                            .Ok(_) => emit_event(evt_tx, .MessageDeleted { source, msg_id })
+                            .Err(err) => emit_notice(evt_tx, key, "YouTube delete failed: $err")
+                        }
+                    }
+                    .LoginWithToken { platform, token } => {
+                        if platform != .YouTube {
+                            continue
+                        }
+                        if token.is_empty() {
+                            emit_event(evt_tx, .AuthUpdated(.Error {
+                                platform: .YouTube,
+                                message: "empty YouTube OAuth token",
+                            }))
+                            continue
+                        }
+                        auth = .Some(capillary_core.AuthCredentials {
+                            platform: .YouTube,
+                            login: "youtube",
+                            user_id: "",
+                            access_token: token,
+                            scopes: [],
+                            api_key: api_key.clone(),
+                        })
+                        for ci in 0..channels.len() {
+                            channels[ci].use_innertube = false
+                            channels[ci].next_poll_ms = 0
+                        }
+                        emit_caps_and_auth(evt_tx, auth)
+                    }
+                    .Logout { platform } => {
+                        if platform != .YouTube {
+                            continue
+                        }
+                        auth = .None
+                        for ci in 0..channels.len() {
+                            channels[ci].next_poll_ms = 0
+                            if api_key.is_empty() {
+                                channels[ci].use_innertube = true
+                            }
+                        }
+                        emit_caps_and_auth(evt_tx, auth)
+                    }
+                    .RefreshStreamStatus { source } => {
+                        if source.platform != .YouTube {
+                            continue
+                        }
+                        let key = capillary_core.normalize_channel_for_platform(.YouTube, source.channel)
+                        let bearer_opt = current_bearer(auth)
+                        let has_data_api = !api_key.is_empty() || bearer_opt.is_some()
+                        if !has_data_api {
+                            continue
+                        }
+                        if find_channel_idx(channels.view_of(), key) is .Some(idx) {
+                            let st = channels[idx].clone()
+                            refresh_channel_status(mut st, api_key, bearer_opt, evt_tx)
+                            channels[idx] = st
+                        }
+                    }
+                    .Shutdown => {
+                        running = false
+                    }
+                    _ => {}
+                }
+            }
+            if !running {
+                break
+            }
+
+            let now = now_ms()
+            let bearer_opt = current_bearer(auth)
+            for ci in 0..channels.len() {
+                if now >= channels[ci].next_poll_ms {
+                    let st = channels[ci].clone()
+                    poll_one_channel(mut st, now, api_key, bearer_opt, evt_tx)
+                    channels[ci] = st
+                }
+            }
+
+            if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) {
+                running = false
+            }
+        }
+    }
+}

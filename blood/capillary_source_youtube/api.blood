@@ -1,0 +1,298 @@
+namespace capillary_source_youtube
+
+/// Maximum JSON response size accepted from YouTube API endpoints (1 MiB).
+pub const MAX_YT_JSON_BYTES: u64 = 1048576
+/// Maximum HTML response size accepted from YouTube InnerTube bootstrap pages (4 MiB).
+pub const MAX_YT_HTML_BYTES: u64 = 4194304
+
+/// Errors returned by YouTube Data API v3 and InnerTube HTTP requests.
+@derive(Eq, Show)
+pub enum YtError {
+    Http(str)
+    Parse(str)
+    Unauthorized(str)
+    RateLimited(str)
+    NotLive(str)
+    InvalidInput(str)
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// Percent-encodes a string for URL query parameter values.
+pub fn percent_encode_query(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_unreserved_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 15))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Validates outbound YouTube Live Chat text against empty and 200-char limits.
+pub fn validate_yt_send_text(text: str) -> u64 fails { YtError } {
+    if text.is_empty() {
+        fail .InvalidInput("YouTube chat message cannot be empty")
+    }
+    let count = capillary_core.utf8_char_count(text)
+    if count > YT_MAX_MESSAGE_CHARS {
+        fail .InvalidInput("YouTube chat message exceeds 200 character limit ($count chars)")
+    }
+    count
+}
+
+priv fn check_http_status(status: u16, context: str) fails { YtError } {
+    if status == 401 || status == 403 {
+        fail .Unauthorized("$context HTTP $status")
+    }
+    if status == 429 {
+        fail .RateLimited("$context HTTP 429")
+    }
+    if status < 200 || status >= 300 {
+        fail .Http("$context HTTP $status")
+    }
+}
+
+priv fn response_body_utf8(resp: http.ClientResponse, context: str) -> str fails { YtError } {
+    try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("$context response is not valid UTF-8"),
+    }
+}
+
+priv fn auth_headers(bearer_opt: Option<str>, has_json: bool) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [("User-Agent", "capillary/0.1")]
+    if bearer_opt is .Some(tok) && !tok.is_empty() {
+        hdrs.push(("Authorization", "Bearer $tok"))
+    }
+    if has_json {
+        hdrs.push(("Content-Type", "application/json"))
+    }
+    hdrs
+}
+
+/// Fetches live streaming details and `activeLiveChatId` from YouTube Data API v3.
+pub fn fetch_yt_video_live_info(
+    video_id: str
+    api_key: str
+    bearer_opt: Option<str>
+) -> YtVideoLiveInfo needs { http.Client } fails { YtError } {
+    if video_id.is_empty() {
+        fail .InvalidInput("video_id is required")
+    }
+    let has_bearer = match bearer_opt {
+        .Some(t) => !t.is_empty()
+        .None => false
+    }
+    if api_key.is_empty() && !has_bearer {
+        fail .Unauthorized("YouTube Data API requires an API key or OAuth bearer token")
+    }
+    let enc_vid = percent_encode_query(video_id)
+    let url = "https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails,snippet&id=$enc_vid"
+    if !api_key.is_empty() {
+        let enc_key = percent_encode_query(api_key)
+        url = "$url&key=$enc_key"
+    }
+    let opts = http.RequestOptions {
+        headers: auth_headers(bearer_opt, false),
+        max_response_bytes: .Some(MAX_YT_JSON_BYTES),
+    }
+    let resp = try {
+        http.Client.get(url, opts)?
+    } catch {
+        err => fail .Http("youtube videos lookup failed: $err"),
+    }
+    check_http_status(resp.status, "youtube videos lookup")?
+    let body = response_body_utf8(resp, "youtube videos lookup")?
+    match parse_yt_video_live_info(video_id, body) {
+        .Some(info) => info
+        .None => fail .NotLive("no live broadcast metadata found for $video_id")
+    }
+}
+
+/// Polls YouTube Data API v3 `/liveChat/messages` for one page of messages and deletions.
+pub fn poll_yt_data_api(
+    channel_key: str
+    live_chat_id: str
+    page_token: str
+    api_key: str
+    bearer_opt: Option<str>
+) -> YtPollPage needs { http.Client } fails { YtError } {
+    if live_chat_id.is_empty() {
+        fail .InvalidInput("live_chat_id is required")
+    }
+    let has_bearer = match bearer_opt {
+        .Some(t) => !t.is_empty()
+        .None => false
+    }
+    if api_key.is_empty() && !has_bearer {
+        fail .Unauthorized("YouTube Data API poll requires an API key or OAuth bearer token")
+    }
+    let enc_chat = percent_encode_query(live_chat_id)
+    let url = "https://www.googleapis.com/youtube/v3/liveChat/messages?liveChatId=$enc_chat&part=snippet,authorDetails&maxResults=200"
+    if !page_token.is_empty() {
+        let enc_tok = percent_encode_query(page_token)
+        url = "$url&pageToken=$enc_tok"
+    }
+    if !api_key.is_empty() {
+        let enc_key = percent_encode_query(api_key)
+        url = "$url&key=$enc_key"
+    }
+    let opts = http.RequestOptions {
+        headers: auth_headers(bearer_opt, false),
+        max_response_bytes: .Some(MAX_YT_JSON_BYTES),
+    }
+    let resp = try {
+        http.Client.get(url, opts)?
+    } catch {
+        err => fail .Http("youtube liveChat poll failed: $err"),
+    }
+    check_http_status(resp.status, "youtube liveChat poll")?
+    let body = response_body_utf8(resp, "youtube liveChat poll")?
+    parse_yt_data_api_messages(channel_key, body)
+}
+
+/// Sends a chat message via YouTube Data API v3 `POST /liveChat/messages`.
+pub fn send_yt_chat_message(
+    bearer: str
+    live_chat_id: str
+    text: str
+) needs { http.Client } fails { YtError } {
+    if bearer.is_empty() {
+        fail .Unauthorized("OAuth bearer token required to send YouTube chat messages")
+    }
+    if live_chat_id.is_empty() {
+        fail .InvalidInput("live_chat_id is required")
+    }
+    let _ = validate_yt_send_text(text)?
+    let payload = build_yt_send_message_json(live_chat_id, text)
+    let opts = http.RequestOptions {
+        headers: auth_headers(.Some(bearer.clone()), true),
+        max_response_bytes: .Some(MAX_YT_JSON_BYTES),
+    }
+    let resp = try {
+        http.Client.post(
+            "https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet",
+            .Text { data: payload },
+            opts,
+        )?
+    } catch {
+        err => fail .Http("youtube send message failed: $err"),
+    }
+    check_http_status(resp.status, "youtube send message")?
+}
+
+/// Deletes a chat message via YouTube Data API v3 `DELETE /liveChat/messages`.
+pub fn delete_yt_chat_message(
+    bearer: str
+    msg_id: str
+) needs { http.Client } fails { YtError } {
+    if bearer.is_empty() {
+        fail .Unauthorized("OAuth bearer token required to delete YouTube chat messages")
+    }
+    if msg_id.is_empty() {
+        fail .InvalidInput("msg_id is required")
+    }
+    let enc_id = percent_encode_query(msg_id)
+    let url = "https://www.googleapis.com/youtube/v3/liveChat/messages?id=$enc_id"
+    let opts = http.RequestOptions {
+        headers: auth_headers(.Some(bearer.clone()), false),
+        max_response_bytes: .Some(MAX_YT_JSON_BYTES),
+    }
+    let resp = try {
+        http.Client.delete(url, opts)?
+    } catch {
+        err => fail .Http("youtube delete message failed: $err"),
+    }
+    check_http_status(resp.status, "youtube delete message")?
+}
+
+priv fn fetch_bootstrap_url(url: str) -> YtInnerTubeBootstrap needs { http.Client } fails { YtError } {
+    let opts = http.RequestOptions {
+        headers: [
+            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+        ],
+        max_response_bytes: .Some(MAX_YT_HTML_BYTES),
+    }
+    let resp = try {
+        http.Client.get(url, opts)?
+    } catch {
+        err => fail .Http("youtube innertube bootstrap failed: $err"),
+    }
+    check_http_status(resp.status, "youtube innertube bootstrap")?
+    let body = response_body_utf8(resp, "youtube innertube bootstrap")?
+    match extract_innertube_bootstrap(body) {
+        .Some(boot) => boot
+        .None => fail .Parse("could not extract InnerTube live chat bootstrap from HTML")
+    }
+}
+
+/// Fetches public InnerTube API key, client version, and initial continuation token for `video_id`.
+pub fn fetch_yt_innertube_bootstrap(
+    video_id: str
+) -> YtInnerTubeBootstrap needs { http.Client } fails { YtError } {
+    if video_id.is_empty() {
+        fail .InvalidInput("video_id is required")
+    }
+    let enc_vid = percent_encode_query(video_id)
+    let live_chat_url = "https://www.youtube.com/live_chat?is_popout=1&v=$enc_vid"
+    match (try fetch_bootstrap_url(live_chat_url)) {
+        .Ok(boot) => boot
+        .Err(.RateLimited(msg)) => fail .RateLimited(msg)
+        .Err(_) => {
+            let watch_url = "https://www.youtube.com/watch?v=$enc_vid"
+            fetch_bootstrap_url(watch_url)?
+        }
+    }
+}
+
+/// Polls YouTube InnerTube `get_live_chat` for one page of public live chat actions.
+pub fn poll_yt_innertube(
+    channel_key: str
+    boot: YtInnerTubeBootstrap
+    continuation: str
+) -> YtPollPage needs { http.Client } fails { YtError } {
+    if boot.api_key.is_empty() {
+        fail .InvalidInput("InnerTube api_key is required")
+    }
+    let eff_cont = if continuation.is_empty() { boot.continuation.clone() } else { continuation.clone() }
+    if eff_cont.is_empty() {
+        fail .InvalidInput("InnerTube continuation token is required")
+    }
+    let enc_key = percent_encode_query(boot.api_key)
+    let url = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key=$enc_key"
+    let payload = build_yt_innertube_request_json(eff_cont, boot.client_version)
+    let opts = http.RequestOptions {
+        headers: [
+            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+            ("Content-Type", "application/json"),
+            ("Origin", "https://www.youtube.com"),
+        ],
+        max_response_bytes: .Some(MAX_YT_JSON_BYTES),
+    }
+    let resp = try {
+        http.Client.post(url, .Text { data: payload }, opts)?
+    } catch {
+        err => fail .Http("youtube innertube poll failed: $err"),
+    }
+    check_http_status(resp.status, "youtube innertube poll")?
+    let body = response_body_utf8(resp, "youtube innertube poll")?
+    parse_yt_innertube_chat(channel_key, body)
+}

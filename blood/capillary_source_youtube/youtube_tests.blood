@@ -1,0 +1,214 @@
+namespace capillary_source_youtube
+
+test "youtube_caps matches YouTube capability contract" {
+    let authed = youtube_caps(true)
+    assert authed.platform == .YouTube
+    assert authed.can_read_anon()
+    assert authed.can_send()
+    assert !authed.can_reply()
+    assert authed.limits.max_chars == 200
+    assert authed.emotes.has(capillary_caps.EMOTE_YOUTUBE_CUSTOM)
+    assert authed.emotes.has(capillary_caps.EMOTE_STICKERS)
+    assert !authed.emotes.has(capillary_caps.EMOTE_SEVENTV)
+    assert !authed.emotes.has(capillary_caps.EMOTE_BTTV)
+    assert !authed.emotes.has(capillary_caps.EMOTE_FFZ)
+
+    let anon = youtube_caps(false)
+    assert anon.can_read_anon()
+    assert !anon.can_send()
+    assert !anon.can_reply()
+    assert !anon.can_moderate()
+}
+
+test "parse_yt_video_live_info handles live and ended responses" {
+    let live_json = "{\"items\":[{\"id\":\"dQw4w9WgXcQ\",\"snippet\":{\"title\":\"Live Coding\",\"channelTitle\":\"Capillary\",\"liveBroadcastContent\":\"live\",\"thumbnails\":{\"high\":{\"url\":\"https://i.ytimg.com/vi/abc/hqdefault.jpg\"}}},\"liveStreamingDetails\":{\"activeLiveChatId\":\"Cg0KCabc\",\"concurrentViewers\":\"1234\"}}]}"
+    let .Some(info) = parse_yt_video_live_info("fallback", live_json) else {
+        assert false
+        return
+    }
+    assert info.video_id == "dQw4w9WgXcQ"
+    assert info.live_chat_id == "Cg0KCabc"
+    assert info.stream_status.is_live
+    assert info.stream_status.viewer_count == 1234
+    assert info.stream_status.title == "Live Coding"
+    assert info.stream_status.game == "Capillary"
+    assert info.stream_status.logo_url == "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+
+    let ended_json = "{\"items\":[{\"id\":\"xyz\",\"snippet\":{\"title\":\"VOD\",\"liveBroadcastContent\":\"none\",\"thumbnails\":{\"default\":{\"url\":\"http://insecure.example/a.jpg\"}}},\"liveStreamingDetails\":{\"actualEndTime\":\"2026-01-01T00:00:00Z\"}}]}"
+    let .Some(ended) = parse_yt_video_live_info("xyz", ended_json) else {
+        assert false
+        return
+    }
+    assert !ended.stream_status.is_live
+    assert ended.live_chat_id.is_empty()
+    assert ended.stream_status.logo_url.is_empty()
+
+    assert parse_yt_video_live_info("missing", "{\"items\":[]}") == .None
+}
+
+test "parse_yt_data_api_messages parses chat, superchat, sticker, membership, deletion, and badges" {
+    let json_str = "{\"nextPageToken\":\"PAGE2\",\"pollingIntervalMillis\":2500,\"items\":["
+    json_str.push("{\"id\":\"m1\",\"snippet\":{\"type\":\"textMessageEvent\",\"publishedAt\":\"2026-05-01T12:34:56.789Z\",\"displayMessage\":\"hi chat\",\"textMessageDetails\":{\"messageText\":\"hi chat\"}},\"authorDetails\":{\"displayName\":\"Alice\",\"isChatOwner\":true,\"isChatModerator\":true,\"isChatSponsor\":true,\"isVerified\":true}},")
+    json_str.push("{\"id\":\"m2\",\"snippet\":{\"type\":\"superChatEvent\",\"publishedAt\":\"2026-05-01T12:35:00Z\",\"displayMessage\":\"$5.00 nice\",\"superChatDetails\":{\"amountDisplayString\":\"$5.00\",\"currency\":\"USD\",\"tier\":3,\"userComment\":\"nice stream\"}},\"authorDetails\":{\"displayName\":\"Bob\"}},")
+    json_str.push("{\"id\":\"m3\",\"snippet\":{\"type\":\"superStickerEvent\",\"superStickerDetails\":{\"amountDisplayString\":\"$2.00\",\"currency\":\"USD\",\"tier\":2,\"superStickerMetadata\":{\"altText\":\"Waving cat\"}}},\"authorDetails\":{\"displayName\":\"Cara\"}},")
+    json_str.push("{\"id\":\"m4\",\"snippet\":{\"type\":\"newSponsorEvent\",\"displayMessage\":\"Dan became a member\"},\"authorDetails\":{\"displayName\":\"Dan\"}},")
+    json_str.push("{\"id\":\"m5\",\"snippet\":{\"type\":\"memberMilestoneChatEvent\",\"displayMessage\":\"6 months\",\"memberMilestoneChatDetails\":{\"userComment\":\"6 months hype\"}},\"authorDetails\":{\"displayName\":\"Eve\"}},")
+    json_str.push("{\"id\":\"m6\",\"snippet\":{\"type\":\"messageDeletedEvent\",\"messageDeletedDetails\":{\"deletedMessageId\":\"m1\"}}}]}")
+    let page = parse_yt_data_api_messages("vid123", json_str)
+    assert page.next_token == "PAGE2"
+    assert page.polling_interval_ms == 2500
+    assert page.deleted_ids == ["m1"]
+    assert page.messages.len() == 5
+
+    let m1 = page.messages[0].clone()
+    assert m1.id == "m1"
+    assert m1.source == capillary_core.ChannelId { platform: .YouTube, channel: "vid123" }
+    assert m1.kind == .Chat
+    assert m1.raw_text == "hi chat"
+    assert m1.timestamp_ms > 0
+    assert m1.badges.len() == 4
+    assert m1.badges[0] == capillary_core.Badge { name: "broadcaster", version: "1" }
+    assert m1.badges[1] == capillary_core.Badge { name: "moderator", version: "1" }
+    assert m1.badges[2] == capillary_core.Badge { name: "subscriber", version: "1" }
+    assert m1.badges[3] == capillary_core.Badge { name: "verified", version: "1" }
+
+    let m2 = page.messages[1].clone()
+    assert m2.kind == .UserNotice
+    assert m2.raw_text == "nice stream"
+    assert m2.monetary == .Some(capillary_core.MonetaryInfo {
+        amount_label: "$5.00",
+        currency: "USD",
+        tier: "3",
+        color_hex: "#00bfa5",
+    })
+
+    let m3 = page.messages[2].clone()
+    assert m3.kind == .UserNotice
+    assert m3.raw_text == "Waving cat"
+    assert m3.monetary == .Some(capillary_core.MonetaryInfo {
+        amount_label: "$2.00",
+        currency: "USD",
+        tier: "2",
+        color_hex: "#00b8d4",
+    })
+
+    let m4 = page.messages[3].clone()
+    assert m4.kind == .UserNotice
+    assert m4.event_kind == "new_sponsor"
+
+    let m5 = page.messages[4].clone()
+    assert m5.kind == .UserNotice
+    assert m5.raw_text == "6 months hype"
+    assert m5.event_kind == "member_milestone"
+}
+
+test "extract_innertube_bootstrap parses watch and live_chat HTML" {
+    let html = "<script>ytcfg.set({\"INNERTUBE_API_KEY\":\"AIzaTestKey123\",\"INNERTUBE_CLIENT_VERSION\":\"2.20260401.01.00\"});</script>"
+    html.push("<script>var ytInitialData = {\"contents\":{\"liveChatRenderer\":{\"continuations\":[{\"reloadContinuationData\":{\"continuation\":\"OPqRST_cont_01\"}}]}}};</script>")
+    let .Some(boot) = extract_innertube_bootstrap(html) else {
+        assert false
+        return
+    }
+    assert boot.api_key == "AIzaTestKey123"
+    assert boot.client_version == "2.20260401.01.00"
+    assert boot.continuation == "OPqRST_cont_01"
+
+    assert extract_innertube_bootstrap("<html>no key here</html>") == .None
+    assert extract_innertube_bootstrap("{\"INNERTUBE_API_KEY\":\"k\"}") == .None
+}
+
+test "parse_yt_innertube_chat handles text, custom emoji, paid, membership, and deletion" {
+    let json_str = "{\"continuationContents\":{\"liveChatContinuation\":{"
+    json_str.push("\"continuations\":[{\"invalidationContinuationData\":{\"continuation\":\"NEXT_CONT\",\"timeoutMs\":3200}}],")
+    json_str.push("\"actions\":[")
+    json_str.push("{\"addChatItemAction\":{\"item\":{\"liveChatTextMessageRenderer\":{\"id\":\"it1\",\"timestampUsec\":\"1700000000123456\",\"authorName\":{\"simpleText\":\"Alice\"},\"authorBadges\":[{\"liveChatAuthorBadgeRenderer\":{\"icon\":{\"iconType\":\"MODERATOR\"},\"tooltip\":\"Moderator\"}}],\"message\":{\"runs\":[{\"text\":\"gg \"},{\"emoji\":{\"emojiId\":\"UC123/pog\",\"isCustomEmoji\":true,\"shortcuts\":[\":pog:\"],\"image\":{\"thumbnails\":[{\"url\":\"https://yt3.ggpht.com/pog.png\"}]}}},{\"text\":\" wp\"}]}}}}},")
+    json_str.push("{\"addChatItemAction\":{\"item\":{\"liveChatPaidMessageRenderer\":{\"id\":\"it2\",\"authorName\":{\"simpleText\":\"Bob\"},\"purchaseAmountText\":{\"simpleText\":\"$10.00\"},\"headerBackgroundColor\":4294947584,\"message\":{\"runs\":[{\"text\":\"great stream\"}]}}}}},")
+    json_str.push("{\"addChatItemAction\":{\"item\":{\"liveChatMembershipItemRenderer\":{\"id\":\"it3\",\"authorName\":{\"simpleText\":\"Cara\"},\"headerSubtext\":{\"runs\":[{\"text\":\"Welcome new member\"}]}}}}},")
+    json_str.push("{\"markChatItemAsDeletedAction\":{\"targetItemId\":\"it1\"}}")
+    json_str.push("]}}}")
+    let page = parse_yt_innertube_chat("vidXYZ", json_str)
+    assert page.next_token == "NEXT_CONT"
+    assert page.polling_interval_ms == 3200
+    assert page.deleted_ids == ["it1"]
+    assert page.messages.len() == 3
+
+    let m1 = page.messages[0].clone()
+    assert m1.id == "it1"
+    assert m1.timestamp_ms == 1700000000123
+    assert m1.raw_text == "gg :pog: wp"
+    assert m1.badges == [capillary_core.Badge { name: "moderator", version: "1" }]
+    assert m1.segments.len() == 3
+    assert m1.segments[1] == .Emote {
+        id: "UC123/pog",
+        code: ":pog:",
+        provider: .YouTube,
+        zero_width: false,
+    }
+    assert m1.native_emotes.len() == 1
+    assert m1.native_emotes[0].provider == .YouTube
+    assert m1.native_emotes[0].url == "https://yt3.ggpht.com/pog.png"
+    assert m1.native_emotes[0].start == 3
+    assert m1.native_emotes[0].end == 7
+
+    let m2 = page.messages[1].clone()
+    assert m2.kind == .UserNotice
+    assert m2.monetary == .Some(capillary_core.MonetaryInfo {
+        amount_label: "$10.00",
+        currency: "",
+        tier: "",
+        color_hex: "#ffb300",
+    })
+
+    let m3 = page.messages[2].clone()
+    assert m3.kind == .UserNotice
+    assert m3.raw_text == "Welcome new member"
+}
+
+test "JSON builders, polling clamp, query encoding, and 200-char limit validation" {
+    let send_json = build_yt_send_message_json("chat_42", "hello \"world\"")
+    let .Ok(sv) = try std.json.Value.parse(send_json) else {
+        assert false
+        return
+    }
+    let .Some(sn) = sv.get_view("snippet") else {
+        assert false
+        return
+    }
+    if sn.get_view("liveChatId") is .Some(idv) {
+        assert idv.as_str() == .Some("chat_42")
+    } else {
+        assert false
+    }
+    if sn.get_view("type") is .Some(tv) {
+        assert tv.as_str() == .Some("textMessageEvent")
+    } else {
+        assert false
+    }
+
+    let it_json = build_yt_innertube_request_json("tok_abc", "2.20260401.00.00")
+    let .Ok(iv) = try std.json.Value.parse(it_json) else {
+        assert false
+        return
+    }
+    if iv.get_view("continuation") is .Some(cv) {
+        assert cv.as_str() == .Some("tok_abc")
+    } else {
+        assert false
+    }
+
+    assert clamp_yt_poll_interval(0) == YT_DEFAULT_POLL_MS
+    assert clamp_yt_poll_interval(500) == YT_MIN_POLL_MS
+    assert clamp_yt_poll_interval(4000) == 4000
+    assert clamp_yt_poll_interval(99000) == YT_MAX_POLL_MS
+
+    assert percent_encode_query("a b+c/d") == "a%20b%2Bc%2Fd"
+
+    assert (try validate_yt_send_text("")) is .Err(.InvalidInput(_))
+    let exact = ""
+    for _i in 0..200 {
+        exact.push("a")
+    }
+    assert (try validate_yt_send_text(exact)) == .Ok(200)
+    let too_long = "${exact}!"
+    assert (try validate_yt_send_text(too_long)) is .Err(.InvalidInput(_))
+}
