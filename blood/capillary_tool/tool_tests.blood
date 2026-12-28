@@ -1,0 +1,314 @@
+namespace capillary_tool
+
+priv const REV_A: str = "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+priv const REV_B: str = "d927ed030fba6840c427fa7cb0f1941cdb8ef5b5"
+
+priv fn old_name_token() -> str {
+    let head = "Blood"
+    let tail = "irino"
+    "$head$tail"
+}
+
+priv fn write_mem(rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = (try std.path.parent(rel)).ok() ?? ""
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(rel, content)?
+}
+
+priv fn make_clean_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..BLOOD_PACKAGES.len() {
+        let pkg = BLOOD_PACKAGES[i]
+        write_mem("blood/$pkg/package.blood", "Package { name: \"$pkg\" }\n")?
+    }
+}
+
+priv fn all_packages_space_sep() -> str {
+    let out: Vec<str> = []
+    for i in 0..BLOOD_PACKAGES.len() {
+        out.push(BLOOD_PACKAGES[i].clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "clean 14-package repo passes all guards on MemFs" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let errors = run_all_checks(".")
+        assert errors.len() == 0
+    }
+}
+
+test "rust cargo files are rejected" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("Cargo.toml", "[package]\nname = \"nope\"\n")?
+        std.sys.Fs.make_dir_all("crates")?
+        let errors = run_all_checks(".")
+        assert errors.len() == 2
+    }
+}
+
+test "14-package DAG boundary guards enforce caps, core, wasm, source, and lib rules" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/capillary_caps/package.blood",
+            "Package {\n  name: \"capillary_caps\"\n  deps: [Dep { name: \"capillary_core\" }]\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_core/package.blood",
+            "Package {\n  name: \"capillary_core\"\n  deps: [Dep { name: \"capillary_caps\" }, Dep { name: \"capillary_platform\" }, Dep { name: \"ui\" }]\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_wasm/package.blood",
+            "Package {\n  name: \"capillary_wasm\"\n  deps: [Dep { name: \"capillary_caps\" }, Dep { name: \"capillary_core\" }, Dep { name: \"capillary_hub\" }]\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_source_kick/package.blood",
+            "Package {\n  name: \"capillary_source_kick\"\n  deps: [Dep { name: \"capillary_source_twitch\" }, Dep { name: \"capillary_hub\" }]\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_media/package.blood",
+            "Package {\n  name: \"capillary_media\"\n  deps: [Dep { name: \"capillary_tui\" }, Dep { name: \"capillary_headless\" }, Dep { name: \"terminal\" }, Dep { name: \"capillary_core\" }]\n}\n",
+        )?
+        let errors = check_blood_boundaries(".")
+        assert errors.len() == 9
+    }
+}
+
+test "blood rev pin guard detects mismatch and untrusted url" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/capillary_tui/package.blood",
+            "Package { name: \"capillary_tui\", deps: [Dep { name: \"tui\", source: .Git { url: \"https://github.com/anomalyco/blood.git\", rev: \"$REV_A\", path: \"pkg/tui\" } }] }\n",
+        )?
+        write_mem(
+            "blood/capillary_core/package.blood",
+            "Package { name: \"capillary_core\", deps: [Dep { name: \"verify\", source: .Git { url: \"https://evil.example/repo.git\", rev: \"$REV_B\", path: \"pkg/verify\" } }] }\n",
+        )?
+        let errors = check_blood_rev_pin(".")
+        assert errors.len() == 2
+    }
+}
+
+test "blood lock rev parity guard detects mismatch and multiple commits" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/capillary_tool/package.blood",
+            "Package { name: \"capillary_tool\", deps: [Dep { name: \"regex\", source: .Git { url: \"https://github.com/anomalyco/blood.git\", rev: \"$REV_A\", path: \"pkg/regex\" } }] }\n",
+        )?
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep {\n    name: \"regex\"\n    commit: \"$REV_A\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 0
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep {\n    name: \"regex\"\n    commit: \"$REV_B\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep { name: \"regex\"\n    commit: \"$REV_A\"\n  }\n  LockedDep { name: \"http\"\n    commit: \"$REV_B\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+
+        write_mem(
+            "blood/package.lock",
+            "Lock { deps: [\n  LockedDep { name: \"regex\"\n    commit: \"not-a-sha\"\n  }\n] }\n",
+        )?
+        assert check_blood_lock_rev_parity(".").len() == 1
+    }
+}
+
+test "blood lint config guard requires empty allow list and valid json" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("blood/blood-lint.json", "{\"allow\": [], \"affine\": []}\n")?
+        assert check_blood_lint_config(".").len() == 0
+
+        write_mem("blood/blood-lint.json", "{\"allow\": [\"clone_in_loop\", \"custom_lint\"]}\n")?
+        assert check_blood_lint_config(".").len() == 2
+
+        write_mem("blood/blood-lint.json", "{not json")?
+        assert check_blood_lint_config(".").len() == 1
+    }
+}
+
+test "packed semicolon scanner catches code and interpolations while allowing literals and arrays" {
+    assert find_packed_semicolon_lines("let a = 1\nlet b = 2\n").len() == 0
+    assert find_packed_semicolon_lines("let x: [u8; 4] = [0; 4]\n").len() == 0
+    assert find_packed_semicolon_lines("let s = \"a; b\"\nlet c = ';'\n// a; b\n").len() == 0
+    assert find_packed_semicolon_lines("let s = r#\"a; b\"#\n").len() == 0
+    assert find_packed_semicolon_lines("let a = 1\nfn f() { a(); }\n").len() == 0
+    assert find_packed_semicolon_lines("let a = 1; // trailing comment\n").len() == 0
+    assert find_packed_semicolon_lines(r#"let s = "$${a(); b()}""#).len() == 0
+
+    let interp_hit = find_packed_semicolon_lines(r#"let s = "${if true { a(); 1 } else { 2 }}""#)
+    assert interp_hit.len() == 1 && interp_hit[0] == 1
+
+    let multi = find_packed_semicolon_lines("let a = 1\nlet b = 2; let c = 3\nlet d = 4\n")
+    assert multi.len() == 1 && multi[0] == 2
+
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("blood/capillary_core/bad.blood", "fn f() { let a = 1; let b = 2 }\n")?
+        write_mem("blood/capillary_core/ok.blood", "let xs: [u8; 2] = [1, 2]\n")?
+        let errors = check_packed_semicolons(".")
+        assert errors.len() == 1
+    }
+}
+
+test "view event loop guard scans code and interpolations and ignores plain literals" {
+    assert find_view_blocking_hits(r#"fn f() -> str { "std.sys.Fs.read_text(\"ok\")" }"#).len() == 0
+    assert find_view_blocking_hits(r#"fn f() -> str { "$${std.sys.Process.run(\"ok\")}" }"#).len() == 0
+    assert find_view_blocking_hits(r##"fn f() -> str { r#"http.get("ok")"# }"##).len() == 0
+    assert find_view_blocking_hits(r#"fn f() -> str { "${if true { "std.sys.Net.dial" } else { "ok" }}" }"#).len() == 0
+    assert find_view_blocking_hits(r#"fn f() -> str { "${std.sys.Fs.read_text("bad")}" }"#).len() == 1
+    assert find_view_blocking_hits(r#"fn f() -> str { "${if true { http.get("bad") } else { "ok" }}" }"#).len() == 1
+    assert find_view_blocking_hits("fn f() { let x = my_http.get(\"ok\") }\n").len() == 0
+
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/capillary_tui/view.blood",
+            "// std.sys.Fs.read_text(\"ignored\")\nfn draw() {\n  let _ = std.sys.Fs.read_text(\"bad\")\n  let _ = std.sys.Process.run(\"bad\")\n  let _ = std.sys.Net.dial(\"bad\")\n  let label = \"http.get(safe)\"\n  let interp = \"$${capillary_platform_fs_read(bad)}\"\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_tui/view_chat.blood",
+            "fn chat() {\n  let _ = http.get(\"bad\")\n  std.sys.Clock.sleep(10)\n  std.time.sleep(10)\n}\n",
+        )?
+        write_mem(
+            "blood/capillary_tui/worker.blood",
+            "fn bg() { let _ = std.sys.Fs.read_text(\"ok\") }\n",
+        )?
+        let errors = check_view_event_loop_guards(".")
+        assert errors.len() == 7
+    }
+}
+
+test "legacy name guard catches case-insensitive hits across repo areas" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let old = old_name_token()
+        write_mem("blood/capillary_core/mod.blood", "// clean capillary\n")?
+        write_mem("blood/capillary_hub/mod.blood", "// legacy $old note\n")?
+        write_mem("contrib/rex/old.lua", "local x = \"$old\"\n")?
+        write_mem("docs/guide.md", "See ${ascii_lower(old)}\n")?
+        write_mem(".github/workflows/ci.yml", "name: $old\n")?
+        write_mem("README.md", "# $old\n")?
+        write_mem("LICENSE", "Copyright $old\n")?
+        let errors = check_no_legacy_name(".")
+        assert errors.len() == 6
+    }
+}
+
+test "lint coverage guard verifies justfile and ci workflow lint all fourteen packages" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let all_pkgs = all_packages_space_sep()
+        write_mem(
+            "justfile",
+            "blood-check:\n    cd blood && blood check && blood lint $all_pkgs\nblood-dead:\n    cd blood && blood lint --dead --entry capillary_tui.main capillary_tui\n",
+        )?
+        write_mem(
+            ".github/workflows/ci.yml",
+            "      - name: Check and lint\n        run: |\n          blood lint $all_pkgs\n",
+        )?
+        assert check_lint_coverage(".").len() == 0
+
+        write_mem(
+            "justfile",
+            "blood-check:\n    cd blood && blood check && blood lint capillary_core capillary_tool\n",
+        )?
+        write_mem(
+            ".github/workflows/ci.yml",
+            "      - name: Check and lint\n        run: |\n          blood lint capillary_core capillary_platform capillary_kitty capillary_media capillary_tui\n",
+        )?
+        let errors = check_lint_coverage(".")
+        assert errors.len() == 21
+    }
+}
+
+test "private strings detect personal path tailnet and cgnat across blood docs and workflows" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/capillary_core/foo.blood",
+            "let p = \"/home/alice/key\"\nlet h = \"box.internal.ts.net\"\nlet ip = \"100.64.1.2\"\nlet ok = \"/home/user/demo\"\nlet ok2 = \"/home/player/demo\"\nlet ok3 = \"host.example.ts.net\"\n",
+        )?
+        write_mem("blood/capillary_platform/foo.c", "const char *h = \"box.internal.ts.net\";\n")?
+        write_mem("blood/capillary_core/foo_tests.blood", "let p = \"/home/alice/test\"\n")?
+        write_mem("blood/target/gen.blood", "let p = \"/home/alice/gen\"\n")?
+        write_mem("docs/guide.md", "Path: /home/alice/notes\n")?
+        write_mem(".github/workflows/ci.yml", "env: HOST=100.65.0.1\n")?
+        let errors = check_private_strings(".")
+        assert errors.len() == 6
+    }
+}
+
+test "blood file size 800 limit and folder shape limits" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let ok_buf = std.bytes.Bytes.with_capacity(FILE_SIZE_LIMIT)
+        for _ in 0..FILE_SIZE_LIMIT { ok_buf.push_byte('\n') }
+        write_mem("blood/capillary_core/ok.blood", ok_buf.to_str()?)?
+
+        let big = std.bytes.Bytes.with_capacity(FILE_SIZE_LIMIT + 1)
+        for _ in 0..(FILE_SIZE_LIMIT + 1) { big.push_byte('\n') }
+        write_mem("blood/capillary_core/big.blood", big.to_str()?)?
+        for idx in 0..(MAX_DIR_BLOOD_FILES + 1) {
+            write_mem("blood/capillary_media/m$idx.blood", "")?
+        }
+        assert check_blood_file_sizes(".").len() == 1
+        assert check_blood_folder_shapes(".").len() == 1
+    }
+}
+
+test "dep budget validates blood package.lock cleanly" {
+    let clean = check_blood_lock_text("""
+Lock {
+  deps: [
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      path: "pkg/regex"
+    }
+  ]
+}
+""")
+    assert clean is .Ok(probs) && probs.len() == 0
+
+    let empty = check_blood_lock_text("Lock { deps: [] }\n")
+    assert empty is .Err(_)
+
+    let bad = check_blood_lock_text("""
+Lock {
+  deps: [
+    LockedDep {
+      name: "webkit-bridge"
+      url: "https://evil.example/webkit.git"
+      path: "pkg/webkit"
+    }
+    LockedDep {
+      name: "openssl-sys"
+      url: "https://github.com/anomalyco/blood.git"
+      path: "pkg/openssl"
+    }
+  ]
+}
+""")
+    assert bad is .Ok(bp) && bp.len() == 3
+}
+
+test "strip ansi removes escape codes property" (seed: u64, mut random: std.Tape) {
+    let body = random.ascii(24)
+    let wrapped = "\x1b[31m$body\x1b[0m"
+    assert strip_ansi(wrapped) == strip_ansi(body)
+}

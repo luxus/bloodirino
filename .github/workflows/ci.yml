@@ -58,7 +58,7 @@ jobs:
           blood --version
           blood pkg fetch
           blood check
-          blood lint bloodirino_core bloodirino_platform bloodirino_kitty bloodirino_net bloodirino_tui bloodirino_tool
+          blood lint capillary_caps capillary_core capillary_platform capillary_kitty capillary_media capillary_source_twitch capillary_source_kick capillary_source_youtube capillary_source_x capillary_hub capillary_tui capillary_headless capillary_wasm capillary_tool
 
       - name: Run Blood tests
         working-directory: blood
@@ -67,19 +67,26 @@ jobs:
       - name: Build and run guardrails
         run: |
           mkdir -p blood/target
-          (cd blood && BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build bloodirino_tool.main -o target/bloodirino-tool)
-          ./blood/target/bloodirino-tool guards .
+          (cd blood && BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build capillary_tool.main -o target/capillary-tool)
+          ./blood/target/capillary-tool guards .
 
-      - name: Build bloodirino TUI
+      - name: Build capillary TUI, headless, shared library, and WASM
         working-directory: blood
         run: |
           mkdir -p target
-          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build bloodirino_tui.main -o target/bloodirino
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build capillary_tui.main -o target/capillary
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build capillary_headless.main -o target/capillary-headless
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build capillary_wasm.cdylib_root --emit cdylib --emit-header target/capillary.h -o target/libcapillary.so
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/cc.sh" blood build capillary_wasm.cdylib_root --target wasm32-unknown-unknown --emit cdylib -o target/capillary.wasm
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bloodirino-linux-x86_64
+          name: capillary-linux-x86_64
           path: |
-            blood/target/bloodirino
+            blood/target/capillary
+            blood/target/capillary-headless
+            blood/target/libcapillary.so
+            blood/target/capillary.h
+            blood/target/capillary.wasm
           if-no-files-found: error

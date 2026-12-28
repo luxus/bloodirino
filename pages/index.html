@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bloodirino — Twitch OAuth Helper</title>
+  <title>Capillary — Twitch OAuth Helper</title>
   <style>
     :root {
       color-scheme: dark;
@@ -119,8 +119,8 @@
 </head>
 <body>
   <main>
-    <h1><span>Bloodirino</span> Twitch OAuth</h1>
-    <p class="sub">Browser-only token helper for the Bloodirino Twitch chat client.</p>
+    <h1><span>Capillary</span> Twitch OAuth</h1>
+    <p class="sub">Browser-only token helper for the Capillary multi-platform live chat client.</p>
     <div class="pill">100% client-side — your token never leaves this browser</div>
 
     <section id="login-view">
@@ -140,7 +140,7 @@
         <summary>How to get a free Twitch Client ID (30 seconds)</summary>
         <ol>
           <li>Open <a href="https://dev.twitch.tv/console/apps/create" target="_blank" rel="noreferrer">dev.twitch.tv/console/apps/create</a>.</li>
-          <li>Set <strong>Name</strong> to anything (e.g. <code>bloodirino-local</code>) and <strong>Category</strong> to <code>Chat Bot</code>.</li>
+          <li>Set <strong>Name</strong> to anything (e.g. <code>capillary-local</code>) and <strong>Category</strong> to <code>Chat Bot</code>.</li>
           <li>Add this exact <strong>OAuth Redirect URL</strong>:
             <pre id="redirect-preview"></pre>
           </li>
@@ -153,7 +153,7 @@
       <p id="validate-status" class="sub">Validating token with Twitch…</p>
 
       <div id="callback-box" class="hidden">
-        <button id="send-local-btn" type="button">Send Token to Bloodirino CLI</button>
+        <button id="send-local-btn" type="button">Send Token to Capillary CLI</button>
         <p id="local-status" class="sub"></p>
       </div>
 
@@ -171,7 +171,7 @@
     </section>
 
     <footer>
-      Source on <a href="https://github.com/luxus/bloodirino" target="_blank" rel="noreferrer">GitHub (luxus/bloodirino)</a>.
+      Source on <a href="https://github.com/luxus/capillary" target="_blank" rel="noreferrer">GitHub (luxus/capillary)</a>.
       Uses Twitch Implicit Grant (<code>response_type=token</code>) and validates directly against <code>id.twitch.tv/oauth2/validate</code>.
     </footer>
   </main>
@@ -197,10 +197,10 @@
       const qClientId = query.get("client_id");
       const qState = query.get("state") || "";
       if (qState) {
-        sessionStorage.setItem("bloodirino_oauth_state", qState);
+        sessionStorage.setItem("capillary_oauth_state", qState);
       }
 
-      const savedId = qClientId || localStorage.getItem("bloodirino_client_id") || "";
+      const savedId = qClientId || localStorage.getItem("capillary_client_id") || "";
       clientInput.value = savedId;
 
       function parseHash() {
@@ -227,11 +227,11 @@
           return;
         }
         loginErr.classList.add("hidden");
-        localStorage.setItem("bloodirino_client_id", cid);
+        localStorage.setItem("capillary_client_id", cid);
         const scopes = [];
         if (document.getElementById("scope-read").checked) scopes.push("chat:read");
         if (document.getElementById("scope-edit").checked) scopes.push("chat:edit");
-        const stateVal = qState || sessionStorage.getItem("bloodirino_oauth_state") || "";
+        const stateVal = qState || sessionStorage.getItem("capillary_oauth_state") || "";
         const params = new URLSearchParams({
           response_type: "token",
           client_id: cid,
@@ -253,13 +253,13 @@
         history.replaceState(null, "", redirectUri);
       } else if (accessToken) {
         // Immediately strip the token from the address bar and browser history entry.
-        const returnedState = hash.get("state") || sessionStorage.getItem("bloodirino_oauth_state") || "";
+        const returnedState = hash.get("state") || sessionStorage.getItem("capillary_oauth_state") || "";
         history.replaceState(null, "", redirectUri);
 
         loginView.classList.add("hidden");
         resultView.classList.remove("hidden");
 
-        const cmdText = `bloodirino auth --token ${accessToken}`;
+        const cmdText = `capillary auth --token ${accessToken}`;
         cliCmd.textContent = cmdText;
 
         let authObj = {
@@ -274,7 +274,7 @@
         document.getElementById("copy-token-btn").addEventListener("click", (e) => copyText(accessToken, e.target));
         document.getElementById("copy-json-btn").addEventListener("click", (e) => copyText(jsonPreview.textContent, e.target));
         document.getElementById("reset-btn").addEventListener("click", () => {
-          sessionStorage.removeItem("bloodirino_oauth_state");
+          sessionStorage.removeItem("capillary_oauth_state");
           window.location.href = redirectUri;
         });
 
@@ -292,9 +292,9 @@
                   body: `token=${accessToken}`,
                 });
                 if (res.ok) {
-                  localStatus.textContent = "Saved in Bloodirino! You can close this tab.";
+                  localStatus.textContent = "Saved in Capillary! You can close this tab.";
                   localStatus.className = "sub status-ok";
-                  sessionStorage.removeItem("bloodirino_oauth_state");
+                  sessionStorage.removeItem("capillary_oauth_state");
                 } else {
                   localStatus.textContent = "Callback returned HTTP " + res.status + ". Copy the command below instead.";
                   localStatus.className = "sub status-err";
