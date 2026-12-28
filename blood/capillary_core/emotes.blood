@@ -1,0 +1,393 @@
+namespace capillary_core
+
+/// Stores global emotes, per-source channel emotes keyed by `ChannelId.key()`, and native metadata.
+pub struct EmoteRegistry {
+    priv global_emotes: Map<str, EmoteEntry>
+    priv channel_emotes: Map<str, Map<str, EmoteEntry>>
+    priv native_by_id: Map<str, EmoteEntry>
+    priv by_id: Map<str, EmoteEntry>
+}
+
+/// Creates an empty `EmoteRegistry`.
+pub fn EmoteRegistry.new() -> EmoteRegistry {
+    EmoteRegistry {
+        global_emotes: Map.new(),
+        channel_emotes: Map.new(),
+        native_by_id: Map.new(),
+        by_id: Map.new(),
+    }
+}
+
+/// Inserts or replaces global emotes (7TV/BTTV/FFZ/platform global).
+pub fn EmoteRegistry.set_global(mut r: EmoteRegistry, emotes: Vec<EmoteEntry>) {
+    r.global_emotes = Map.new()
+    for emote in emotes {
+        let owned = emote.clone()
+        let id = owned.id.clone()
+        let code = owned.code.clone()
+        r.by_id.insert(move id, owned.clone())
+        r.global_emotes.insert(move code, move owned)
+    }
+}
+
+/// Replaces the emote set for a single `source` (`ChannelId`).
+pub fn EmoteRegistry.set_channel(mut r: EmoteRegistry, source: ChannelId, emotes: Vec<EmoteEntry>) {
+    if source.channel.is_empty() {
+        return
+    }
+    let skey = source.key()
+    let cmap: Map<str, EmoteEntry> = Map.new()
+    for emote in emotes {
+        let owned = emote.clone()
+        let id = owned.id.clone()
+        let code = owned.code.clone()
+        r.by_id.insert(move id, owned.clone())
+        cmap.insert(move code, move owned)
+    }
+    r.channel_emotes.insert(move skey, move cmap)
+}
+
+/// Registers a native platform emote by ID for asset/zero-width metadata lookup.
+pub fn EmoteRegistry.register_native(mut r: EmoteRegistry, emote: EmoteEntry) {
+    let owned = emote.clone()
+    let id = owned.id.clone()
+    r.by_id.insert(id.clone(), owned.clone())
+    r.native_by_id.insert(move id, move owned)
+}
+
+/// Looks up an emote code with precedence: channel > global.
+pub fn EmoteRegistry.lookup(r: EmoteRegistry, source: ChannelId, code: str) -> Option<EmoteEntry> {
+    if r.lookup_channel(source, code) is .Some(e) {
+        return .Some(e)
+    }
+    r.lookup_global(code)
+}
+
+/// Looks up an emote code in a specific source's emote set.
+pub fn EmoteRegistry.lookup_channel(r: EmoteRegistry, source: ChannelId, code: str) -> Option<EmoteEntry> {
+    let skey = source.key()
+    if r.channel_emotes.get_view(skey) is .Some(cmap) {
+        return cmap.get_cloned(code)
+    }
+    .None
+}
+
+/// Looks up an emote code in the global emote set.
+pub fn EmoteRegistry.lookup_global(r: EmoteRegistry, code: str) -> Option<EmoteEntry> {
+    r.global_emotes.get_cloned(code)
+}
+
+/// Looks up a native emote entry by its ID string.
+pub fn EmoteRegistry.lookup_native(r: EmoteRegistry, id: str) -> Option<EmoteEntry> {
+    r.native_by_id.get_cloned(id)
+}
+
+/// Looks up any registered emote entry by ID.
+pub fn EmoteRegistry.lookup_by_id(r: EmoteRegistry, id: str) -> Option<EmoteEntry> {
+    r.by_id.get_cloned(id)
+}
+
+/// Number of global emotes currently loaded.
+pub fn EmoteRegistry.global_count(r: EmoteRegistry) -> u64 {
+    r.global_emotes.len()
+}
+
+/// Number of channel emotes currently loaded for `source`.
+pub fn EmoteRegistry.channel_count(r: EmoteRegistry, source: ChannelId) -> u64 {
+    let skey = source.key()
+    match r.channel_emotes.get_view(skey) {
+        .Some(cmap) => cmap.len()
+        .None => 0
+    }
+}
+
+/// Total number of unique emote entries tracked by ID across all providers.
+pub fn EmoteRegistry.emote_count(r: EmoteRegistry) -> u64 {
+    r.by_id.len()
+}
+
+/// Returns all channel emote codes for `source`.
+pub fn EmoteRegistry.channel_codes(r: EmoteRegistry, source: ChannelId) -> Vec<str> {
+    let out: Vec<str> = []
+    let skey = source.key()
+    if r.channel_emotes.get_view(skey) is .Some(cmap) {
+        for k in cmap.keys_view() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Returns all global emote codes.
+pub fn EmoteRegistry.global_codes(r: EmoteRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in r.global_emotes.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Tokenizes `text` into text, emote, link, and mention segments.
+/// Every emote candidate is strictly gated on `emote_caps.supports_provider(...)`.
+/// Returns `(segments, is_mention)`.
+pub fn tokenize_message(
+    text: str
+    source: ChannelId
+    registry: EmoteRegistry
+    native_ranges: [NativeEmoteRange]
+    self_nick: str
+    emote_caps: capillary_caps.EmoteCaps
+) -> (Vec<MessageSegment>, bool) {
+    let segments: Vec<MessageSegment> = []
+    let pending_text = ""
+    let is_mention = false
+    let norm_self = ascii_lower_str(self_nick)
+    let n = text.len()
+    let byte_pos: u64 = 0
+    let char_pos: u64 = 0
+
+    while byte_pos < n {
+        let dec = std.text.decode_char(text, byte_pos)
+        if is_ws_char(dec.c) {
+            let ws_start = byte_pos
+            while byte_pos < n {
+                let d2 = std.text.decode_char(text, byte_pos)
+                if !is_ws_char(d2.c) {
+                    break
+                }
+                byte_pos += d2.len
+                char_pos += 1
+            }
+            pending_text.push(text[ws_start..byte_pos].clone())
+            continue
+        }
+
+        let tok_byte_start = byte_pos
+        let tok_char_start = char_pos
+        while byte_pos < n {
+            let d2 = std.text.decode_char(text, byte_pos)
+            if is_ws_char(d2.c) {
+                break
+            }
+            byte_pos += d2.len
+            char_pos += 1
+        }
+        let tok_byte_end = byte_pos
+        let tok_char_end = char_pos - 1
+        let tok = text[tok_byte_start..tok_byte_end].clone()
+
+        if registry.lookup_channel(source, tok) is .Some(entry) {
+            if emote_caps.supports_provider(entry.provider) {
+                flush_text(mut pending_text, mut segments)
+                segments.push(.Emote {
+                    id: entry.id,
+                    code: entry.code,
+                    provider: entry.provider,
+                    zero_width: entry.zero_width,
+                })
+                continue
+            }
+        }
+
+        if registry.lookup_global(tok) is .Some(entry) {
+            if emote_caps.supports_provider(entry.provider) {
+                flush_text(mut pending_text, mut segments)
+                segments.push(.Emote {
+                    id: entry.id,
+                    code: entry.code,
+                    provider: entry.provider,
+                    zero_width: entry.zero_width,
+                })
+                continue
+            }
+        }
+
+        if find_native_range(native_ranges, tok_char_start, tok_char_end) is .Some(nr) {
+            if emote_caps.supports_provider(nr.provider) {
+                let zw = match registry.lookup_native(nr.id) {
+                    .Some(e) => e.zero_width
+                    .None => false
+                }
+                flush_text(mut pending_text, mut segments)
+                segments.push(.Emote {
+                    id: nr.id,
+                    code: tok,
+                    provider: nr.provider,
+                    zero_width: zw,
+                })
+                continue
+            }
+        }
+
+        if extract_url_token(tok) is .Some((pre, url, post)) {
+            if !pre.is_empty() {
+                pending_text.push(pre)
+            }
+            flush_text(mut pending_text, mut segments)
+            segments.push(.Link(url))
+            if !post.is_empty() {
+                pending_text.push(post)
+            }
+            continue
+        }
+
+        let (core, trail) = split_trailing_mention_punct(tok)
+        let is_at_mention = core.len() > 1 && core.byte(0) == '@'
+        let bare = if is_at_mention { core[1..core.len()].clone() } else { core.clone() }
+        let matches_self = !norm_self.is_empty() && !bare.is_empty() && std.text.eq_fold(bare, norm_self)
+
+        if is_at_mention || matches_self {
+            if matches_self {
+                is_mention = true
+            }
+            flush_text(mut pending_text, mut segments)
+            segments.push(.Mention(core))
+            if !trail.is_empty() {
+                pending_text.push(trail)
+            }
+        } else {
+            pending_text.push(tok)
+        }
+    }
+
+    flush_text(mut pending_text, mut segments)
+    (segments, is_mention)
+}
+
+/// Returns completion candidates for `prefix` across capability-enabled channel emotes,
+/// global emotes, and `recent_users` (case-insensitive prefix match, deduplicated).
+/// When `prefix` starts with `@`, completes `@username` from `recent_users` only.
+pub fn complete_token(
+    prefix: str
+    source: ChannelId
+    registry: EmoteRegistry
+    recent_users: [str]
+    emote_caps: capillary_caps.EmoteCaps
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if prefix.is_empty() {
+        return out
+    }
+    let seen: Set<str> = Set.new()
+
+    if prefix.byte(0) == '@' {
+        let user_prefix = prefix[1..prefix.len()].clone()
+        let user_matches: Vec<str> = []
+        for u in recent_users {
+            if starts_with_fold(u, user_prefix) {
+                let cand = "@$u"
+                if seen.insert(cand.clone()) {
+                    user_matches.push(move cand)
+                }
+            }
+        }
+        user_matches.sort()
+        return user_matches
+    }
+
+    let chan_matches: Vec<str> = []
+    for code in registry.channel_codes(source) {
+        if starts_with_fold(code, prefix) {
+            if registry.lookup_channel(source, code) is .Some(entry) {
+                if emote_caps.supports_provider(entry.provider) && seen.insert(code.clone()) {
+                    chan_matches.push(code.clone())
+                }
+            }
+        }
+    }
+    chan_matches.sort()
+
+    let global_matches: Vec<str> = []
+    for code in registry.global_codes() {
+        if starts_with_fold(code, prefix) {
+            if registry.lookup_global(code) is .Some(entry) {
+                if emote_caps.supports_provider(entry.provider) && seen.insert(code.clone()) {
+                    global_matches.push(code.clone())
+                }
+            }
+        }
+    }
+    global_matches.sort()
+
+    let user_matches: Vec<str> = []
+    for u in recent_users {
+        if starts_with_fold(u, prefix) && seen.insert(u.clone()) {
+            user_matches.push(u.clone())
+        }
+    }
+    user_matches.sort()
+
+    for c in chan_matches {
+        out.push(c.clone())
+    }
+    for c in global_matches {
+        out.push(c.clone())
+    }
+    for u in user_matches {
+        out.push(u.clone())
+    }
+    out
+}
+
+priv fn flush_text(mut pending: str, mut segments: Vec<MessageSegment>) {
+    if !pending.is_empty() {
+        segments.push(.Text(pending.clone()))
+        std.text.clear(mut pending)
+    }
+}
+
+priv fn find_native_range(ranges: [NativeEmoteRange], start: u64, end: u64) -> Option<NativeEmoteRange> {
+    for r in ranges {
+        if r.start == start && r.end == end {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_ws_char(c: u32) -> bool {
+    c == 32 || c == 9 || c == 13 || c == 10
+}
+
+priv fn is_mention_punct(b: u8) -> bool {
+    b == ',' || b == ':' || b == ';' || b == '!' || b == '?' || b == '.' || b == ')' || b == ']'
+}
+
+priv fn split_trailing_mention_punct(tok: str) -> (str, str) {
+    let end = tok.len()
+    while end > 0 && is_mention_punct(tok.byte(end - 1)) {
+        end -= 1
+    }
+    if end == tok.len() {
+        return (tok.clone(), "")
+    }
+    (tok[0..end].clone(), tok[end..tok.len()].clone())
+}
+
+priv fn starts_with_fold(s: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    let sb = s.len()
+    let pb = prefix.len()
+    if sb < pb {
+        return false
+    }
+    let si: u64 = 0
+    let pi: u64 = 0
+    while pi < pb {
+        if si >= sb {
+            return false
+        }
+        let sd = std.text.decode_char(s, si)
+        let pd = std.text.decode_char(prefix, pi)
+        let sl = std.text.lower_char(sd.c)
+        let pl = std.text.lower_char(pd.c)
+        if sl != pl {
+            return false
+        }
+        si += sd.len
+        pi += pd.len
+    }
+    true
+}

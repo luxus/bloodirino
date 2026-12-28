@@ -1,0 +1,117 @@
+namespace capillary_core
+
+priv fn mk_cfg() -> AppConfig {
+    AppConfig {
+        channels: [],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "tw-cid",
+        max_scrollback: 50,
+    }
+}
+
+priv fn mk_msg(source: ChannelId, id: str, author: str, text: str) -> ChatMessage {
+    ChatMessage {
+        id: id.clone(),
+        source: source.clone(),
+        timestamp_ms: 1000,
+        author: author.clone(),
+        display_name: author.clone(),
+        color: .None,
+        badges: [],
+        raw_text: text.clone(),
+        segments: [],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+}
+
+test "merged feeds fan out events, dedup per source, and ref-count close" {
+    let tw = ChannelId { platform: .Twitch, channel: "main" }
+    let kc = ChannelId { platform: .Kick, channel: "main" }
+    let s = AppState.new(mk_cfg())
+
+    let _ = s.open_feed(tw)
+    let merged_idx = s.open_merged_feed("combo", [tw.clone(), kc.clone()])
+    assert s.feeds[merged_idx].is_merged()
+    assert s.source_ref_count(tw) == 2
+    assert s.source_ref_count(kc) == 1
+
+    let ev1 = EngineEvent.MessageReceived(mk_msg(tw, "same-id", "alice", "from twitch"))
+    let _ = s.apply_event(move ev1)
+    let ev2 = EngineEvent.MessageReceived(mk_msg(kc, "same-id", "bob", "from kick"))
+    let _ = s.apply_event(move ev2)
+    // Duplicate (tw, same-id) is ignored
+    let ev_dup = EngineEvent.MessageReceived(mk_msg(tw, "same-id", "alice", "dup"))
+    let _ = s.apply_event(move ev_dup)
+
+    assert s.feeds[0].messages.len() == 1
+    assert s.feeds[merged_idx].messages.len() == 2
+
+    let _ = s.apply_event(EngineEvent.MessageDeleted { source: kc.clone(), msg_id: "same-id" })
+    assert !s.feeds[merged_idx].messages[0].deleted
+    assert s.feeds[merged_idx].messages[1].deleted
+
+    // Closing merged feed only orphans Kick because Twitch is still open in feed 0
+    let orphaned = s.close_feed(merged_idx)
+    assert orphaned.len() == 1
+    assert orphaned[0] == kc
+    assert s.source_ref_count(tw) == 1
+}
+
+test "SendTarget AllWritable fans out with per-platform validation" {
+    let tw = ChannelId { platform: .Twitch, channel: "c" }
+    let yt = ChannelId { platform: .YouTube, channel: "vid123" }
+    let s = AppState.new(mk_cfg())
+    let _ = s.open_merged_feed("all", [tw.clone(), yt.clone()])
+    let _ = s.apply_event(.AuthUpdated(.Authenticated { platform: .Twitch, login: "me", user_id: "1" }))
+    let _ = s.apply_event(.AuthUpdated(.Authenticated { platform: .YouTube, login: "me_yt", user_id: "2" }))
+
+    let fc = s.active_send_caps()
+    assert fc.writable_count == 2
+    assert fc.max_send_chars == 200
+
+    // 210 chars: allowed on Twitch (500), rejected on YouTube (200)
+    let long_text = ""
+    for _ in 0..210 {
+        long_text.push("a")
+    }
+    let cmds = s.submit_input(long_text)
+    assert cmds.len() == 1
+    assert (cmds[0] is .SendMessage { source, .. } && source == tw)
+
+    assert s.cycle_send_target() == .Some(.Single(tw))
+    assert s.cycle_send_target() == .Some(.Single(yt))
+    assert s.cycle_send_target() == .Some(.AllWritable)
+}
+
+test "reply routing falls back to @author on platforms without CAP_NATIVE_REPLY" {
+    let yt = ChannelId { platform: .YouTube, channel: "LiveId99" }
+    let s = AppState.new(mk_cfg())
+    let _ = s.open_feed(yt)
+    let _ = s.apply_event(.AuthUpdated(.Authenticated { platform: .YouTube, login: "me", user_id: "9" }))
+    let _ = s.apply_event(.MessageReceived(mk_msg(yt, "yt-1", "viewer", "hello")))
+
+    assert s.set_reply_by_msg_index(0)
+    let cmds = s.submit_input("hey back")
+    assert cmds.len() == 1
+    assert cmds[0] == .SendMessage { source: yt, text: "@viewer hey back" }
+}
+
+test "moderation commands are gated on SourceCaps" {
+    let x = ChannelId { platform: .X, channel: "post1" }
+    let s = AppState.new(mk_cfg())
+    let _ = s.open_feed(x)
+    let _ = s.apply_event(.ChannelRoomId { source: x, room_id: "post1" })
+    let cmds = s.submit_input("/ban spammer")
+    assert cmds.is_empty()
+}
+
+test "demo populator opens merged multi-platform feed" {
+    let s = AppState.new(mk_cfg())
+    let _ = s.submit_input("/demo")
+    assert s.feeds.len() == 1
+    assert s.feeds[0].sources.len() == 4
+    assert s.feeds[0].messages.len() == 4
+}

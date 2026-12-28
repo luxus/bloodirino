@@ -1,0 +1,24 @@
+Package {
+    name: "capillary_platform"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep {
+            name: "capillary_caps"
+            caps: []
+        }
+        Dep {
+            name: "capillary_core"
+            caps: []
+        }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "capillary_platform_fs_mkdir_private",
+            "capillary_platform_fs_read_private",
+            "capillary_platform_fs_write_atomic_private",
+        ]
+        linux: Link {
+            c_sources: ["fs_private.c"]
+        }
+    }
+}

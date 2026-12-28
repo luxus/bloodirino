@@ -1,0 +1,165 @@
+namespace capillary_core
+
+priv fn sample_config() -> AppConfig {
+    AppConfig {
+        channels: ["twitch:capillary"],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "cid",
+        max_scrollback: 100,
+    }
+}
+
+test "normalize_channel_for_platform preserves YouTube and X case" {
+    assert normalize_channel_for_platform(.Twitch, "  #XqC \n") == "xqc"
+    assert normalize_channel_for_platform(.Twitch, "https://www.twitch.tv/Forsen?foo=1") == "forsen"
+    assert normalize_channel_for_platform(.Kick, "https://kick.com/AdinRoss") == "adinross"
+    assert normalize_channel_for_platform(.YouTube, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5") == "dQw4w9WgXcQ"
+    assert normalize_channel_for_platform(.YouTube, "https://youtu.be/AbCdEf12345") == "AbCdEf12345"
+    assert normalize_channel_for_platform(.X, "https://x.com/i/broadcasts/1RDGlaBcDeF") == "1RDGlaBcDeF"
+    assert normalize_channel_for_platform(.X, "https://x.com/user/status/1234567890") == "1234567890"
+}
+
+test "parse_channel_id handles prefixes, URLs, and bare Twitch fallback" {
+    assert parse_channel_id("twitch:XqC") == .Some(ChannelId { platform: .Twitch, channel: "xqc" })
+    assert parse_channel_id("tw:#Forsen") == .Some(ChannelId { platform: .Twitch, channel: "forsen" })
+    assert parse_channel_id("kick:TrainWrecksTV") == .Some(ChannelId { platform: .Kick, channel: "trainwreckstv" })
+    assert parse_channel_id("kc:xqc") == .Some(ChannelId { platform: .Kick, channel: "xqc" })
+    assert parse_channel_id("yt:dQw4w9WgXcQ") == .Some(ChannelId { platform: .YouTube, channel: "dQw4w9WgXcQ" })
+    assert parse_channel_id("youtube:https://youtu.be/XyZ987") == .Some(ChannelId { platform: .YouTube, channel: "XyZ987" })
+    assert parse_channel_id("x:AbC123") == .Some(ChannelId { platform: .X, channel: "AbC123" })
+    assert parse_channel_id("twitter:@SomeUser") == .Some(ChannelId { platform: .X, channel: "SomeUser" })
+    assert parse_channel_id("#general") == .Some(ChannelId { platform: .Twitch, channel: "general" })
+    assert parse_channel_id("https://kick.com/SomeStreamer") == .Some(ChannelId { platform: .Kick, channel: "somestreamer" })
+    assert parse_channel_id("   ") == .None
+
+    let id = ChannelId { platform: .YouTube, channel: "dQw4w9WgXcQ" }
+    assert id.key() == "youtube:dQw4w9WgXcQ"
+    assert id.short_label() == "YT:dQw4w9WgXcQ"
+}
+
+test "utf8_char_count and color helpers" {
+    assert utf8_char_count("hello") == 5
+    assert utf8_char_count("héllo") == 5
+    assert utf8_char_count("🔥a") == 2
+    assert parse_hex_color("#9146FF") == .Some(capillary_caps.Rgb { r: 145, g: 70, b: 255 })
+    assert parse_hex_color("invalid") == .None
+    assert default_user_color("Alice") == default_user_color("alice")
+}
+
+test "tokenize_message strictly gates emotes on EmoteCaps" {
+    let reg = EmoteRegistry.new()
+    let tw_src = ChannelId { platform: .Twitch, channel: "xqc" }
+    let x_src = ChannelId { platform: .X, channel: "xqc" }
+    let stv = EmoteEntry {
+        id: "7tv-1",
+        code: "KEKW",
+        provider: .SevenTvChannel,
+        zero_width: false,
+        asset: EmoteAsset { url: "https://cdn.7tv.app/emote/7tv-1/2x.webp", width: 56, height: 56, animated: false, format: "webp" },
+    }
+    let bttv = EmoteEntry {
+        id: "bttv-1",
+        code: "OMEGALUL",
+        provider: .BttvGlobal,
+        zero_width: false,
+        asset: EmoteAsset { url: "https://cdn.betterttv.net/emote/bttv-1/2x.png", width: 56, height: 56, animated: false, format: "png" },
+    }
+    reg.set_channel(tw_src, [stv.clone()])
+    reg.set_global([bttv])
+
+    let (tw_segs, tw_mention) = tokenize_message("hi @Alice KEKW OMEGALUL", tw_src, reg, [], "alice", capillary_caps.EmoteCaps.for_platform(.Twitch))
+    assert tw_mention
+    let emote_hits: u64 = 0
+    for i in 0..tw_segs.len() {
+        if tw_segs[i] is .Emote { .. } { emote_hits += 1 }
+    }
+    assert emote_hits == 2
+
+    // Kick supports 7TV but not BTTV
+    let kc_src = ChannelId { platform: .Kick, channel: "xqc" }
+    reg.set_channel(kc_src, [stv.clone()])
+    let (kc_segs, _) = tokenize_message("KEKW OMEGALUL", kc_src, reg, [], "", capillary_caps.EmoteCaps.for_platform(.Kick))
+    let kc_hits: u64 = 0
+    for i in 0..kc_segs.len() {
+        if kc_segs[i] is .Emote { .. } { kc_hits += 1 }
+    }
+    assert kc_hits == 1
+
+    // X supports only Unicode emojis (0 raster emotes)
+    reg.set_channel(x_src, [stv])
+    let (x_segs, _) = tokenize_message("KEKW OMEGALUL", x_src, reg, [], "", capillary_caps.EmoteCaps.for_platform(.X))
+    for i in 0..x_segs.len() {
+        assert !(x_segs[i] is .Emote { .. })
+    }
+
+    let cands = complete_token("O", kc_src, reg, ["oscar"], capillary_caps.EmoteCaps.for_platform(.Kick))
+    assert cands == ["oscar"]
+}
+
+test "BadgeRegistry keys by platform and ChannelId" {
+    let br = BadgeRegistry.new()
+    let tw = ChannelId { platform: .Twitch, channel: "xqc" }
+    let kc = ChannelId { platform: .Kick, channel: "xqc" }
+    br.set_global(.Twitch, [BadgeEntry { set_id: "mod", version: "1", title: "Mod", image_id: "tw-mod-1", url: "u1" }])
+    br.set_global(.Kick, [BadgeEntry { set_id: "mod", version: "1", title: "Kick Mod", image_id: "kc-mod-1", url: "u2" }])
+    let .Some(tw_b) = br.resolve(tw, "mod", "1") else {
+        assert false
+        return
+    }
+    let .Some(kc_b) = br.resolve(kc, "mod", "1") else {
+        assert false
+        return
+    }
+    assert tw_b.image_id == "tw-mod-1"
+    assert kc_b.image_id == "kc-mod-1"
+    let e = badge_to_emote_entry(kc_b, .Kick)
+    assert e.provider == .KickBadge
+}
+
+test "message_matches_search filters by platform and p: aliases" {
+    let m_tw = ChatMessage {
+        id: "1",
+        source: ChannelId { platform: .Twitch, channel: "xqc" },
+        timestamp_ms: 1,
+        author: "alice",
+        display_name: "Alice",
+        color: .None,
+        badges: [],
+        raw_text: "check https://example.com",
+        segments: [.Text("check "), .Link("https://example.com")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: true,
+    }
+    assert message_matches_search(m_tw, "platform:twitch is:mention is:link")
+    assert message_matches_search(m_tw, "p:tw @alice")
+    assert !message_matches_search(m_tw, "platform:kick")
+    assert !message_matches_search(m_tw, "p:yt")
+    assert latest_url_in_messages([m_tw]) == .Some("https://example.com")
+}
+
+test "parse_slash_command covers multi-platform and feed commands" {
+    assert parse_slash_command("/join kick:xqc") == .Join(ChannelId { platform: .Kick, channel: "xqc" })
+    assert parse_slash_command("/part yt:AbC123") == .Part(.Some(ChannelId { platform: .YouTube, channel: "AbC123" }))
+    assert parse_slash_command("/merge main twitch:a kick:b") == .Merge {
+        name: "main",
+        sources: [
+            ChannelId { platform: .Twitch, channel: "a" },
+            ChannelId { platform: .Kick, channel: "b" },
+        ],
+    }
+    assert parse_slash_command("/add x:post123") == .AddSource(ChannelId { platform: .X, channel: "post123" })
+    assert parse_slash_command("/remove kick:b") == .RemoveSource(ChannelId { platform: .Kick, channel: "b" })
+    assert parse_slash_command("/target all") == .SetTarget("all")
+    assert parse_slash_command("/sources") == .ListSources
+    assert parse_slash_command("/caps youtube") == .ShowCaps(.Some(.YouTube))
+    assert parse_slash_command("/login kick") == .Login(.Kick)
+    assert parse_slash_command("/auth youtube tok99") == .Auth { platform: .YouTube, token: "tok99" }
+    assert parse_slash_command("/logout x") == .Logout(.X)
+
+    let cfg = sample_config()
+    set_channel_show_clock(mut cfg, "kick:xqc", .Some(false))
+    assert !effective_show_clock(cfg, "kick:xqc")
+    assert effective_show_clock(cfg, "twitch:capillary")
+}

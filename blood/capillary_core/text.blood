@@ -1,0 +1,353 @@
+namespace capillary_core
+
+/// Lowercases a single ASCII byte.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// Lowercases ASCII letters in `s` while preserving all UTF-8 sequences.
+pub fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 128 {
+            if ch >= 'A' && ch <= 'Z' {
+                std.text.push_byte(mut out, ch + 32)
+            } else {
+                std.text.push_byte(mut out, ch)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Uppercases ASCII letters in `s` while preserving all UTF-8 sequences.
+pub fn ascii_upper_str(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 128 {
+            let up = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+            std.text.push_byte(mut out, up)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Case-insensitive FNV-1a hash over ASCII bytes.
+@overflow(wrap)
+pub fn fnv1a_lower_bytes(b: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0..b.len() {
+        let ch = ascii_lower_byte(b[i]).to_u64()
+        hash = (hash ^ ch) * 0x100000001b3u64
+    }
+    hash
+}
+
+/// Counts Unicode scalar values in a valid UTF-8 string.
+pub fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        count += 1
+        pos += dec.len
+    }
+    count
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+/// Deterministic 15-entry default username color palette.
+pub fn default_user_color(username: str) -> capillary_caps.Rgb {
+    let b: [u8] = username
+    let h: u64 = fnv1a_lower_bytes(b)
+    let idx = h % 15
+    match idx {
+        0 => capillary_caps.Rgb { r: 255, g: 0, b: 0 }
+        1 => capillary_caps.Rgb { r: 0, g: 0, b: 255 }
+        2 => capillary_caps.Rgb { r: 0, g: 128, b: 0 }
+        3 => capillary_caps.Rgb { r: 178, g: 34, b: 34 }
+        4 => capillary_caps.Rgb { r: 255, g: 127, b: 80 }
+        5 => capillary_caps.Rgb { r: 154, g: 205, b: 50 }
+        6 => capillary_caps.Rgb { r: 255, g: 69, b: 0 }
+        7 => capillary_caps.Rgb { r: 46, g: 139, b: 87 }
+        8 => capillary_caps.Rgb { r: 218, g: 165, b: 32 }
+        9 => capillary_caps.Rgb { r: 210, g: 105, b: 30 }
+        10 => capillary_caps.Rgb { r: 95, g: 158, b: 160 }
+        11 => capillary_caps.Rgb { r: 30, g: 144, b: 255 }
+        12 => capillary_caps.Rgb { r: 255, g: 105, b: 180 }
+        13 => capillary_caps.Rgb { r: 138, g: 43, b: 226 }
+        _ => capillary_caps.Rgb { r: 0, g: 255, b: 127 }
+    }
+}
+
+/// Returns `tag_color` when present, otherwise the deterministic default color for `username`.
+pub fn resolve_user_color(tag_color: Option<capillary_caps.Rgb>, username: str) -> capillary_caps.Rgb {
+    match tag_color {
+        .Some(c) => c
+        .None => default_user_color(username)
+    }
+}
+
+/// Parses `#RRGGBB` into `capillary_caps.Rgb` without heap allocation.
+pub fn parse_hex_color(s: str) -> Option<capillary_caps.Rgb> {
+    let b: [u8] = s
+    if b.len() != 7 || b[0] != '#' {
+        return .None
+    }
+    let r_hi = hex_nibble(b[1])
+    let r_lo = hex_nibble(b[2])
+    let g_hi = hex_nibble(b[3])
+    let g_lo = hex_nibble(b[4])
+    let b_hi = hex_nibble(b[5])
+    let b_lo = hex_nibble(b[6])
+    if r_hi < 0 || r_lo < 0 || g_hi < 0 || g_lo < 0 || b_hi < 0 || b_lo < 0 {
+        return .None
+    }
+    .Some(capillary_caps.Rgb {
+        r: (r_hi * 16 + r_lo).to_u8(),
+        g: (g_hi * 16 + g_lo).to_u8(),
+        b: (b_hi * 16 + b_lo).to_u8(),
+    })
+}
+
+priv fn strip_ws_ctrl(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+            continue
+        }
+        std.text.push_scalar(mut out, ch.to_u32())
+    }
+    out
+}
+
+priv fn strip_leading_sigil(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && (s.byte(i) == '#' || s.byte(i) == '@') {
+        i += 1
+    }
+    if i == 0 {
+        return s.clone()
+    }
+    s[i..n].clone()
+}
+
+priv fn cut_at_query_or_slash(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '/' || ch == '?' || ch == '#' || ch == '&' {
+            return s[0..i].clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn strip_url_scheme_www(s: str) -> str {
+    let low = ascii_lower_str(s)
+    let start: u64 = 0
+    if low.starts_with("https://") {
+        start = 8
+    } else if low.starts_with("http://") {
+        start = 7
+    }
+    let rest = s[start..s.len()]
+    let rest_low = ascii_lower_str(rest)
+    if rest_low.starts_with("www.") {
+        return rest[4..rest.len()].clone()
+    }
+    if rest_low.starts_with("m.") {
+        return rest[2..rest.len()].clone()
+    }
+    rest.clone()
+}
+
+priv fn extract_query_param(url: str, key: str) -> Option<str> {
+    let q_idx = url.find("?") catch { NotFound { .. } => return .None }
+    let query = url[(q_idx + 1)..url.len()].clone()
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let prefix = "$key="
+        if part.starts_with(prefix) {
+            let val = cut_at_query_or_slash(part[prefix.len()..part.len()].clone())
+            if !val.is_empty() {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+/// Normalizes a Twitch-style channel name by stripping whitespace, control bytes, leading `#`,
+/// and lowercasing ASCII letters.
+pub fn normalize_channel(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let started = false
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0 || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+            continue
+        }
+        if !started && ch == '#' {
+            continue
+        }
+        started = true
+        std.text.push_scalar(mut out, ascii_lower_byte(ch).to_u32())
+    }
+    out
+}
+
+/// Normalizes a channel/stream identifier for `platform`.
+/// Lowercases Twitch and Kick names; preserves case for YouTube video IDs and X post/broadcast IDs.
+/// Strips leading `#`/`@` and extracts IDs from known platform URLs.
+pub fn normalize_channel_for_platform(platform: capillary_caps.Platform, raw: str) -> str {
+    let clean = strip_ws_ctrl(raw)
+    if clean.is_empty() {
+        return ""
+    }
+    let no_scheme = strip_url_scheme_www(clean)
+    let low = ascii_lower_str(no_scheme)
+
+    match platform {
+        .Twitch => {
+            if low.starts_with("twitch.tv/") {
+                let tail = cut_at_query_or_slash(no_scheme[10..no_scheme.len()].clone())
+                return ascii_lower_str(strip_leading_sigil(tail))
+            }
+            ascii_lower_str(strip_leading_sigil(clean))
+        }
+        .Kick => {
+            if low.starts_with("kick.com/") {
+                let tail = cut_at_query_or_slash(no_scheme[9..no_scheme.len()].clone())
+                return ascii_lower_str(strip_leading_sigil(tail))
+            }
+            ascii_lower_str(strip_leading_sigil(clean))
+        }
+        .YouTube => {
+            if low.starts_with("youtube.com/watch") {
+                if extract_query_param(no_scheme, "v") is .Some(vid) {
+                    return vid
+                }
+            }
+            if low.starts_with("youtube.com/live/") {
+                return cut_at_query_or_slash(no_scheme[17..no_scheme.len()].clone())
+            }
+            if low.starts_with("youtube.com/@") {
+                let tail = cut_at_query_or_slash(no_scheme[12..no_scheme.len()].clone())
+                return tail
+            }
+            if low.starts_with("youtu.be/") {
+                return cut_at_query_or_slash(no_scheme[9..no_scheme.len()].clone())
+            }
+            strip_leading_sigil(clean)
+        }
+        .X => {
+            if low.starts_with("x.com/") {
+                let tail = no_scheme[6..no_scheme.len()].clone()
+                let tail_low = ascii_lower_str(tail)
+                if tail_low.starts_with("i/broadcasts/") {
+                    return cut_at_query_or_slash(tail[13..tail.len()].clone())
+                }
+                if (try tail.find("/status/")) is .Ok(idx) {
+                    return cut_at_query_or_slash(tail[(idx + 8)..tail.len()].clone())
+                }
+                return cut_at_query_or_slash(strip_leading_sigil(tail))
+            }
+            if low.starts_with("twitter.com/") {
+                let tail = no_scheme[12..no_scheme.len()].clone()
+                if (try tail.find("/status/")) is .Ok(idx) {
+                    return cut_at_query_or_slash(tail[(idx + 8)..tail.len()].clone())
+                }
+                return cut_at_query_or_slash(strip_leading_sigil(tail))
+            }
+            strip_leading_sigil(clean)
+        }
+    }
+}
+
+/// Parses a qualified channel identifier, platform URL, or bare `#channel`/`channel` (defaults to Twitch).
+/// Supported prefixes: `twitch:`, `tw:`, `kick:`, `kc:`, `youtube:`, `yt:`, `x:`, `twitter:`.
+pub fn parse_channel_id(raw: str) -> Option<ChannelId> {
+    let trimmed = strip_ws_ctrl(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let no_scheme = strip_url_scheme_www(trimmed)
+    let low = ascii_lower_str(no_scheme)
+
+    if low.starts_with("twitch.tv/") {
+        let ch = normalize_channel_for_platform(.Twitch, trimmed)
+        if ch.is_empty() { return .None }
+        return .Some(ChannelId { platform: .Twitch, channel: ch })
+    }
+    if low.starts_with("kick.com/") {
+        let ch = normalize_channel_for_platform(.Kick, trimmed)
+        if ch.is_empty() { return .None }
+        return .Some(ChannelId { platform: .Kick, channel: ch })
+    }
+    if low.starts_with("youtube.com/") || low.starts_with("youtu.be/") {
+        let ch = normalize_channel_for_platform(.YouTube, trimmed)
+        if ch.is_empty() { return .None }
+        return .Some(ChannelId { platform: .YouTube, channel: ch })
+    }
+    if low.starts_with("x.com/") || low.starts_with("twitter.com/") {
+        let ch = normalize_channel_for_platform(.X, trimmed)
+        if ch.is_empty() { return .None }
+        return .Some(ChannelId { platform: .X, channel: ch })
+    }
+
+    if (try std.text.split_once(trimmed, ":")) is .Ok(pair) {
+        if capillary_caps.parse_platform(pair.before) is .Some(platform) {
+            let ch = normalize_channel_for_platform(platform, pair.after)
+            if ch.is_empty() {
+                return .None
+            }
+            return .Some(ChannelId { platform, channel: ch })
+        }
+    }
+
+    let bare = normalize_channel_for_platform(.Twitch, trimmed)
+    if bare.is_empty() {
+        return .None
+    }
+    .Some(ChannelId { platform: .Twitch, channel: bare })
+}

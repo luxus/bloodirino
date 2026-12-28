@@ -1,0 +1,329 @@
+namespace capillary_caps
+
+/// Source can be read without authentication.
+pub const CAP_READ_ANON: u64 = 1u64 << 0
+/// Source supports sending chat messages (when authenticated).
+pub const CAP_SEND: u64 = 1u64 << 1
+/// Source supports native threaded reply IDs.
+pub const CAP_NATIVE_REPLY: u64 = 1u64 << 2
+/// Source supports `/me` action messages.
+pub const CAP_ACTION_ME: u64 = 1u64 << 3
+/// Source supports fetching recent historical chat backlog.
+pub const CAP_HISTORY: u64 = 1u64 << 4
+/// Source reports live/offline status, viewer count, title, and category.
+pub const CAP_STREAM_STATUS: u64 = 1u64 << 5
+/// Source supports pinned chat messages.
+pub const CAP_PINNED_MSG: u64 = 1u64 << 6
+/// Source emits live events (polls, predictions, hype trains).
+pub const CAP_LIVE_EVENTS: u64 = 1u64 << 7
+/// Source emits monetary events (bits, subs, gifted subs, superchats).
+pub const CAP_MONETARY_EVENTS: u64 = 1u64 << 8
+/// Source supports rich user cards/profiles.
+pub const CAP_USER_CARDS: u64 = 1u64 << 9
+/// Source exposes chat badges.
+pub const CAP_BADGES: u64 = 1u64 << 10
+
+/// Moderation supports temporary timeouts.
+pub const MOD_TIMEOUT: u64 = 1u64 << 0
+/// Moderation supports permanent bans.
+pub const MOD_BAN: u64 = 1u64 << 1
+/// Moderation supports removing bans.
+pub const MOD_UNBAN: u64 = 1u64 << 2
+/// Moderation supports deleting a single message.
+pub const MOD_DELETE_MSG: u64 = 1u64 << 3
+/// Moderation supports clearing the entire chat.
+pub const MOD_CLEAR_CHAT: u64 = 1u64 << 4
+
+/// Moderation capability bitset for a source or merged feed.
+@derive(Copy, Eq, Show)
+pub struct ModCaps {
+    pub flags: CapSet
+}
+
+/// Returns `true` when moderation capability `bit` is enabled.
+pub fn ModCaps.has(m: ModCaps, bit: u64) -> bool {
+    m.flags.has(bit)
+}
+
+/// Returns `true` when no moderation actions are available.
+pub fn ModCaps.is_empty(m: ModCaps) -> bool {
+    m.flags.is_empty()
+}
+
+/// Per-message length and rate limits enforced by a platform.
+@derive(Copy, Eq, Show)
+pub struct MessageLimits {
+    pub max_chars: u64
+    pub rate_limit_ms: u64
+    pub max_lines: u16 = 1
+}
+
+/// Complete capability contract exposed by a platform source adapter.
+@derive(Copy, Eq, Show)
+pub struct SourceCaps {
+    pub platform: Platform
+    pub features: CapSet
+    pub emotes: EmoteCaps
+    pub moderation: ModCaps
+    pub limits: MessageLimits
+    pub auth_kind: AuthKind
+}
+
+/// Returns `true` when feature flag `bit` is enabled on this source.
+pub fn SourceCaps.has(c: SourceCaps, bit: u64) -> bool {
+    c.features.has(bit)
+}
+
+/// Returns `true` when this source can be read anonymously.
+pub fn SourceCaps.can_read_anon(c: SourceCaps) -> bool {
+    c.features.has(CAP_READ_ANON)
+}
+
+/// Returns `true` when this source supports sending messages.
+pub fn SourceCaps.can_send(c: SourceCaps) -> bool {
+    c.features.has(CAP_SEND)
+}
+
+/// Returns `true` when this source supports native threaded replies.
+pub fn SourceCaps.can_reply(c: SourceCaps) -> bool {
+    c.features.has(CAP_NATIVE_REPLY)
+}
+
+/// Returns `true` when any moderation action is available.
+pub fn SourceCaps.can_moderate(c: SourceCaps) -> bool {
+    !c.moderation.flags.is_empty()
+}
+
+/// Returns `true` when message deletion moderation is available.
+pub fn SourceCaps.can_delete(c: SourceCaps) -> bool {
+    c.moderation.has(MOD_DELETE_MSG)
+}
+
+/// Returns effective capabilities given current authentication status.
+/// When unauthenticated, send/reply/action/moderation capabilities are masked off.
+pub fn SourceCaps.effective_for_auth(c: SourceCaps, authenticated: bool) -> SourceCaps {
+    if authenticated {
+        return c
+    }
+    let write_mask: u64 = CAP_SEND | CAP_NATIVE_REPLY | CAP_ACTION_ME
+    SourceCaps {
+        platform: c.platform,
+        features: CapSet.from_bits(c.features.bits).without(write_mask),
+        emotes: EmoteCaps {
+            flags: c.emotes.flags.without(EMOTE_CUSTOM_SEND),
+            max_per_msg: c.emotes.max_per_msg,
+        },
+        moderation: ModCaps { flags: CapSet.empty() },
+        limits: c.limits,
+        auth_kind: c.auth_kind,
+    }
+}
+
+/// Returns the default capability contract for `platform`.
+pub fn default_source_caps(platform: Platform) -> SourceCaps {
+    match platform {
+        .Twitch => SourceCaps {
+            platform: .Twitch,
+            features: CapSet.from_bits(
+                CAP_READ_ANON
+                    | CAP_SEND
+                    | CAP_NATIVE_REPLY
+                    | CAP_ACTION_ME
+                    | CAP_HISTORY
+                    | CAP_STREAM_STATUS
+                    | CAP_PINNED_MSG
+                    | CAP_LIVE_EVENTS
+                    | CAP_MONETARY_EVENTS
+                    | CAP_USER_CARDS
+                    | CAP_BADGES,
+            ),
+            emotes: EmoteCaps.for_platform(.Twitch),
+            moderation: ModCaps {
+                flags: CapSet.from_bits(
+                    MOD_TIMEOUT | MOD_BAN | MOD_UNBAN | MOD_DELETE_MSG | MOD_CLEAR_CHAT,
+                ),
+            },
+            limits: MessageLimits { max_chars: 500, rate_limit_ms: 1500, max_lines: 1 },
+            auth_kind: .OAuthDeviceOrToken,
+        }
+        .Kick => SourceCaps {
+            platform: .Kick,
+            features: CapSet.from_bits(
+                CAP_READ_ANON
+                    | CAP_SEND
+                    | CAP_NATIVE_REPLY
+                    | CAP_STREAM_STATUS
+                    | CAP_PINNED_MSG
+                    | CAP_LIVE_EVENTS
+                    | CAP_MONETARY_EVENTS
+                    | CAP_USER_CARDS
+                    | CAP_BADGES,
+            ),
+            emotes: EmoteCaps.for_platform(.Kick),
+            moderation: ModCaps {
+                flags: CapSet.from_bits(MOD_TIMEOUT | MOD_BAN | MOD_UNBAN | MOD_DELETE_MSG),
+            },
+            limits: MessageLimits { max_chars: 500, rate_limit_ms: 1000, max_lines: 1 },
+            auth_kind: .OAuthBearer,
+        }
+        .YouTube => SourceCaps {
+            platform: .YouTube,
+            features: CapSet.from_bits(
+                CAP_READ_ANON
+                    | CAP_SEND
+                    | CAP_HISTORY
+                    | CAP_STREAM_STATUS
+                    | CAP_PINNED_MSG
+                    | CAP_LIVE_EVENTS
+                    | CAP_MONETARY_EVENTS
+                    | CAP_BADGES,
+            ),
+            emotes: EmoteCaps.for_platform(.YouTube),
+            moderation: ModCaps {
+                flags: CapSet.from_bits(MOD_TIMEOUT | MOD_BAN | MOD_UNBAN | MOD_DELETE_MSG),
+            },
+            limits: MessageLimits { max_chars: 200, rate_limit_ms: 2000, max_lines: 1 },
+            auth_kind: .OAuthOrApiKey,
+        }
+        .X => SourceCaps {
+            platform: .X,
+            features: CapSet.from_bits(
+                CAP_READ_ANON
+                    | CAP_SEND
+                    | CAP_NATIVE_REPLY
+                    | CAP_STREAM_STATUS
+                    | CAP_BADGES,
+            ),
+            emotes: EmoteCaps.for_platform(.X),
+            moderation: ModCaps { flags: CapSet.empty() },
+            limits: MessageLimits { max_chars: 280, rate_limit_ms: 3000, max_lines: 1 },
+            auth_kind: .BearerOrSessionToken,
+        }
+    }
+}
+
+/// Aggregated capabilities for a feed containing one or more sources.
+/// Read capabilities are unioned; send/mod capabilities are intersected across writable sources.
+@derive(Eq, Show)
+pub struct FeedCaps {
+    pub read_features: CapSet
+    pub read_emotes: EmoteCaps
+    pub send_features: CapSet
+    pub send_emotes: EmoteCaps
+    pub send_mod: ModCaps
+    pub max_send_chars: u64
+    pub writable_count: u64
+}
+
+/// Computes `FeedCaps` from the sources attached to a feed.
+pub fn FeedCaps.compute(sources: [SourceCaps]) -> FeedCaps {
+    if sources.is_empty() {
+        return FeedCaps {
+            read_features: CapSet.empty(),
+            read_emotes: EmoteCaps { flags: CapSet.empty(), max_per_msg: 0 },
+            send_features: CapSet.empty(),
+            send_emotes: EmoteCaps { flags: CapSet.empty(), max_per_msg: 0 },
+            send_mod: ModCaps { flags: CapSet.empty() },
+            max_send_chars: 0,
+            writable_count: 0,
+        }
+    }
+    let read_features = CapSet.empty()
+    let read_emotes = EmoteCaps { flags: CapSet.empty(), max_per_msg: 0 }
+    let send_features = CapSet.empty()
+    let send_emotes = EmoteCaps { flags: CapSet.empty(), max_per_msg: 0 }
+    let send_mod = ModCaps { flags: CapSet.empty() }
+    let max_send_chars: u64 = 0
+    let writable_count: u64 = 0
+
+    for i in 0..sources.len() {
+        let src = sources[i]
+        read_features = CapSet.union(read_features, src.features)
+        read_emotes = EmoteCaps.union(read_emotes, src.emotes)
+        if src.can_send() {
+            if writable_count == 0 {
+                send_features = src.features
+                send_emotes = src.emotes
+                send_mod = src.moderation
+                max_send_chars = src.limits.max_chars
+            } else {
+                send_features = CapSet.intersect(send_features, src.features)
+                send_emotes = EmoteCaps.intersect(send_emotes, src.emotes)
+                send_mod = ModCaps { flags: CapSet.intersect(send_mod.flags, src.moderation.flags) }
+                if src.limits.max_chars < max_send_chars {
+                    max_send_chars = src.limits.max_chars
+                }
+            }
+            writable_count += 1
+        }
+    }
+
+    FeedCaps {
+        read_features,
+        read_emotes,
+        send_features,
+        send_emotes,
+        send_mod,
+        max_send_chars,
+        writable_count,
+    }
+}
+
+/// Validation outcome before sending a message to a source.
+@derive(Eq, Show)
+pub enum SendValidation {
+    Allowed
+    ReadOnlySource { platform: Platform, reason: str }
+    NotAuthenticated { platform: Platform }
+    MessageTooLong { platform: Platform, actual_chars: u64, max_chars: u64 }
+    EmptyMessage
+}
+
+/// Validates a candidate outbound message against source capabilities and auth state.
+pub fn validate_send(caps: SourceCaps, authenticated: bool, char_count: u64) -> SendValidation {
+    if char_count == 0 {
+        return .EmptyMessage
+    }
+    if !caps.can_send() {
+        return .ReadOnlySource { platform: caps.platform, reason: "source does not allow sending" }
+    }
+    if !authenticated {
+        return .NotAuthenticated { platform: caps.platform }
+    }
+    if caps.limits.max_chars > 0 && char_count > caps.limits.max_chars {
+        return .MessageTooLong {
+            platform: caps.platform,
+            actual_chars: char_count,
+            max_chars: caps.limits.max_chars,
+        }
+    }
+    .Allowed
+}
+
+/// Returns stable short names for every set source feature bit.
+pub fn source_feature_names(flags: CapSet) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.has(CAP_READ_ANON) { out.push("read_anon") }
+    if flags.has(CAP_SEND) { out.push("send") }
+    if flags.has(CAP_NATIVE_REPLY) { out.push("native_reply") }
+    if flags.has(CAP_ACTION_ME) { out.push("action_me") }
+    if flags.has(CAP_HISTORY) { out.push("history") }
+    if flags.has(CAP_STREAM_STATUS) { out.push("stream_status") }
+    if flags.has(CAP_PINNED_MSG) { out.push("pinned_msg") }
+    if flags.has(CAP_LIVE_EVENTS) { out.push("live_events") }
+    if flags.has(CAP_MONETARY_EVENTS) { out.push("monetary_events") }
+    if flags.has(CAP_USER_CARDS) { out.push("user_cards") }
+    if flags.has(CAP_BADGES) { out.push("badges") }
+    out
+}
+
+/// Returns stable short names for every set moderation capability bit.
+pub fn mod_cap_names(flags: CapSet) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.has(MOD_TIMEOUT) { out.push("timeout") }
+    if flags.has(MOD_BAN) { out.push("ban") }
+    if flags.has(MOD_UNBAN) { out.push("unban") }
+    if flags.has(MOD_DELETE_MSG) { out.push("delete_msg") }
+    if flags.has(MOD_CLEAR_CHAT) { out.push("clear_chat") }
+    out
+}

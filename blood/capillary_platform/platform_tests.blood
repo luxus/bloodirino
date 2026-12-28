@@ -1,0 +1,144 @@
+namespace capillary_platform
+
+test "xdg paths prefer XDG vars then HOME under capillary" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/fakehome")
+        assert config_dir() == "/tmp/fakehome/.config/capillary"
+        assert cache_dir() == "/tmp/fakehome/.cache/capillary/emotes"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdgcfg")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/tmp/xdgcache")
+        assert config_dir() == "/tmp/xdgcfg/capillary"
+        assert cache_dir() == "/tmp/xdgcache/capillary/emotes"
+        assert config_path() == "/tmp/xdgcfg/capillary/config.json"
+        assert auth_path() == "/tmp/xdgcfg/capillary/auth.json"
+    }
+}
+
+test "config round-trip with feeds and platform_configs" {
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("capillary-cfg")?
+        defer tmp.close_quiet()
+
+        let dir = std.path.join(tmp.path(), "cfg")
+        let file = std.path.join(dir, "config.json")
+        let missing = load_config_from(file)?
+        assert missing == default_config()
+
+        let expected = capillary_core.AppConfig {
+            channels: ["twitch:capillary", "kick:xqc"],
+            kitty_mode: .Direct,
+            emote_scale: 3,
+            twitch_client_id: "abc123",
+            max_scrollback: 2500,
+            feeds: [
+                capillary_core.FeedConfig { name: "main", sources: ["twitch:a", "youtube:AbC123"] },
+            ],
+            platform_configs: [
+                capillary_core.PlatformConfig { platform: .YouTube, enabled: true, api_key: "ytk" },
+                capillary_core.PlatformConfig { platform: .X, enabled: true, endpoint: "https://chat.example" },
+            ],
+        }
+        save_config_to(dir, file, expected)?
+        let loaded = load_config_from(file)?
+        assert loaded == expected
+    }
+}
+
+test "auth store v2 round-trip and legacy single-Twitch fallback" {
+    let store = capillary_core.AuthStore.new()
+    store.set(capillary_core.AuthCredentials {
+        platform: .Twitch,
+        login: "alice",
+        user_id: "1",
+        access_token: "tw-tok",
+        scopes: ["chat:read"],
+    })
+    store.set(capillary_core.AuthCredentials {
+        platform: .Kick,
+        login: "bob",
+        user_id: "2",
+        access_token: "kc-tok",
+        scopes: [],
+        refresh_token: "kc-ref",
+    })
+    let encoded = encode_auth_store_json(store)
+    let decoded = decode_auth_store_json(encoded)?
+    assert decoded.accounts.len() == 2
+    let .Some(tw_c) = decoded.get(.Twitch) else {
+        assert false
+        return
+    }
+    let .Some(kc_c) = decoded.get(.Kick) else {
+        assert false
+        return
+    }
+    assert tw_c.access_token == "tw-tok"
+    assert kc_c.refresh_token == "kc-ref"
+
+    // Legacy single-Twitch JSON
+    let legacy = "{\"login\":\"carol\",\"user_id\":\"99\",\"access_token\":\"legacy-tok\",\"scopes\":[\"chat:edit\"]}"
+    let legacy_store = decode_auth_store_json(legacy)?
+    assert legacy_store.accounts.len() == 1
+    let .Some(leg_c) = legacy_store.get(.Twitch) else {
+        assert false
+        return
+    }
+    assert leg_c.login == "carol"
+}
+
+test "CAPILLARY env overrides read and apply cleanly" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CAPILLARY_TWITCH_TOKEN", "tw123")
+        std.sys.Env.Test.set("CAPILLARY_TWITCH_USER", "bob")
+        std.sys.Env.Test.set("CAPILLARY_TWITCH_CLIENT_ID", "cid999")
+        std.sys.Env.Test.set("CAPILLARY_KICK_TOKEN", "kc123")
+        std.sys.Env.Test.set("CAPILLARY_YOUTUBE_TOKEN", "yt123")
+        std.sys.Env.Test.set("CAPILLARY_YOUTUBE_API_KEY", "ytkey")
+        std.sys.Env.Test.set("CAPILLARY_X_TOKEN", "x123")
+        std.sys.Env.Test.set("CAPILLARY_X_CHAT_ENDPOINT", "https://x.chat")
+        std.sys.Env.Test.set("CAPILLARY_CHANNELS", " #Alpha , kick:Beta ")
+        std.sys.Env.Test.set("CAPILLARY_FEEDS", "combo=twitch:a+yt:VideoId")
+
+        let ov = read_env_overrides()
+        assert ov.twitch_token == .Some("tw123")
+        assert ov.kick_token == .Some("kc123")
+        assert ov.youtube_token == .Some("yt123")
+        assert ov.youtube_api_key == .Some("ytkey")
+        assert ov.x_token == .Some("x123")
+        assert ov.x_chat_endpoint == .Some("https://x.chat")
+        assert ov.channels == .Some(["twitch:alpha", "kick:beta"])
+
+        let merged = apply_env_overrides(default_config(), ov)
+        assert merged.twitch_client_id == "cid999"
+        assert merged.feeds.len() == 1
+        assert merged.feeds[0].name == "combo"
+        assert merged.platform_configs.len() == 2
+    }
+}
+
+test "generate WAV chimes and mention log round-trip with platform" {
+    let mwav = generate_mention_wav()
+    let lwav = generate_live_wav()
+    assert mwav.len() > 44 && lwav.len() > 44
+
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("capillary-plat")?
+        defer tmp.close_quiet()
+        let mp = ensure_mention_wav_cached_in(tmp.path())?
+        let lp = ensure_live_wav_cached_in(tmp.path())?
+        assert std.sys.Fs.exists(mp)? && std.sys.Fs.exists(lp)?
+
+        append_mention_log_in(tmp.path(), MentionLogEntry {
+            timestamp_ms: 1000,
+            platform: .Kick,
+            channel: "xqc",
+            author: "Alice",
+            text: "@you hi",
+        })
+        let items = read_mention_log_from(std.path.join(tmp.path(), "mentions_log.jsonl"))
+        assert items.len() == 1
+        assert items[0].platform == .Kick
+        assert items[0].channel == "xqc"
+    }
+}

@@ -1,0 +1,505 @@
+namespace capillary_core
+
+/// Processes a line of user input (slash command or chat message) and returns worker commands.
+pub fn AppState.submit_input(mut s: AppState, text: str) -> Vec<EngineCmd> {
+    s.submit_input_at(text, 0)
+}
+
+/// Processes user input at `now_ms`, routing outbound sends through `validate_send` and `send_target`.
+pub fn AppState.submit_input_at(mut s: AppState, text: str, now_ms: u64) -> Vec<EngineCmd> {
+    let cmds: Vec<EngineCmd> = []
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return cmds
+    }
+    if trimmed.starts_with("/me ") {
+        let action_body = trimmed[4..trimmed.len()].trim()
+        if !action_body.is_empty() {
+            send_to_targets(mut s, action_body, trimmed, true, now_ms, .None, mut cmds)
+        }
+        return cmds
+    }
+    if trimmed.byte(0) == '/' {
+        handle_slash_command(mut s, trimmed, now_ms, mut cmds)
+        return cmds
+    }
+    send_to_targets(mut s, trimmed, trimmed, false, now_ms, .None, mut cmds)
+    cmds
+}
+
+priv fn active_settings_key(s: AppState) -> Option<str> {
+    let .Some(feed) = s.active_feed() else { return .None }
+    if !feed.is_merged() {
+        if feed.primary_source() is .Some(src) {
+            return .Some(src.key())
+        }
+    }
+    .Some(feed.name.clone())
+}
+
+priv fn handle_slash_command(mut s: AppState, trimmed: str, now_ms: u64, mut cmds: Vec<EngineCmd>) {
+    match parse_slash_command(trimmed) {
+        .Join(src) => {
+            s.open_feed(src)
+            cmds.push(.JoinChannel { source: src })
+        }
+        .Part(opt_src) => {
+            if opt_src is .Some(src) {
+                if find_single_feed_idx(s.feeds, src) is .Some(idx) {
+                    let orphaned = s.close_feed(idx)
+                    for i in 0..orphaned.len() {
+                        cmds.push(.PartChannel { source: orphaned[i].clone() })
+                    }
+                } else {
+                    push_active_notice(mut s, "no matching feed to part")
+                }
+            } else if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+                let orphaned = s.close_feed(s.active_idx)
+                for i in 0..orphaned.len() {
+                    cmds.push(.PartChannel { source: orphaned[i].clone() })
+                }
+            } else {
+                push_active_notice(mut s, "no active feed to part")
+            }
+        }
+        .Merge { name, sources } => {
+            let _ = s.open_merged_feed(name, sources)
+            for i in 0..sources.len() {
+                cmds.push(.JoinChannel { source: sources[i].clone() })
+            }
+            push_active_notice(mut s, "merged feed '$name' opened (${sources.len()} sources)")
+        }
+        .AddSource(src) => {
+            if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+                if s.add_source_to_feed(s.active_idx, src) {
+                    cmds.push(.JoinChannel { source: src.clone() })
+                    push_active_notice(mut s, "added source ${src.short_label()}")
+                } else {
+                    push_active_notice(mut s, "source ${src.short_label()} already in feed")
+                }
+            }
+        }
+        .RemoveSource(src) => {
+            if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+                if s.remove_source_from_feed(s.active_idx, src) {
+                    if s.source_ref_count(src) == 0 {
+                        let _ = s.source_states.remove(src.key())
+                        cmds.push(.PartChannel { source: src.clone() })
+                    }
+                    push_active_notice(mut s, "removed source ${src.short_label()}")
+                } else {
+                    push_active_notice(mut s, "source ${src.short_label()} not in feed")
+                }
+            }
+        }
+        .SetTarget(raw) => {
+            let low = ascii_lower_str(raw.trim())
+            if low == "all" {
+                let _ = s.set_send_target(.AllWritable)
+                push_active_notice(mut s, "send target: all writable sources")
+            } else if low == "cycle" {
+                if s.cycle_send_target() is .Some(t) {
+                    let lbl = match t {
+                        .AllWritable => "all writable"
+                        .Single(cid) => cid.short_label()
+                    }
+                    push_active_notice(mut s, "send target: $lbl")
+                }
+            } else if parse_channel_id(raw) is .Some(cid) {
+                if s.set_send_target(.Single(cid.clone())) {
+                    push_active_notice(mut s, "send target: ${cid.short_label()}")
+                } else {
+                    push_active_notice(mut s, "source ${cid.short_label()} is not in the active feed")
+                }
+            } else {
+                push_active_notice(mut s, "invalid target: $raw")
+            }
+        }
+        .ListSources => {
+            let .Some(feed) = s.active_feed() else {
+                push_active_notice(mut s, "no active feed")
+                return
+            }
+            let summary = ""
+            for i in 0..feed.sources.len() {
+                if i > 0 { summary = "$summary, " }
+                summary = "$summary${feed.sources[i].key()}"
+            }
+            push_active_notice(mut s, "sources: $summary")
+        }
+        .ShowCaps(opt_p) => {
+            match opt_p {
+                .Some(p) => {
+                    let caps = s.effective_caps_for(p)
+                    let fnames = capillary_caps.source_feature_names(caps.features)
+                    let enames = capillary_caps.emote_cap_names(caps.emotes.flags)
+                    push_active_notice(
+                        mut s,
+                        "${p.display_name()} caps: max=${caps.limits.max_chars} features=${std.text.join(fnames, ",")} emotes=${std.text.join(enames, ",")}",
+                    )
+                }
+                .None => {
+                    let fc = s.active_feed_caps()
+                    push_active_notice(
+                        mut s,
+                        "feed caps: writable=${fc.writable_count} max_send_chars=${fc.max_send_chars}",
+                    )
+                }
+            }
+        }
+        .Tab(n) => {
+            if n == 0 || !s.switch_feed(n - 1) {
+                push_active_notice(mut s, "tab $n out of range")
+            }
+        }
+        .Login(platform) => {
+            let client_id = find_client_id(s.config, platform)
+            cmds.push(.StartDeviceLogin { platform, client_id })
+        }
+        .Auth { platform, token } => {
+            cmds.push(.LoginWithToken { platform, token })
+        }
+        .Logout(platform) => {
+            cmds.push(.Logout { platform })
+        }
+        .Clear => {
+            if !s.feeds.is_empty() && s.active_idx < s.feeds.len() {
+                let idx = s.active_idx
+                s.feeds[idx].messages.clear()
+                s.feeds[idx].scroll_offset = 0
+                s.feeds[idx].auto_scroll = true
+            }
+        }
+        .Demo => {
+            populate_demo(mut s)
+        }
+        .Kitty(mode) => {
+            s.config.kitty_mode = mode
+            push_active_notice(mut s, "kitty mode updated")
+        }
+        .Sound(mode) => {
+            if mode == "on" {
+                s.config.mention_sound = true
+                push_active_notice(mut s, "mention sound enabled")
+            } else if mode == "off" {
+                s.config.mention_sound = false
+                push_active_notice(mut s, "mention sound disabled")
+            } else {
+                cmds.push(.PlayMentionSound)
+                push_active_notice(mut s, "playing test mention chime")
+            }
+        }
+        .ReplySelect(user_opt) => {
+            if !s.set_reply_for_user(user_opt) {
+                let who = match user_opt {
+                    .Some(u) => " from @$u"
+                    .None => ""
+                }
+                push_active_notice(mut s, "no recent message$who to reply to")
+            }
+        }
+        .ReplySend { user, text: reply_body } => {
+            if s.set_reply_for_user(.Some(user.clone())) {
+                send_to_targets(mut s, reply_body, reply_body, false, now_ms, .Some(true), mut cmds)
+            } else {
+                push_active_notice(mut s, "no recent message from @$user to reply to")
+            }
+        }
+        .CancelReply => { s.clear_reply_target() }
+        .Split { source, direction } => {
+            s.open_feed(source)
+            cmds.push(.JoinChannel { source })
+            push_active_notice(mut s, "split ($direction) opened as feed")
+        }
+        .HighlightAdd(word) => {
+            let low = ascii_lower_str(word.trim())
+            if low.is_empty() {
+                push_active_notice(mut s, "usage: /highlight <word>")
+            } else {
+                let exists = false
+                for i in 0..s.config.highlight_words.len() {
+                    if ascii_lower_str(s.config.highlight_words[i]) == low { exists = true }
+                }
+                if !exists { s.config.highlight_words.push(word.trim()) }
+                push_active_notice(mut s, "highlight added: ${word.trim()}")
+            }
+        }
+        .HighlightRemove(word) => {
+            let low = ascii_lower_str(word.trim())
+            let kept: Vec<str> = []
+            let removed = false
+            for i in 0..s.config.highlight_words.len() {
+                if ascii_lower_str(s.config.highlight_words[i]) == low {
+                    removed = true
+                } else {
+                    kept.push(s.config.highlight_words[i].clone())
+                }
+            }
+            s.config.highlight_words = kept
+            let msg = if removed { "highlight removed: ${word.trim()}" } else { "highlight not found: ${word.trim()}" }
+            push_active_notice(mut s, msg)
+        }
+        .HighlightList => {
+            if s.config.highlight_words.is_empty() {
+                push_active_notice(mut s, "highlights: (none)")
+            } else {
+                push_active_notice(mut s, "highlights: ${std.text.join(s.config.highlight_words, ", ")}")
+            }
+        }
+        .IgnoreAdd(user) => {
+            let norm = ascii_lower_str(user.trim())
+            if !norm.is_empty() {
+                let exists = false
+                for i in 0..s.config.ignored_users.len() {
+                    if ascii_lower_str(s.config.ignored_users[i]) == norm { exists = true }
+                }
+                if !exists { s.config.ignored_users.push(norm.clone()) }
+                push_active_notice(mut s, "ignored user: @$norm")
+            }
+        }
+        .IgnoreRemove(user) => {
+            let norm = ascii_lower_str(user.trim())
+            let kept: Vec<str> = []
+            let removed = false
+            for i in 0..s.config.ignored_users.len() {
+                if ascii_lower_str(s.config.ignored_users[i]) == norm {
+                    removed = true
+                } else {
+                    kept.push(s.config.ignored_users[i].clone())
+                }
+            }
+            s.config.ignored_users = kept
+            let msg = if removed { "unignored user: @$norm" } else { "user not ignored: @$norm" }
+            push_active_notice(mut s, msg)
+        }
+        .IgnoreList => {
+            if s.config.ignored_users.is_empty() {
+                push_active_notice(mut s, "ignored users: (none)")
+            } else {
+                push_active_notice(mut s, "ignored users: ${std.text.join(s.config.ignored_users, ", ")}")
+            }
+        }
+        .Timeout { user, duration_s, reason } => {
+            handle_mod_ban(mut s, user, .Some(duration_s), reason, mut cmds)
+        }
+        .Ban { user, reason } => {
+            handle_mod_ban(mut s, user, .None, reason, mut cmds)
+        }
+        .Unban(user) => {
+            let .Some(src) = resolve_mod_source(s) else { return }
+            let caps = s.source_caps_for(src.platform)
+            if !caps.moderation.has(capillary_caps.MOD_UNBAN) {
+                push_active_notice(mut s, "${src.platform.display_name()} does not support unban")
+                return
+            }
+            let room_id = room_id_for(s, src)
+            if room_id.is_empty() {
+                push_active_notice(mut s, "room-id not ready yet for ${src.short_label()}")
+                return
+            }
+            cmds.push(.ModUnban { source: src, room_id, target_login: user })
+        }
+        .DeleteMsg(id_opt) => {
+            let .Some(src) = resolve_mod_source(s) else { return }
+            let caps = s.source_caps_for(src.platform)
+            if !caps.can_delete() {
+                push_active_notice(mut s, "${src.platform.display_name()} does not support message deletion")
+                return
+            }
+            let msg_id = match id_opt {
+                .Some(id) => id
+                .None => match s.active_feed() {
+                    .Some(f) => match f.reply_target {
+                        .Some(rt) => rt.parent_msg_id.clone()
+                        .None => ""
+                    }
+                    .None => ""
+                }
+            }
+            if msg_id.is_empty() {
+                push_active_notice(mut s, "usage: /delete <msg-id>")
+                return
+            }
+            let room_id = room_id_for(s, src)
+            if room_id.is_empty() {
+                push_active_notice(mut s, "room-id not ready yet for ${src.short_label()}")
+                return
+            }
+            cmds.push(.ModDeleteMsg { source: src, room_id, msg_id })
+        }
+        .Clock { scope_global, value, toggle } => {
+            if scope_global {
+                let nv = value ?? !s.config.show_clock
+                s.config.show_clock = nv
+                push_active_notice(mut s, "global clock: ${if nv { "on" } else { "off" }}")
+            } else if active_settings_key(s) is .Some(key) {
+                let nv_opt: Option<bool> = if toggle { .Some(!effective_show_clock(s.config, key)) } else { value }
+                set_channel_show_clock(mut s.config, key, nv_opt)
+            }
+        }
+        .HideInput { scope_global, value, toggle } => {
+            if scope_global {
+                let nv = value ?? !s.config.hide_input
+                s.config.hide_input = nv
+                push_active_notice(mut s, "global hide input: ${if nv { "on" } else { "off" }}")
+            } else if active_settings_key(s) is .Some(key) {
+                let nv_opt: Option<bool> = if toggle { .Some(!effective_hide_input(s.config, key)) } else { value }
+                set_channel_hide_input(mut s.config, key, nv_opt)
+            }
+        }
+        .ChannelSound { kind, value } => {
+            if active_settings_key(s) is .Some(key) {
+                if kind == "mention" {
+                    set_channel_mention_sound(mut s.config, key, value)
+                } else {
+                    set_channel_live_sound(mut s.config, key, value)
+                }
+            }
+        }
+        .MoveTab(move_left) => { let _ = s.move_feed(move_left) }
+        .SortTabs => {
+            s.sort_feeds()
+            push_active_notice(mut s, "feeds sorted (live first, then A-Z)")
+        }
+        .Details | .Settings | .Search(_) | .Watch(_) | .OpenLink | .UserCard(_) | .EmotePicker(_) | .Mentions => {}
+        .Help => {
+            push_active_notice(
+                mut s,
+                "commands: /join <src>, /merge <name> <src...>, /add <src>, /remove <src>, /target <all|src|cycle>, /sources, /caps [platform], /part, /r, /search, /timeout, /ban, /unban, /delete, /login [platform], /auth [platform] <tok>, /logout [platform], /demo, /help, /quit",
+            )
+        }
+        .Quit => { cmds.push(.Shutdown) }
+        .Unknown(msg) => { push_active_notice(mut s, "unknown command: $msg") }
+    }
+}
+
+priv fn find_client_id(cfg: AppConfig, platform: capillary_caps.Platform) -> str {
+    for i in 0..cfg.platform_configs.len() {
+        if cfg.platform_configs[i].platform == platform && !cfg.platform_configs[i].client_id.is_empty() {
+            return cfg.platform_configs[i].client_id.clone()
+        }
+    }
+    if platform == .Twitch {
+        return cfg.twitch_client_id.clone()
+    }
+    ""
+}
+
+priv fn resolve_mod_source(s: AppState) -> Option<ChannelId> {
+    let .Some(feed) = s.active_feed() else { return .None }
+    match feed.send_target {
+        .Single(cid) => .Some(cid.clone())
+        .AllWritable => feed.primary_source()
+    }
+}
+
+priv fn room_id_for(s: AppState, source: ChannelId) -> str {
+    match s.source_state(source) {
+        .Some(st) => match st.room_id {
+            .Some(rid) => rid.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn handle_mod_ban(
+    mut s: AppState,
+    user: str,
+    duration_s: Option<u64>,
+    reason: str,
+    mut cmds: Vec<EngineCmd>,
+) {
+    let .Some(src) = resolve_mod_source(s) else { return }
+    let caps = s.source_caps_for(src.platform)
+    let need_bit = if duration_s.is_some() { capillary_caps.MOD_TIMEOUT } else { capillary_caps.MOD_BAN }
+    if !caps.moderation.has(need_bit) {
+        push_active_notice(mut s, "${src.platform.display_name()} does not support this moderation action")
+        return
+    }
+    let room_id = room_id_for(s, src)
+    if room_id.is_empty() {
+        push_active_notice(mut s, "room-id not ready yet for ${src.short_label()}")
+        return
+    }
+    cmds.push(.ModBan { source: src, room_id, target_login: user.clone(), duration_s, reason: reason.clone() })
+}
+
+priv fn send_to_targets(
+    mut s: AppState,
+    body: str,
+    raw_wire_text: str,
+    is_action: bool,
+    now_ms: u64,
+    force_reply: Option<bool>,
+    mut cmds: Vec<EngineCmd>,
+) {
+    if s.feeds.is_empty() || s.active_idx >= s.feeds.len() {
+        s.system_log.push("no active feed; use /join [platform:]channel")
+        return
+    }
+    let idx = s.active_idx
+    let reply_opt = s.feeds[idx].reply_target.clone()
+    let use_reply = match force_reply {
+        .Some(v) => v
+        .None => reply_opt.is_some() && !is_action
+    }
+    if use_reply {
+        s.feeds[idx].reply_target = .None
+    }
+
+    let targets: Vec<ChannelId> = if use_reply && reply_opt is .Some(rt) {
+        [rt.source.clone()]
+    } else {
+        match s.feeds[idx].send_target {
+            .Single(cid) => [cid.clone()]
+            .AllWritable => s.feeds[idx].sources.clone()
+        }
+    }
+
+    let char_count = utf8_char_count(body)
+    for ti in 0..targets.len() {
+        let src = targets[ti].clone()
+        let caps = s.source_caps_for(src.platform)
+        let authed = s.is_platform_authenticated(src.platform)
+        let check = capillary_caps.validate_send(caps, authed, char_count)
+        match check {
+            .Allowed => {
+                if is_action {
+                    if !caps.has(capillary_caps.CAP_ACTION_ME) {
+                        push_active_notice(mut s, "${src.platform.display_name()} does not support /me actions")
+                        continue
+                    }
+                    cmds.push(.SendMessage { source: src.clone(), text: raw_wire_text.clone() })
+                    echo_local_message(mut s, idx, src, body, .Action, now_ms, .None, mut cmds)
+                } else if use_reply && reply_opt is .Some(rt) {
+                    if caps.can_reply() {
+                        cmds.push(.SendReply {
+                            source: src.clone(),
+                            parent_msg_id: rt.parent_msg_id.clone(),
+                            text: body.clone(),
+                        })
+                        echo_local_message(mut s, idx, src, body, .Chat, now_ms, .Some(rt.clone()), mut cmds)
+                    } else {
+                        let fallback_text = "@${rt.parent_user_login} $body"
+                        cmds.push(.SendMessage { source: src.clone(), text: fallback_text.clone() })
+                        echo_local_message(mut s, idx, src, fallback_text, .Chat, now_ms, .None, mut cmds)
+                    }
+                } else {
+                    cmds.push(.SendMessage { source: src.clone(), text: body.clone() })
+                    echo_local_message(mut s, idx, src, body, .Chat, now_ms, .None, mut cmds)
+                }
+            }
+            .ReadOnlySource { platform, reason } => {
+                push_active_notice(mut s, "cannot send to ${platform.display_name()}: $reason")
+            }
+            .NotAuthenticated { platform } => {
+                push_active_notice(mut s, "not authenticated on ${platform.display_name()}; use /login ${platform.key()}")
+            }
+            .MessageTooLong { platform, actual_chars, max_chars } => {
+                push_active_notice(mut s, "message too long for ${platform.display_name()}: $actual_chars/$max_chars chars")
+            }
+            .EmptyMessage => {}
+        }
+    }
+}

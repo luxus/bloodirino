@@ -1,0 +1,589 @@
+namespace capillary_platform
+
+/// Maximum size accepted when loading `config.json` (256 KiB).
+pub const MAX_CONFIG_BYTES: u64 = 262144
+
+/// Maximum size accepted when loading `auth.json` (64 KiB).
+pub const MAX_AUTH_BYTES: u64 = 65536
+
+/// Errors produced when reading, writing, or parsing persisted state.
+@derive(Eq, Show)
+pub enum StorageError {
+    Io(str)
+    Parse(str)
+    TooLarge
+}
+
+/// Environment variable overrides applied on top of persisted configuration and auth.
+@derive(Eq, Show)
+pub struct EnvOverrides {
+    pub twitch_token: Option<str>
+    pub twitch_user: Option<str>
+    pub twitch_client_id: Option<str>
+    pub kick_token: Option<str>
+    pub youtube_token: Option<str>
+    pub youtube_api_key: Option<str>
+    pub x_token: Option<str>
+    pub x_chat_endpoint: Option<str>
+    pub channels: Option<Vec<str>>
+    pub feeds: Option<Vec<capillary_core.FeedConfig>>
+}
+
+priv fn kitty_mode_to_str(mode: capillary_core.KittyMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Direct => "direct"
+        .Unicode => "unicode"
+        .Off => "off"
+    }
+}
+
+priv fn parse_kitty_mode(s: str) -> capillary_core.KittyMode fails { StorageError } {
+    let low: str = capillary_core.ascii_lower_str(s.trim())
+    if low == "auto" { return .Auto }
+    if low == "direct" { return .Direct }
+    if low == "unicode" { return .Unicode }
+    if low == "off" { return .Off }
+    fail .Parse("invalid kitty_mode")
+}
+
+pub fn parse_str_array(arr: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `AppConfig` as JSON text.
+pub fn encode_config_json(cfg: capillary_core.AppConfig) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("channels")
+    w.begin_array()
+    for ch in cfg.channels { w.str(ch) }
+    w.end_array()
+    w.field_str("kitty_mode", kitty_mode_to_str(cfg.kitty_mode))
+    w.field_u64("emote_scale", cfg.emote_scale.to_u64())
+    w.field_str("twitch_client_id", cfg.twitch_client_id)
+    w.field_u64("max_scrollback", cfg.max_scrollback)
+    w.field_bool("mention_sound", cfg.mention_sound)
+    w.field_bool("live_sound", cfg.live_sound)
+    w.field_str("startup_layout", cfg.startup_layout)
+    w.key("startup_windows")
+    w.begin_array()
+    for i in 0..cfg.startup_windows.len() {
+        let win = cfg.startup_windows[i]
+        w.begin_object()
+        w.field_str("layout", win.layout)
+        w.key("channels")
+        w.begin_array()
+        for ch in win.channels { w.str(ch) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("highlight_words")
+    w.begin_array()
+    for hw in cfg.highlight_words { w.str(hw) }
+    w.end_array()
+    w.key("ignored_users")
+    w.begin_array()
+    for iu in cfg.ignored_users { w.str(iu) }
+    w.end_array()
+    w.field_str("stream_player", cfg.stream_player)
+    w.field_bool("show_clock", cfg.show_clock)
+    w.field_bool("hide_input", cfg.hide_input)
+    w.field_u64("recent_messages_limit", cfg.recent_messages_limit)
+    w.key("channel_settings")
+    w.begin_array()
+    for i in 0..cfg.channel_settings.len() {
+        let cs = cfg.channel_settings[i]
+        w.begin_object()
+        w.field_str("channel", cs.channel)
+        if cs.mention_sound is .Some(ms) { w.field_bool("mention_sound", ms) }
+        if cs.live_sound is .Some(ls) { w.field_bool("live_sound", ls) }
+        if cs.show_clock is .Some(sc) { w.field_bool("show_clock", sc) }
+        if cs.hide_input is .Some(hi) { w.field_bool("hide_input", hi) }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("feeds")
+    w.begin_array()
+    for i in 0..cfg.feeds.len() {
+        let fc = cfg.feeds[i]
+        w.begin_object()
+        w.field_str("name", fc.name)
+        w.key("sources")
+        w.begin_array()
+        for s in fc.sources { w.str(s) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("platform_configs")
+    w.begin_array()
+    for i in 0..cfg.platform_configs.len() {
+        let pc = cfg.platform_configs[i]
+        w.begin_object()
+        w.field_str("platform", pc.platform.key())
+        w.field_bool("enabled", pc.enabled)
+        if !pc.client_id.is_empty() { w.field_str("client_id", pc.client_id) }
+        if !pc.api_key.is_empty() { w.field_str("api_key", pc.api_key) }
+        if !pc.endpoint.is_empty() { w.field_str("endpoint", pc.endpoint) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `AppConfig` from JSON text, filling omitted optional fields from `default_config()`.
+pub fn decode_config_json(text: str) -> capillary_core.AppConfig fails { StorageError } {
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail .Parse("invalid config JSON"),
+    }
+    if !v.is_object() {
+        fail .Parse("config JSON must be an object")
+    }
+    let def = default_config()
+    let channels: Vec<str> = match v.get_view("channels") {
+        .Some(cv) => {
+            if !cv.is_array() { fail .Parse("channels must be an array") }
+            parse_str_array(cv)
+        }
+        .None => def.channels
+    }
+    let kitty_mode: capillary_core.KittyMode = match v.get_view("kitty_mode") {
+        .Some(kv) => {
+            let .Some(s) = kv.as_str() else { fail .Parse("kitty_mode must be a string") }
+            parse_kitty_mode(s)?
+        }
+        .None => def.kitty_mode
+    }
+    let emote_scale: u8 = match v.get_view("emote_scale") {
+        .Some(ev) => {
+            let .Some(n) = ev.as_u64() else { fail .Parse("emote_scale must be an integer") }
+            if n < 1 || n > 4 { fail .Parse("emote_scale must be between 1 and 4") }
+            n.to_u8()
+        }
+        .None => def.emote_scale
+    }
+    let twitch_client_id: str = match v.get_view("twitch_client_id") {
+        .Some(cv) => cv.as_str() ?? fail .Parse("twitch_client_id must be a string")
+        .None => def.twitch_client_id
+    }
+    let max_scrollback: u64 = match v.get_view("max_scrollback") {
+        .Some(mv) => {
+            let .Some(n) = mv.as_u64() else { fail .Parse("max_scrollback must be an integer") }
+            if n == 0 { fail .Parse("max_scrollback must be positive") }
+            n
+        }
+        .None => def.max_scrollback
+    }
+    let mention_sound: bool = match v.get_view("mention_sound") {
+        .Some(sv) => sv.as_bool() ?? fail .Parse("mention_sound must be a boolean")
+        .None => def.mention_sound
+    }
+    let live_sound: bool = match v.get_view("live_sound") {
+        .Some(sv) => sv.as_bool() ?? fail .Parse("live_sound must be a boolean")
+        .None => def.live_sound
+    }
+    let startup_layout: str = match v.get_view("startup_layout") {
+        .Some(lv) => lv.as_str() ?? def.startup_layout
+        .None => def.startup_layout
+    }
+    let startup_windows: Vec<capillary_core.StartupWindow> = []
+    if v.get_view("startup_windows") is .Some(wv) && wv.is_array() {
+        for i in 0..wv.len() {
+            let .Some(item) = wv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let layout = match item.get_view("layout") {
+                .Some(lv) => lv.as_str() ?? "tabs"
+                .None => "tabs"
+            }
+            let wchans: Vec<str> = match item.get_view("channels") {
+                .Some(cv) if cv.is_array() => parse_str_array(cv)
+                _ => []
+            }
+            if !wchans.is_empty() {
+                startup_windows.push(capillary_core.StartupWindow { layout, channels: wchans })
+            }
+        }
+    }
+    let highlight_words: Vec<str> = match v.get_view("highlight_words") {
+        .Some(hv) if hv.is_array() => parse_str_array(hv)
+        _ => []
+    }
+    let ignored_users: Vec<str> = match v.get_view("ignored_users") {
+        .Some(iv) if iv.is_array() => parse_str_array(iv)
+        _ => []
+    }
+    let stream_player: str = match v.get_view("stream_player") {
+        .Some(spv) => spv.as_str() ?? ""
+        .None => ""
+    }
+    let show_clock: bool = match v.get_view("show_clock") {
+        .Some(cv) => cv.as_bool() ?? def.show_clock
+        .None => def.show_clock
+    }
+    let hide_input: bool = match v.get_view("hide_input") {
+        .Some(hv) => hv.as_bool() ?? def.hide_input
+        .None => def.hide_input
+    }
+    let recent_messages_limit: u64 = match v.get_view("recent_messages_limit") {
+        .Some(rv) => rv.as_u64() ?? fail .Parse("recent_messages_limit must be an integer")
+        .None => def.recent_messages_limit
+    }
+    let channel_settings: Vec<capillary_core.ChannelSettings> = []
+    if v.get_view("channel_settings") is .Some(csv) && csv.is_array() {
+        for i in 0..csv.len() {
+            let .Some(item) = csv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let ch = match item.get_view("channel") {
+                .Some(xv) => (xv.as_str() ?? "").trim()
+                .None => ""
+            }
+            if ch.is_empty() { continue }
+            channel_settings.push(capillary_core.ChannelSettings {
+                channel: ch,
+                mention_sound: match item.get_view("mention_sound") { .Some(x) => x.as_bool(), .None => .None },
+                live_sound: match item.get_view("live_sound") { .Some(x) => x.as_bool(), .None => .None },
+                show_clock: match item.get_view("show_clock") { .Some(x) => x.as_bool(), .None => .None },
+                hide_input: match item.get_view("hide_input") { .Some(x) => x.as_bool(), .None => .None },
+            })
+        }
+    }
+    let feeds: Vec<capillary_core.FeedConfig> = []
+    if v.get_view("feeds") is .Some(fv) && fv.is_array() {
+        for i in 0..fv.len() {
+            let .Some(item) = fv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let name = match item.get_view("name") {
+                .Some(nv) => (nv.as_str() ?? "").trim()
+                .None => ""
+            }
+            let sources: Vec<str> = match item.get_view("sources") {
+                .Some(sv) if sv.is_array() => parse_str_array(sv)
+                _ => []
+            }
+            if !name.is_empty() && !sources.is_empty() {
+                feeds.push(capillary_core.FeedConfig { name, sources })
+            }
+        }
+    }
+    let platform_configs: Vec<capillary_core.PlatformConfig> = []
+    if v.get_view("platform_configs") is .Some(pv) && pv.is_array() {
+        for i in 0..pv.len() {
+            let .Some(item) = pv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let ps = match item.get_view("platform") {
+                .Some(x) => x.as_str() ?? ""
+                .None => ""
+            }
+            let .Some(platform) = capillary_caps.parse_platform(ps) else { continue }
+            platform_configs.push(capillary_core.PlatformConfig {
+                platform,
+                enabled: match item.get_view("enabled") { .Some(x) => x.as_bool() ?? true, .None => true },
+                client_id: match item.get_view("client_id") { .Some(x) => x.as_str() ?? "", .None => "" },
+                api_key: match item.get_view("api_key") { .Some(x) => x.as_str() ?? "", .None => "" },
+                endpoint: match item.get_view("endpoint") { .Some(x) => x.as_str() ?? "", .None => "" },
+            })
+        }
+    }
+    capillary_core.AppConfig {
+        channels,
+        kitty_mode,
+        emote_scale,
+        twitch_client_id,
+        max_scrollback,
+        mention_sound,
+        live_sound,
+        startup_layout,
+        startup_windows,
+        highlight_words,
+        ignored_users,
+        stream_player,
+        show_clock,
+        hide_input,
+        channel_settings,
+        recent_messages_limit,
+        feeds,
+        platform_configs,
+    }
+}
+
+/// Loads `AppConfig` from `path`, returning `default_config()` if absent.
+pub fn load_config_from(path: str) -> capillary_core.AppConfig needs { std.sys.Fs } fails { StorageError } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed checking config file"),
+    }
+    if !exists {
+        return default_config()
+    }
+    let raw: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed reading config file"),
+    }
+    let text: str = try { raw.into_str()? } catch {
+        std.Malformed { .. } => fail .Parse("config file is not valid UTF-8"),
+    }
+    decode_config_json(text)?
+}
+
+/// Saves `AppConfig` atomically to `file_path` inside `dir_path`.
+pub fn save_config_to(dir_path: str, file_path: str, cfg: capillary_core.AppConfig) needs { std.sys.Fs } fails { StorageError } {
+    try { std.sys.Fs.make_dir_all(dir_path)? } catch {
+        std.sys.IoError { .. } => fail .Io("failed creating config dir"),
+    }
+    let encoded: str = encode_config_json(cfg)
+    let raw: Vec<u8> = std.bytes.of_str(encoded)
+    try { std.sys.Fs.write_atomic(file_path, raw.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io("failed writing config file"),
+    }
+}
+
+/// Loads `AppConfig` from the XDG config path.
+pub fn load_config() -> capillary_core.AppConfig needs { std.sys.Env, std.sys.Fs } fails { StorageError } {
+    load_config_from(config_path())?
+}
+
+/// Saves `AppConfig` to the XDG config path.
+pub fn save_config(cfg: capillary_core.AppConfig) needs { std.sys.Env, std.sys.Fs } fails { StorageError } {
+    let dir: str = config_dir()
+    save_config_to(dir, std.path.join(dir, "config.json"), cfg)?
+}
+
+priv fn parse_channels_env(raw: str) -> Vec<str> {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<str> = []
+    for p in parts {
+        if capillary_core.parse_channel_id(p) is .Some(cid) {
+            out.push(cid.key())
+        }
+    }
+    out
+}
+
+/// Parses `CAPILLARY_FEEDS` syntax: `name=src1+src2;other=src3+src4`.
+priv fn parse_feeds_env(raw: str) -> Vec<capillary_core.FeedConfig> {
+    let out: Vec<capillary_core.FeedConfig> = []
+    let specs = raw.split(";")
+    for i in 0..specs.len() {
+        let spec = specs[i].trim()
+        if spec.is_empty() { continue }
+        let .Ok(pair) = (try std.text.split_once(spec, "=")) else { continue }
+        let name = pair.before.trim()
+        if name.is_empty() { continue }
+        let sources: Vec<str> = []
+        let toks = pair.after.split("+")
+        for j in 0..toks.len() {
+            if capillary_core.parse_channel_id(toks[j]) is .Some(cid) {
+                sources.push(cid.key())
+            }
+        }
+        if !sources.is_empty() {
+            out.push(capillary_core.FeedConfig { name, sources })
+        }
+    }
+    out
+}
+
+/// Reads supported `CAPILLARY_*` environment variable overrides.
+pub fn read_env_overrides() -> EnvOverrides needs { std.sys.Env } {
+    let channels: Option<Vec<str>> = match std.sys.Env.var_non_empty("CAPILLARY_CHANNELS") {
+        .Some(raw) => {
+            let parsed = parse_channels_env(raw)
+            if parsed.is_empty() { .None } else { .Some(parsed) }
+        }
+        .None => .None
+    }
+    let feeds: Option<Vec<capillary_core.FeedConfig>> = match std.sys.Env.var_non_empty("CAPILLARY_FEEDS") {
+        .Some(raw) => {
+            let parsed = parse_feeds_env(raw)
+            if parsed.is_empty() { .None } else { .Some(parsed) }
+        }
+        .None => .None
+    }
+    EnvOverrides {
+        twitch_token: std.sys.Env.var_non_empty("CAPILLARY_TWITCH_TOKEN"),
+        twitch_user: std.sys.Env.var_non_empty("CAPILLARY_TWITCH_USER"),
+        twitch_client_id: std.sys.Env.var_non_empty("CAPILLARY_TWITCH_CLIENT_ID"),
+        kick_token: std.sys.Env.var_non_empty("CAPILLARY_KICK_TOKEN"),
+        youtube_token: std.sys.Env.var_non_empty("CAPILLARY_YOUTUBE_TOKEN"),
+        youtube_api_key: std.sys.Env.var_non_empty("CAPILLARY_YOUTUBE_API_KEY"),
+        x_token: std.sys.Env.var_non_empty("CAPILLARY_X_TOKEN"),
+        x_chat_endpoint: std.sys.Env.var_non_empty("CAPILLARY_X_CHAT_ENDPOINT"),
+        channels,
+        feeds,
+    }
+}
+
+priv fn upsert_platform_config(
+    mut list: Vec<capillary_core.PlatformConfig>,
+    platform: capillary_caps.Platform,
+    api_key: Option<str>,
+    endpoint: Option<str>,
+) {
+    for i in 0..list.len() {
+        if list[i].platform == platform {
+            if api_key is .Some(k) { list[i].api_key = k.clone() }
+            if endpoint is .Some(e) { list[i].endpoint = e.clone() }
+            return
+        }
+    }
+    list.push(capillary_core.PlatformConfig {
+        platform,
+        enabled: true,
+        api_key: match api_key { .Some(k) => k.clone(), .None => "" },
+        endpoint: match endpoint { .Some(e) => e.clone(), .None => "" },
+    })
+}
+
+/// Applies `EnvOverrides` onto `cfg`, leaving non-overridden fields unchanged.
+pub fn apply_env_overrides(cfg: capillary_core.AppConfig, ov: EnvOverrides) -> capillary_core.AppConfig {
+    let channels = match ov.channels {
+        .Some(c) => c.clone()
+        .None => cfg.channels.clone()
+    }
+    let feeds = match ov.feeds {
+        .Some(f) => f.clone()
+        .None => cfg.feeds.clone()
+    }
+    let twitch_client_id = match ov.twitch_client_id {
+        .Some(id) => id.clone()
+        .None => cfg.twitch_client_id.clone()
+    }
+    let platform_configs = cfg.platform_configs.clone()
+    if ov.youtube_api_key.is_some() {
+        upsert_platform_config(mut platform_configs, .YouTube, ov.youtube_api_key, .None)
+    }
+    if ov.x_chat_endpoint.is_some() {
+        upsert_platform_config(mut platform_configs, .X, .None, ov.x_chat_endpoint)
+    }
+    capillary_core.AppConfig {
+        channels,
+        kitty_mode: cfg.kitty_mode,
+        emote_scale: cfg.emote_scale,
+        twitch_client_id,
+        max_scrollback: cfg.max_scrollback,
+        mention_sound: cfg.mention_sound,
+        live_sound: cfg.live_sound,
+        startup_layout: cfg.startup_layout.clone(),
+        startup_windows: cfg.startup_windows.clone(),
+        highlight_words: cfg.highlight_words.clone(),
+        ignored_users: cfg.ignored_users.clone(),
+        stream_player: cfg.stream_player.clone(),
+        show_clock: cfg.show_clock,
+        hide_input: cfg.hide_input,
+        channel_settings: cfg.channel_settings.clone(),
+        recent_messages_limit: cfg.recent_messages_limit,
+        feeds,
+        platform_configs,
+    }
+}
+
+/// One persisted mention/highlight entry for the unified `/mentions` log.
+@derive(Eq, Show)
+pub struct MentionLogEntry {
+    pub timestamp_ms: u64 = 0
+    pub platform: capillary_caps.Platform = .Twitch
+    pub channel: str = ""
+    pub author: str = ""
+    pub text: str = ""
+}
+
+/// Returns the path to `mentions_log.jsonl` inside the Capillary cache directory.
+pub fn mentions_log_path() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "mentions_log.jsonl")
+}
+
+priv fn encode_mention_log_line(e: MentionLogEntry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("ts", e.timestamp_ms)
+    w.field_str("platform", e.platform.key())
+    w.field_str("channel", e.channel)
+    w.field_str("author", e.author)
+    w.field_str("text", e.text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_mention_log_line(line: str) -> Option<MentionLogEntry> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let .Ok(v) = try std.json.Value.parse(trimmed) else { return .None }
+    if !v.is_object() { return .None }
+    let ts: u64 = match v.get_view("ts") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    let platform: capillary_caps.Platform = match v.get_view("platform") {
+        .Some(x) => capillary_caps.parse_platform(x.as_str() ?? "") ?? .Twitch
+        .None => .Twitch
+    }
+    let channel: str = match v.get_view("channel") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let author: str = match v.get_view("author") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let text: str = match v.get_view("text") { .Some(x) => x.as_str() ?? "", .None => "" }
+    if channel.is_empty() && text.is_empty() { return .None }
+    .Some(MentionLogEntry { timestamp_ms: ts, platform, channel, author, text })
+}
+
+/// Reads persisted mention entries from `path` (up to the newest 200 entries).
+pub fn read_mention_log_from(path: str) -> Vec<MentionLogEntry> needs { std.sys.Fs } {
+    let out: Vec<MentionLogEntry> = []
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, 524288)) is .Ok(bytes) {
+            if (try bytes.to_str()) is .Ok(content) {
+                let lines = content.split("\n")
+                for i in 0..lines.len() {
+                    if decode_mention_log_line(lines[i]) is .Some(e) {
+                        out.push(e)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Appends one mention entry to `dir/mentions_log.jsonl`, keeping the newest 200 entries.
+pub fn append_mention_log_in(dir: str, entry: MentionLogEntry) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "mentions_log.jsonl")
+    let entries = read_mention_log_from(path)
+    entries.push(entry.clone())
+    let start: u64 = if entries.len() > 200 { entries.len() - 200 } else { 0 }
+    let payload = ""
+    for i in start..entries.len() {
+        payload = "$payload${encode_mention_log_line(entries[i])}\n"
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) {
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Reads the global unified mention log.
+pub fn read_mention_log() -> Vec<MentionLogEntry> needs { std.sys.Env, std.sys.Fs } {
+    read_mention_log_from(mentions_log_path())
+}
+
+/// Appends one entry to the global unified mention log.
+pub fn append_mention_log(entry: MentionLogEntry) needs { std.sys.Env, std.sys.Fs } {
+    append_mention_log_in(cache_dir(), entry)
+}
+
+/// Clears the global unified mention log.
+pub fn clear_mention_log() needs { std.sys.Env, std.sys.Fs } {
+    let path = mentions_log_path()
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.remove(path)) is .Err(_) {
+            return
+        }
+    }
+}

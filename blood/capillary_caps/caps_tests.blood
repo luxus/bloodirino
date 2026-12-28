@@ -1,0 +1,138 @@
+namespace capillary_caps
+
+test "CapSet basic bit operations" {
+    let empty = CapSet.empty()
+    assert empty.is_empty()
+    assert !empty.has(1u64 << 0)
+
+    let a = empty.with(1u64 << 0).with(1u64 << 2)
+    assert !a.is_empty()
+    assert a.has(1u64 << 0)
+    assert a.has_all((1u64 << 0) | (1u64 << 2))
+    assert !a.has_all((1u64 << 0) | (1u64 << 1))
+    assert a.has_any((1u64 << 1) | (1u64 << 2))
+
+    let b = CapSet.from_bits((1u64 << 2) | (1u64 << 3))
+    assert CapSet.union(a, b).bits == ((1u64 << 0) | (1u64 << 2) | (1u64 << 3))
+    assert CapSet.intersect(a, b).bits == (1u64 << 2)
+    assert a.without(1u64 << 0).bits == (1u64 << 2)
+}
+
+test "Platform metadata and parsing round-trip" {
+    let all = all_platforms()
+    assert all.len() == 4
+    for i in 0..all.len() {
+        let p = all[i]
+        assert Platform.from_u32(p.to_u32()) == .Some(p)
+        assert parse_platform(p.key()) == .Some(p)
+        assert parse_platform(p.short_tag()) == .Some(p)
+        assert !p.display_name().is_empty()
+    }
+    assert parse_platform("twitter") == .Some(.X)
+    assert parse_platform("unknown") == .None
+    assert Platform.from_u32(99) == .None
+    assert Platform.Twitch.accent_color() == Rgb { r: 145, g: 70, b: 255 }
+    assert OutputKind.RexBlock.key() == "rex_block"
+    assert OutputKind.OverlayHttp.key() == "overlay_http"
+}
+
+test "EmoteCaps platform matrix and output negotiation" {
+    let tw = EmoteCaps.for_platform(.Twitch)
+    assert tw.supports_provider(.SevenTvChannel)
+    assert tw.supports_provider(.BttvGlobal)
+    assert tw.supports_provider(.FfzChannel)
+    assert tw.supports_provider(.Twitch)
+    assert tw.supports_any_image()
+    assert tw.supports_third_party()
+
+    let kc = EmoteCaps.for_platform(.Kick)
+    assert kc.supports_provider(.Kick)
+    assert kc.supports_provider(.SevenTvGlobal)
+    assert !kc.supports_provider(.BttvGlobal)
+    assert !kc.supports_provider(.FfzGlobal)
+
+    let yt = EmoteCaps.for_platform(.YouTube)
+    assert yt.supports_provider(.YouTube)
+    assert yt.has(EMOTE_STICKERS)
+    assert !yt.supports_third_party()
+
+    let x = EmoteCaps.for_platform(.X)
+    assert x.has(EMOTE_UNICODE)
+    assert !x.supports_any_image()
+
+    let no_img_out = OutputCaps.tui(TuiOutputOptions { inline_images: false, animated: false, in_rex: false, overlay: false })
+    let neg_no_img = EmoteCaps.negotiate(tw, no_img_out)
+    assert neg_no_img.has(EMOTE_UNICODE)
+    assert !neg_no_img.supports_any_image()
+
+    let static_out = OutputCaps.tui(TuiOutputOptions { inline_images: true, animated: false, in_rex: false, overlay: false })
+    let neg_static = EmoteCaps.negotiate(tw, static_out)
+    assert neg_static.supports_provider(.SevenTvGlobal)
+    assert !neg_static.has(EMOTE_ANIMATED)
+
+    let names = emote_cap_names(x.flags)
+    assert names == ["unicode"]
+}
+
+test "SourceCaps defaults, auth masking, FeedCaps, and send validation" {
+    let tw = default_source_caps(.Twitch)
+    let kc = default_source_caps(.Kick)
+    let yt = default_source_caps(.YouTube)
+    let x = default_source_caps(.X)
+
+    assert tw.limits.max_chars == 500 && tw.limits.rate_limit_ms == 1500
+    assert kc.limits.max_chars == 500 && kc.limits.rate_limit_ms == 1000
+    assert yt.limits.max_chars == 200 && yt.limits.rate_limit_ms == 2000
+    assert x.limits.max_chars == 280 && x.limits.rate_limit_ms == 3000
+
+    let tw_anon = tw.effective_for_auth(false)
+    assert tw_anon.can_read_anon()
+    assert !tw_anon.can_send()
+    assert !tw_anon.can_reply()
+    assert !tw_anon.can_moderate()
+
+    let feed = FeedCaps.compute([tw, yt])
+    assert feed.writable_count == 2
+    assert feed.max_send_chars == 200
+    assert feed.read_emotes.supports_provider(.SevenTvGlobal)
+    assert feed.read_emotes.supports_provider(.YouTube)
+    assert !feed.send_features.has(CAP_NATIVE_REPLY)
+    assert feed.send_features.has(CAP_SEND)
+    assert feed.send_mod.has(MOD_BAN)
+    assert !feed.send_mod.has(MOD_CLEAR_CHAT)
+
+    let ro = SourceCaps {
+        platform: .X,
+        features: CapSet.from_bits(CAP_READ_ANON),
+        emotes: EmoteCaps.for_platform(.X),
+        moderation: ModCaps { flags: CapSet.empty() },
+        limits: MessageLimits { max_chars: 280, rate_limit_ms: 3000, max_lines: 1 },
+        auth_kind: .BearerOrSessionToken,
+    }
+    let mixed = FeedCaps.compute([tw, ro])
+    assert mixed.writable_count == 1
+    assert mixed.max_send_chars == 500
+
+    assert validate_send(tw, true, 0) == .EmptyMessage
+    assert validate_send(tw, false, 5) == .NotAuthenticated { platform: .Twitch }
+    assert validate_send(yt, true, 201) == .MessageTooLong { platform: .YouTube, actual_chars: 201, max_chars: 200 }
+    assert validate_send(tw, true, 42) == .Allowed
+    assert (validate_send(ro, true, 5) is .ReadOnlySource { .. })
+
+    assert !source_feature_names(tw.features).is_empty()
+    assert mod_cap_names(tw.moderation.flags).len() == 5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_caps_check(platform: Platform) -> bool {
+    let src = default_source_caps(platform)
+    let out = OutputCaps.tui(TuiOutputOptions { inline_images: true, animated: true, in_rex: false, overlay: false })
+    let neg = EmoteCaps.negotiate(src.emotes, out)
+    neg.supports_provider(.SevenTvGlobal) && src.can_send()
+}
+
+test "hot capability negotiation allocates zero heap bytes" {
+    assert hot_caps_check(.Twitch)
+    assert hot_caps_check(.Kick)
+    assert !hot_caps_check(.YouTube)
+}

@@ -1,0 +1,430 @@
+namespace capillary_core
+
+/// Inbound JSON command received over headless stdio, WebSocket, or daemon RPC.
+@derive(Eq, Show)
+pub enum ClientWireCmd {
+    Ping
+    Subscribe { feed_name: str, sources: Vec<ChannelId> }
+    Unsubscribe { source: ChannelId }
+    Send { source: ChannelId, text: str }
+    SendFeed { feed_index: u64, text: str }
+    Command { text: str }
+    GetSnapshot
+    GetCaps
+    Shutdown
+}
+
+priv fn parse_source_array(v: view std.json.Value) -> Vec<ChannelId> {
+    let out: Vec<ChannelId> = []
+    if !v.is_array() {
+        return out
+    }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                if parse_channel_id(s) is .Some(cid) {
+                    out.push(cid)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a JSON wire command line into `ClientWireCmd`.
+pub fn decode_client_cmd_json(text: str) -> Result<ClientWireCmd, str> {
+    let v = match (try std.json.Value.parse(text.trim())) {
+        .Ok(val) => val
+        .Err(_) => return .Err("invalid JSON")
+    }
+    if !v.is_object() {
+        return .Err("command must be a JSON object")
+    }
+    let kind = match v.get_view("cmd") {
+        .Some(kv) => kv.as_str() ?? ""
+        .None => match v.get_view("type") {
+            .Some(tv) => tv.as_str() ?? ""
+            .None => ""
+        }
+    }
+    let low = ascii_lower_str(kind.trim())
+    if low == "ping" {
+        return .Ok(.Ping)
+    }
+    if low == "snapshot" || low == "get_snapshot" {
+        return .Ok(.GetSnapshot)
+    }
+    if low == "caps" || low == "get_caps" {
+        return .Ok(.GetCaps)
+    }
+    if low == "shutdown" || low == "quit" {
+        return .Ok(.Shutdown)
+    }
+    if low == "subscribe" {
+        let feed_name = match v.get_view("feed") {
+            .Some(fv) => fv.as_str() ?? ""
+            .None => ""
+        }
+        let sources: Vec<ChannelId> = match v.get_view("sources") {
+            .Some(sv) => parse_source_array(sv)
+            .None => []
+        }
+        if sources.is_empty() {
+            if v.get_view("source") is .Some(sv) {
+                if sv.as_str() is .Some(s) {
+                    if parse_channel_id(s) is .Some(cid) {
+                        sources.push(cid)
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            return .Err("subscribe requires source or sources")
+        }
+        return .Ok(.Subscribe { feed_name, sources })
+    }
+    if low == "unsubscribe" {
+        let raw = match v.get_view("source") {
+            .Some(sv) => sv.as_str() ?? ""
+            .None => ""
+        }
+        let .Some(source) = parse_channel_id(raw) else {
+            return .Err("unsubscribe requires valid source")
+        }
+        return .Ok(.Unsubscribe { source })
+    }
+    if low == "send" {
+        let text_val = match v.get_view("text") {
+            .Some(tv) => tv.as_str() ?? ""
+            .None => ""
+        }
+        if v.get_view("source") is .Some(sv) {
+            if sv.as_str() is .Some(s) {
+                if parse_channel_id(s) is .Some(source) {
+                    return .Ok(.Send { source, text: text_val })
+                }
+            }
+            return .Err("invalid source")
+        }
+        let feed_index: u64 = match v.get_view("feed_index") {
+            .Some(fv) => fv.as_u64() ?? 0
+            .None => 0
+        }
+        return .Ok(.SendFeed { feed_index, text: text_val })
+    }
+    if low == "command" || low == "exec" {
+        let cmd_text = match v.get_view("text") {
+            .Some(tv) => tv.as_str() ?? ""
+            .None => ""
+        }
+        if cmd_text.is_empty() {
+            return .Err("command requires text")
+        }
+        return .Ok(.Command { text: cmd_text })
+    }
+    .Err("unknown cmd: $kind")
+}
+
+priv fn write_str_array(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
+
+priv fn write_source_caps_obj(mut w: std.json.Writer, caps: capillary_caps.SourceCaps) {
+    w.begin_object()
+    w.field_str("platform", caps.platform.key())
+    w.field_u64("max_chars", caps.limits.max_chars)
+    w.field_u64("rate_limit_ms", caps.limits.rate_limit_ms)
+    w.key("features")
+    write_str_array(mut w, capillary_caps.source_feature_names(caps.features))
+    w.key("emotes")
+    write_str_array(mut w, capillary_caps.emote_cap_names(caps.emotes.flags))
+    w.key("moderation")
+    write_str_array(mut w, capillary_caps.mod_cap_names(caps.moderation.flags))
+    w.end_object()
+}
+
+priv fn write_chat_message_obj(mut w: std.json.Writer, msg: ChatMessage) {
+    w.begin_object()
+    w.field_str("id", msg.id)
+    w.field_str("source", msg.source.key())
+    w.field_str("platform", msg.source.platform.key())
+    w.field_str("channel", msg.source.channel)
+    w.field_u64("timestamp_ms", msg.timestamp_ms)
+    w.field_str("author", msg.author)
+    w.field_str("display_name", msg.display_name)
+    w.field_str("color", format_rgb_hex(resolve_user_color(msg.color, msg.author)))
+    w.field_str("text", msg.raw_text)
+    w.field_bool("deleted", msg.deleted)
+    w.field_bool("is_mention", msg.is_mention)
+    w.field_bool("is_highlight", msg.is_highlight)
+    w.field_bool("is_action", msg.kind == .Action)
+    w.field_bool("is_historical", msg.is_historical)
+    if msg.monetary is .Some(mi) {
+        w.field_str("monetary", mi.amount_label)
+    }
+    w.end_object()
+}
+
+/// Encodes a `SourceCaps` record as JSON.
+pub fn encode_source_caps_json(caps: capillary_caps.SourceCaps) -> str {
+    let w = std.json.Writer.new()
+    write_source_caps_obj(mut w, caps)
+    w.finish()
+}
+
+/// Encodes capabilities for all registered platforms as JSON.
+pub fn encode_all_caps_json(app: AppState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "caps")
+    w.key("platforms")
+    w.begin_array()
+    let all = capillary_caps.all_platforms()
+    for i in 0..all.len() {
+        write_source_caps_obj(mut w, app.effective_caps_for(all[i]))
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `ChatMessage` as JSON.
+pub fn encode_chat_message_json(msg: ChatMessage) -> str {
+    let w = std.json.Writer.new()
+    write_chat_message_obj(mut w, msg)
+    w.finish()
+}
+
+/// Encodes a `SendValidation` result as JSON.
+pub fn encode_send_validation_json(v: capillary_caps.SendValidation) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match v {
+        .Allowed => {
+            w.field_bool("allowed", true)
+            w.field_str("status", "allowed")
+        }
+        .EmptyMessage => {
+            w.field_bool("allowed", false)
+            w.field_str("status", "empty_message")
+        }
+        .ReadOnlySource { platform, reason } => {
+            w.field_bool("allowed", false)
+            w.field_str("status", "read_only")
+            w.field_str("platform", platform.key())
+            w.field_str("reason", reason)
+        }
+        .NotAuthenticated { platform } => {
+            w.field_bool("allowed", false)
+            w.field_str("status", "not_authenticated")
+            w.field_str("platform", platform.key())
+        }
+        .MessageTooLong { platform, actual_chars, max_chars } => {
+            w.field_bool("allowed", false)
+            w.field_str("status", "message_too_long")
+            w.field_str("platform", platform.key())
+            w.field_u64("actual_chars", actual_chars)
+            w.field_u64("max_chars", max_chars)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an `EngineEvent` as a single-line JSON event envelope.
+pub fn encode_engine_event_json(ev: EngineEvent) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match ev {
+        .SourceCapsRegistered { caps } => {
+            w.field_str("type", "source_caps")
+            w.field_str("platform", caps.platform.key())
+            w.field_u64("max_chars", caps.limits.max_chars)
+        }
+        .Connected { platform, nick, authenticated } => {
+            w.field_str("type", "connected")
+            w.field_str("platform", platform.key())
+            w.field_str("nick", nick)
+            w.field_bool("authenticated", authenticated)
+        }
+        .Disconnected { platform, reason } => {
+            w.field_str("type", "disconnected")
+            w.field_str("platform", platform.key())
+            w.field_str("reason", reason)
+        }
+        .ChannelJoined { source } => {
+            w.field_str("type", "channel_joined")
+            w.field_str("source", source.key())
+        }
+        .ChannelRoomId { source, room_id } => {
+            w.field_str("type", "channel_room_id")
+            w.field_str("source", source.key())
+            w.field_str("room_id", room_id)
+        }
+        .MessageReceived(msg) => {
+            w.field_str("type", "message")
+            w.key("message")
+            write_chat_message_obj(mut w, msg)
+        }
+        .MessageDeleted { source, msg_id } => {
+            w.field_str("type", "message_deleted")
+            w.field_str("source", source.key())
+            w.field_str("msg_id", msg_id)
+        }
+        .ChatCleared { source } => {
+            w.field_str("type", "chat_cleared")
+            w.field_str("source", source.key())
+        }
+        .StreamStatusUpdated { source, status } => {
+            w.field_str("type", "stream_status")
+            w.field_str("source", source.key())
+            w.field_bool("is_live", status.is_live)
+            w.field_u64("viewer_count", status.viewer_count)
+            w.field_str("title", status.title)
+        }
+        .SystemNotice { source, text } => {
+            w.field_str("type", "notice")
+            if source is .Some(src) {
+                w.field_str("source", src.key())
+            }
+            w.field_str("text", text)
+        }
+        .AuthUpdated(st) => {
+            w.field_str("type", "auth_updated")
+            match st {
+                .Authenticated { platform, login, user_id: _ } => {
+                    w.field_str("platform", platform.key())
+                    w.field_str("status", "authenticated")
+                    w.field_str("login", login)
+                }
+                .Anonymous { platform, nick } => {
+                    w.field_str("platform", platform.key())
+                    w.field_str("status", "anonymous")
+                    w.field_str("nick", nick)
+                }
+                .DeviceCodePending { platform, user_code, verification_uri, expires_in: _ } => {
+                    w.field_str("platform", platform.key())
+                    w.field_str("status", "pending")
+                    w.field_str("user_code", user_code)
+                    w.field_str("verification_uri", verification_uri)
+                }
+                .Error { platform, message } => {
+                    w.field_str("platform", platform.key())
+                    w.field_str("status", "error")
+                    w.field_str("message", message)
+                }
+            }
+        }
+        .RecentMessagesLoaded { source, messages } => {
+            w.field_str("type", "recent_messages")
+            w.field_str("source", source.key())
+            w.field_u64("count", messages.len())
+        }
+        .GlobalEmotesLoaded { platform, emotes } => {
+            w.field_str("type", "global_emotes")
+            w.field_str("platform", platform.key())
+            w.field_u64("count", emotes.len())
+        }
+        .ChannelEmotesLoaded { source, emotes } => {
+            w.field_str("type", "channel_emotes")
+            w.field_str("source", source.key())
+            w.field_u64("count", emotes.len())
+        }
+        .GlobalBadgesLoaded { platform, badges } => {
+            w.field_str("type", "global_badges")
+            w.field_str("platform", platform.key())
+            w.field_u64("count", badges.len())
+        }
+        .ChannelBadgesLoaded { source, badges } => {
+            w.field_str("type", "channel_badges")
+            w.field_str("source", source.key())
+            w.field_u64("count", badges.len())
+        }
+        .UserStateUpdated { source, display_name: _, color: _, badges: _ } => {
+            w.field_str("type", "user_state")
+            w.field_str("source", source.key())
+        }
+        .PinnedMessageUpdated { source, pinned: _ } => {
+            w.field_str("type", "pinned_updated")
+            w.field_str("source", source.key())
+        }
+        .ChannelEventUpdated { source, event: _ } => {
+            w.field_str("type", "channel_event")
+            w.field_str("source", source.key())
+        }
+        .EmoteImageReady(dec) => {
+            w.field_str("type", "emote_ready")
+            w.field_str("id", dec.id)
+        }
+        .EmoteImageFailed { id, error } => {
+            w.field_str("type", "emote_failed")
+            w.field_str("id", id)
+            w.field_str("error", error)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a full `AppState` snapshot as JSON.
+pub fn encode_app_snapshot_json(app: AppState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "snapshot")
+    w.field_u64("active_idx", app.active_idx)
+    w.field_u64("emote_count", app.emote_count())
+    w.key("feeds")
+    w.begin_array()
+    for fi in 0..app.feeds.len() {
+        let f = app.feeds[fi]
+        w.begin_object()
+        w.field_str("name", f.name)
+        w.field_u64("unread", f.unread_count)
+        w.field_u64("mentions", f.mention_count)
+        w.field_u64("message_count", f.messages.len())
+        w.key("sources")
+        w.begin_array()
+        for si in 0..f.sources.len() {
+            w.str(f.sources[si].key())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an `OverlayFrame` as JSON.
+pub fn encode_overlay_frame_json(frame: OverlayFrame) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("feed", frame.feed_name)
+    w.field_str("output", frame.output_kind.key())
+    w.key("messages")
+    w.begin_array()
+    for i in 0..frame.messages.len() {
+        let m = frame.messages[i]
+        w.begin_object()
+        w.field_str("id", m.id)
+        w.field_str("platform", m.platform.key())
+        w.field_str("channel", m.channel)
+        w.field_str("author", m.author)
+        w.field_str("color", m.color_hex)
+        w.field_str("text", m.text)
+        w.field_u64("timestamp_ms", m.timestamp_ms)
+        w.field_bool("is_mention", m.is_mention)
+        w.field_bool("is_highlight", m.is_highlight)
+        w.field_bool("is_action", m.is_action)
+        w.field_str("monetary", m.monetary_label)
+        w.field_bool("show_emotes", m.show_emotes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

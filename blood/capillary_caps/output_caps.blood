@@ -1,0 +1,89 @@
+namespace capillary_caps
+
+/// Output surface supports inline raster images (Kitty graphics, HTML img, GPU textures).
+pub const OUT_INLINE_IMAGES: u64 = 1u64 << 0
+/// Output surface supports multi-frame animated images (GIF/WebP/APNG).
+pub const OUT_ANIMATED_IMAGES: u64 = 1u64 << 1
+/// Output surface supports native Unicode emoji glyphs.
+pub const OUT_NATIVE_EMOJI: u64 = 1u64 << 2
+/// Output surface accepts interactive keyboard/mouse input.
+pub const OUT_INTERACTIVE: u64 = 1u64 << 3
+/// Output surface supports multiple tabs/splits/panes simultaneously.
+pub const OUT_MULTI_PANE: u64 = 1u64 << 4
+/// Output surface is configured as a compact/transparent overlay.
+pub const OUT_OVERLAY_MODE: u64 = 1u64 << 5
+/// Output surface supports clickable hyperlinks (OSC 8 or HTML anchor).
+pub const OUT_HYPERLINKS: u64 = 1u64 << 6
+/// Output surface can play audio chimes for mentions/live alerts.
+pub const OUT_AUDIO_CHIMES: u64 = 1u64 << 7
+/// Output surface emits structured machine-readable IO (JSONL/WebSocket/SSE).
+pub const OUT_STRUCTURED_IO: u64 = 1u64 << 8
+/// Output surface renders moderation actions and dialogs.
+pub const OUT_MODERATION_UI: u64 = 1u64 << 9
+
+/// Capabilities advertised by a rendering or transport frontend.
+@derive(Copy, Eq, Show)
+pub struct OutputCaps {
+    pub kind: OutputKind
+    pub flags: CapSet
+}
+
+/// Returns `true` when this output advertises capability `bit`.
+pub fn OutputCaps.has(o: OutputCaps, bit: u64) -> bool {
+    o.flags.has(bit)
+}
+
+/// Display options for configuring `OutputCaps.tui`.
+@derive(Copy, Eq, Show)
+pub struct TuiOutputOptions {
+    pub inline_images: bool = false
+    pub animated: bool = false
+    pub in_rex: bool = false
+    pub overlay: bool = false
+}
+
+/// Builds capabilities for the native terminal frontend (or Rex block pane).
+pub fn OutputCaps.tui(opts: TuiOutputOptions) -> OutputCaps {
+    let bits: u64 = OUT_NATIVE_EMOJI | OUT_INTERACTIVE | OUT_MULTI_PANE | OUT_HYPERLINKS | OUT_AUDIO_CHIMES | OUT_MODERATION_UI
+    if opts.inline_images {
+        bits = bits | OUT_INLINE_IMAGES
+        if opts.animated {
+            bits = bits | OUT_ANIMATED_IMAGES
+        }
+    }
+    if opts.overlay {
+        bits = bits | OUT_OVERLAY_MODE
+    }
+    let kind: OutputKind = if opts.in_rex { .RexBlock } else { .Tui }
+    OutputCaps { kind, flags: CapSet.from_bits(bits) }
+}
+
+/// Capabilities for the browser-source HTTP/SSE overlay server.
+pub fn OutputCaps.overlay_http() -> OutputCaps {
+    let bits: u64 = OUT_INLINE_IMAGES | OUT_ANIMATED_IMAGES | OUT_NATIVE_EMOJI | OUT_OVERLAY_MODE | OUT_STRUCTURED_IO
+    OutputCaps { kind: .OverlayHttp, flags: CapSet.from_bits(bits) }
+}
+
+/// Capabilities for headless JSONL stdio daemon/piping mode.
+pub fn OutputCaps.headless_stdio() -> OutputCaps {
+    let bits: u64 = OUT_NATIVE_EMOJI | OUT_STRUCTURED_IO
+    OutputCaps { kind: .HeadlessStdio, flags: CapSet.from_bits(bits) }
+}
+
+/// Capabilities for a future WebAssembly frontend.
+pub fn OutputCaps.wasm() -> OutputCaps {
+    let bits: u64 = OUT_INLINE_IMAGES | OUT_ANIMATED_IMAGES | OUT_NATIVE_EMOJI | OUT_INTERACTIVE | OUT_MULTI_PANE | OUT_HYPERLINKS | OUT_MODERATION_UI
+    OutputCaps { kind: .Wasm, flags: CapSet.from_bits(bits) }
+}
+
+/// Capabilities for a future native desktop GUI frontend.
+pub fn OutputCaps.desktop_gui() -> OutputCaps {
+    let bits: u64 = OUT_INLINE_IMAGES | OUT_ANIMATED_IMAGES | OUT_NATIVE_EMOJI | OUT_INTERACTIVE | OUT_MULTI_PANE | OUT_HYPERLINKS | OUT_AUDIO_CHIMES | OUT_MODERATION_UI
+    OutputCaps { kind: .DesktopGui, flags: CapSet.from_bits(bits) }
+}
+
+/// Capabilities for a future iOS mobile frontend.
+pub fn OutputCaps.mobile_ios() -> OutputCaps {
+    let bits: u64 = OUT_INLINE_IMAGES | OUT_ANIMATED_IMAGES | OUT_NATIVE_EMOJI | OUT_INTERACTIVE | OUT_HYPERLINKS | OUT_AUDIO_CHIMES | OUT_MODERATION_UI
+    OutputCaps { kind: .MobileIos, flags: CapSet.from_bits(bits) }
+}

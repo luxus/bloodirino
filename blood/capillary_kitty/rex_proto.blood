@@ -1,0 +1,287 @@
+namespace capillary_kitty
+
+/// State values defined by the Program Status Protocol (OSC 7501).
+@derive(Copy, Eq, Show)
+pub enum RexStatusState {
+    Idle
+    Working
+    Done
+    Blocked
+    Error
+    Clear
+}
+
+/// Optional `kind` values for `RexStatusState.Blocked` (OSC 7501).
+@derive(Copy, Eq, Show)
+pub enum RexBlockedKind {
+    None
+    Permission
+    Question
+    Auth
+}
+
+priv fn is_disallowed_control_scalar(c: u32) -> bool {
+    c <= 0x1F || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+}
+
+/// Strips control characters (`U+0000..=U+001F`, `U+007F`, `U+0080..=U+009F`) and truncates
+/// on a valid UTF-8 boundary to at most `max_bytes` bytes.
+priv fn sanitize_single_line_utf8(s: str, max_bytes: u64) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if !is_disallowed_control_scalar(dec.c) {
+            if out.len() + dec.len > max_bytes {
+                break
+            }
+            std.text.push_char(mut out, dec.c)
+        }
+        pos += dec.len
+    }
+    out
+}
+
+priv fn contains_control_scalar(s: str) -> bool {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if is_disallowed_control_scalar(dec.c) {
+            return true
+        }
+        pos += dec.len
+    }
+    false
+}
+
+priv fn push_lower_hex(bytes: [u8], mut out: std.bytes.Bytes) {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0F).to_u64()])
+    }
+}
+
+priv fn push_b64_utf8(s: str, mut out: std.bytes.Bytes) {
+    let raw = std.bytes.of_str(s)
+    out.push_str(std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard))
+}
+
+priv fn is_valid_osc7577_app_or_arg0(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.starts_with("./") || s.starts_with("../") || s.starts_with("-") {
+        return false
+    }
+    // Either an absolute path starting with `/` or a bare command name with no `/`.
+    if !s.starts_with("/") && s.contains("/") {
+        return false
+    }
+    !contains_control_scalar(s)
+}
+
+priv fn push_osc_start(num: str, mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_byte(93)
+    out.push_str(num)
+    out.push_byte(59)
+}
+
+priv fn push_osc_st(mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_byte(92)
+}
+
+/// Encodes an OSC 7501 Program Status report targeting the root record.
+///
+/// Control characters are stripped from `title` and `msg`, and lengths are capped per spec.
+pub fn encode_osc7501(
+    state: RexStatusState,
+    kind: RexBlockedKind,
+    app: str,
+    title: Option<str>,
+    msg: Option<str>,
+    mut out: std.bytes.Bytes,
+) {
+    if state == .Clear {
+        push_osc_start("7501", mut out)
+        out.push_str("state=clear")
+        push_osc_st(mut out)
+        return
+    }
+    let state_str = match state {
+        .Idle => "idle"
+        .Working => "working"
+        .Done => "done"
+        .Blocked => "blocked"
+        .Error => "error"
+        .Clear => "clear"
+    }
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str("state=")
+    body.push_str(state_str)
+    if state == .Blocked {
+        match kind {
+            .Permission => body.push_str(":kind=permission")
+            .Question => body.push_str(":kind=question")
+            .Auth => body.push_str(":kind=auth")
+            .None => {}
+        }
+    }
+    if !app.is_empty() {
+        body.push_str(":app=")
+        let app_len = if app.len() > 32 { 32 } else { app.len() }
+        for i in 0..app_len {
+            let b = app.byte(i)
+            let ok = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57)
+                || b == 95
+                || b == 46
+                || b == 43
+                || b == 45
+            if ok {
+                body.push_byte(b)
+            }
+        }
+    }
+    if title is .Some(t) {
+        let clean = sanitize_single_line_utf8(t, 192)
+        if !clean.is_empty() {
+            body.push_str(":title=")
+            push_b64_utf8(clean, mut body)
+        }
+    }
+    if msg is .Some(m) {
+        let clean = sanitize_single_line_utf8(m, 512)
+        if !clean.is_empty() {
+            body.push_str(":msg=")
+            push_b64_utf8(clean, mut body)
+        }
+    }
+    push_osc_start("7501", mut out)
+    out.push_bytes(body.view_of())
+    push_osc_st(mut out)
+}
+
+/// Encodes an OSC 7577 Program Resume report with SHA-256 `mac = sha256(body + ":" + token)`.
+///
+/// Returns `false` (leaving `out` untouched) if any required invariant fails (zero pid/time, empty
+/// token/argv, relative `argv[0]`, relative `cwd`, or control characters).
+pub fn encode_osc7577_resume(
+    pid: u32,
+    unix_sec: u64,
+    argv: [str],
+    cwd: Option<str>,
+    token: str,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if pid == 0 || unix_sec == 0 || token.is_empty() || argv.is_empty() {
+        return false
+    }
+    if !is_valid_osc7577_app_or_arg0(argv[0]) {
+        return false
+    }
+    for i in 1..argv.len() {
+        if contains_control_scalar(argv[i]) {
+            return false
+        }
+    }
+    if cwd is .Some(c) {
+        if !c.starts_with("/") || contains_control_scalar(c) {
+            return false
+        }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str("pid=")
+    body.push_u64(pid.to_u64())
+    body.push_str(":time=")
+    body.push_u64(unix_sec)
+    body.push_str(":argv=")
+    for i in 0..argv.len() {
+        if i > 0 {
+            body.push_byte(44)
+        }
+        push_b64_utf8(argv[i], mut body)
+    }
+    if cwd is .Some(c) {
+        body.push_str(":cwd=")
+        push_b64_utf8(c, mut body)
+    }
+
+    let mac_in = std.bytes.Bytes.with_capacity(body.len() + 1 + token.len())
+    mac_in.push_bytes(body.view_of())
+    mac_in.push_byte(58)
+    mac_in.push_str(token)
+    let digest = std.crypto.sha256(mac_in.view_of())
+
+    push_osc_start("7577", mut out)
+    out.push_bytes(body.view_of())
+    out.push_str(":mac=")
+    push_lower_hex(digest, mut out)
+    push_osc_st(mut out)
+    true
+}
+
+/// Encodes an OSC 7577 `clear=1` report to withdraw any stored resume record for `pid`.
+pub fn encode_osc7577_clear(
+    pid: u32,
+    unix_sec: u64,
+    token: str,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if pid == 0 || unix_sec == 0 || token.is_empty() {
+        return false
+    }
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_str("pid=")
+    body.push_u64(pid.to_u64())
+    body.push_str(":time=")
+    body.push_u64(unix_sec)
+    body.push_str(":clear=1")
+
+    let mac_in = std.bytes.Bytes.with_capacity(body.len() + 1 + token.len())
+    mac_in.push_bytes(body.view_of())
+    mac_in.push_byte(58)
+    mac_in.push_str(token)
+    let digest = std.crypto.sha256(mac_in.view_of())
+
+    push_osc_start("7577", mut out)
+    out.push_bytes(body.view_of())
+    out.push_str(":mac=")
+    push_lower_hex(digest, mut out)
+    push_osc_st(mut out)
+    true
+}
+
+/// Appends an ASCII terminal BEL (`\x07`).
+pub fn encode_bel(mut out: std.bytes.Bytes) {
+    out.push_byte(7)
+}
+
+/// Appends a sanitized OSC 2 window/pane title sequence (`\x1b]2;<title>\x1b\\`).
+pub fn encode_osc2_title(title: str, mut out: std.bytes.Bytes) {
+    let clean = sanitize_single_line_utf8(title, 128)
+    push_osc_start("2", mut out)
+    out.push_str(clean)
+    push_osc_st(mut out)
+}
+
+/// Appends a sanitized OSC 8 clickable hyperlink sequence (`\x1b]8;;<url>\x1b\\<label>\x1b]8;;\x1b\\`).
+/// Only `http://` and `https://` URLs are emitted; invalid URLs are ignored safely.
+pub fn encode_osc8_link(url: str, label: str, mut out: std.bytes.Bytes) {
+    let clean_url = sanitize_single_line_utf8(url, 512)
+    if !clean_url.starts_with("https://") && !clean_url.starts_with("http://") {
+        return
+    }
+    let clean_label = sanitize_single_line_utf8(label, 512)
+    push_osc_start("8;", mut out)
+    out.push_str(clean_url)
+    push_osc_st(mut out)
+    out.push_str(clean_label)
+    push_osc_start("8;", mut out)
+    push_osc_st(mut out)
+}
