@@ -1,0 +1,285 @@
+namespace capillary_wasm
+
+priv fn kitty_mode_key(m: capillary_core.KittyMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Direct => "direct"
+        .Unicode => "unicode"
+        .Off => "off"
+    }
+}
+
+priv fn write_chan_obj(mut w: std.json.Writer, cid: capillary_core.ChannelId) {
+    w.begin_object()
+    w.field_str("platform", cid.platform.key())
+    w.field_u64("platform_code", cid.platform.to_u32().to_u64())
+    w.field_str("channel", cid.channel)
+    w.field_str("key", cid.key())
+    w.field_str("short_label", cid.short_label())
+    w.end_object()
+}
+
+/// Parses a slash command string and returns a JSON representation.
+pub fn encode_parse_command_json(input: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match capillary_core.parse_slash_command(input) {
+        .Join(src) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "join")
+            w.key("source")
+            write_chan_obj(mut w, src)
+        }
+        .Part(opt_src) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "part")
+            if opt_src is .Some(src) {
+                w.key("source")
+                write_chan_obj(mut w, src)
+            }
+        }
+        .Split { source, direction } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "split")
+            w.field_str("direction", direction)
+            w.key("source")
+            write_chan_obj(mut w, source)
+        }
+        .Merge { name, sources } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "merge")
+            w.field_str("name", name)
+            w.key("sources")
+            w.begin_array()
+            for i in 0..sources.len() {
+                write_chan_obj(mut w, sources[i])
+            }
+            w.end_array()
+        }
+        .AddSource(src) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "add_source")
+            w.key("source")
+            write_chan_obj(mut w, src)
+        }
+        .RemoveSource(src) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "remove_source")
+            w.key("source")
+            write_chan_obj(mut w, src)
+        }
+        .SetTarget(target) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "set_target")
+            w.field_str("target", target)
+        }
+        .ListSources => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "list_sources")
+        }
+        .ShowCaps(opt_p) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "show_caps")
+            if opt_p is .Some(p) {
+                w.field_str("platform", p.key())
+            }
+        }
+        .Tab(n) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "tab")
+            w.field_u64("tab", n)
+        }
+        .Login(p) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "login")
+            w.field_str("platform", p.key())
+        }
+        .Auth { platform, token: _ } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "auth")
+            w.field_str("platform", platform.key())
+        }
+        .Logout(p) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "logout")
+            w.field_str("platform", p.key())
+        }
+        .Clear => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "clear")
+        }
+        .Demo => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "demo")
+        }
+        .Kitty(mode) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "kitty")
+            w.field_str("mode", kitty_mode_key(mode))
+        }
+        .Sound(mode) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "sound")
+            w.field_str("mode", mode)
+        }
+        .ReplySelect(user_opt) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "reply_select")
+            if user_opt is .Some(u) {
+                w.field_str("user", u)
+            }
+        }
+        .ReplySend { user, text } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "reply_send")
+            w.field_str("user", user)
+            w.field_str("text", text)
+        }
+        .CancelReply => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "cancel_reply")
+        }
+        .Search(query) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "search")
+            w.field_str("query", query)
+        }
+        .Timeout { user, duration_s, reason } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "timeout")
+            w.field_str("user", user)
+            w.field_u64("duration_s", duration_s)
+            w.field_str("reason", reason)
+        }
+        .Ban { user, reason } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "ban")
+            w.field_str("user", user)
+            w.field_str("reason", reason)
+        }
+        .Unban(user) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "unban")
+            w.field_str("user", user)
+        }
+        .DeleteMsg(id_opt) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "delete_msg")
+            if id_opt is .Some(id) {
+                w.field_str("msg_id", id)
+            }
+        }
+        .UserCard(user) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "user_card")
+            w.field_str("user", user)
+        }
+        .EmotePicker(query) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "emote_picker")
+            w.field_str("query", query)
+        }
+        .Details => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "details")
+        }
+        .Settings => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "settings")
+        }
+        .HighlightAdd(word) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "highlight_add")
+            w.field_str("text", word)
+        }
+        .HighlightRemove(word) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "highlight_remove")
+            w.field_str("text", word)
+        }
+        .HighlightList => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "highlight_list")
+        }
+        .IgnoreAdd(user) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "ignore_add")
+            w.field_str("user", user)
+        }
+        .IgnoreRemove(user) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "ignore_remove")
+            w.field_str("user", user)
+        }
+        .IgnoreList => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "ignore_list")
+        }
+        .Watch(opt_src) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "watch")
+            if opt_src is .Some(src) {
+                w.key("source")
+                write_chan_obj(mut w, src)
+            }
+        }
+        .OpenLink => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "open_link")
+        }
+        .Mentions => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "mentions")
+        }
+        .Clock { scope_global, value, toggle } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "clock")
+            w.field_bool("global", scope_global)
+            w.field_bool("toggle", toggle)
+            if value is .Some(v) {
+                w.field_bool("value", v)
+            }
+        }
+        .HideInput { scope_global, value, toggle } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "hide_input")
+            w.field_bool("global", scope_global)
+            w.field_bool("toggle", toggle)
+            if value is .Some(v) {
+                w.field_bool("value", v)
+            }
+        }
+        .ChannelSound { kind, value } => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "channel_sound")
+            w.field_str("kind", kind)
+            if value is .Some(v) {
+                w.field_bool("value", v)
+            }
+        }
+        .MoveTab(left) => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "move_tab")
+            w.field_str("direction", if left { "left" } else { "right" })
+        }
+        .SortTabs => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "sort_tabs")
+        }
+        .Help => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "help")
+        }
+        .Quit => {
+            w.field_bool("ok", true)
+            w.field_str("cmd", "quit")
+        }
+        .Unknown(msg) => {
+            w.field_bool("ok", false)
+            w.field_str("cmd", "unknown")
+            w.field_str("error", msg)
+        }
+    }
+    w.end_object()
+    w.finish()
+}

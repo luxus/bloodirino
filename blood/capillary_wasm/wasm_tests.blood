@@ -1,0 +1,204 @@
+namespace capillary_wasm
+
+priv fn buf_to_str(buf: [u8], n: i32) -> str {
+    assert n >= 0
+    let len = n.to_u64()
+    let slice = buf[0..len]
+    match (try std.text.from_utf8_slice(slice)) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+test "abi version and cdylib root" {
+    assert abi_version() == 1u32
+    assert cdylib_root(0u32) == 1u32
+}
+
+test "engine lifecycle open snapshot overlay cmd close" {
+    let h = engine_open_demo()
+    assert h != 0
+
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+
+    let snap_n = engine_snapshot_json(h, mut buf.items.slice_mut(0, 8192))
+    assert snap_n > 0
+    let snap = buf_to_str(buf.view_of(), snap_n)
+    assert snap.contains("\"type\":\"snapshot\"")
+    assert snap.contains("\"message_count\":4")
+    assert snap.contains("\"twitch:capillary\"")
+    assert snap.contains("\"kick:capillary\"")
+    assert snap.contains("\"youtube:dQw4w9WgXcQ\"")
+    assert snap.contains("\"x:capillary\"")
+
+    let with_img = capillary_caps.OUT_INLINE_IMAGES | capillary_caps.OUT_NATIVE_EMOJI
+    let ov_n = engine_overlay_json(h, 0u32, 10u32, with_img, mut buf.items.slice_mut(0, 8192))
+    assert ov_n > 0
+    let ov = buf_to_str(buf.view_of(), ov_n)
+    assert ov.contains("\"output\":\"wasm\"")
+    assert ov.contains("\"$5.00\"")
+    assert ov.contains("\"show_emotes\":true")
+
+    let no_img = capillary_caps.OUT_NATIVE_EMOJI
+    let ov2_n = engine_overlay_json(h, 0u32, 2u32, no_img, mut buf.items.slice_mut(0, 8192))
+    assert ov2_n > 0
+    let ov2 = buf_to_str(buf.view_of(), ov2_n)
+    assert ov2.contains("\"show_emotes\":false")
+    assert !ov2.contains("demo-tw-1")
+    assert ov2.contains("demo-yt-1")
+    assert ov2.contains("demo-x-1")
+
+    let ping_cmd = std.bytes.of_str("{\"cmd\":\"ping\"}")
+    let ping_n = engine_apply_cmd_json(h, ping_cmd.view_of(), mut buf.items.slice_mut(0, 8192))
+    assert ping_n > 0
+    assert buf_to_str(buf.view_of(), ping_n).contains("\"pong\"")
+
+    let sub_cmd = std.bytes.of_str("{\"cmd\":\"subscribe\",\"feed\":\"live\",\"sources\":[\"twitch:foo\",\"kick:bar\"]}")
+    let sub_n = engine_apply_cmd_json(h, sub_cmd.view_of(), mut buf.items.slice_mut(0, 8192))
+    assert sub_n > 0
+    assert buf_to_str(buf.view_of(), sub_n).contains("\"subscribed\"")
+
+    let caps_cmd = std.bytes.of_str("{\"cmd\":\"caps\"}")
+    let caps_n = engine_apply_cmd_json(h, caps_cmd.view_of(), mut buf.items.slice_mut(0, 8192))
+    assert caps_n > 0
+    let caps_s = buf_to_str(buf.view_of(), caps_n)
+    assert caps_s.contains("\"type\":\"caps\"")
+    assert caps_s.contains("\"twitch\"")
+
+    let bad_json = std.bytes.of_str("not-json")
+    let bad_n = engine_apply_cmd_json(h, bad_json.view_of(), mut buf.items.slice_mut(0, 8192))
+    assert bad_n > 0
+    assert buf_to_str(buf.view_of(), bad_n).contains("\"ok\":false")
+
+    let unsub_cmd = std.bytes.of_str("{\"cmd\":\"unsubscribe\",\"source\":\"twitch:foo\"}")
+    let unsub_n = engine_apply_cmd_json(h, unsub_cmd.view_of(), mut buf.items.slice_mut(0, 8192))
+    assert unsub_n > 0
+    assert buf_to_str(buf.view_of(), unsub_n).contains("\"removed\":1")
+
+    engine_close(h)
+    engine_close(h)
+    assert engine_snapshot_json(h, mut buf.items.slice_mut(0, 8192)) == ERR_HANDLE
+    assert engine_snapshot_json(0, mut buf.items.slice_mut(0, 8192)) == ERR_HANDLE
+    assert engine_overlay_json(h, 0u32, 10u32, with_img, mut buf.items.slice_mut(0, 8192)) == ERR_HANDLE
+    assert engine_apply_cmd_json(h, ping_cmd.view_of(), mut buf.items.slice_mut(0, 8192)) == ERR_HANDLE
+}
+
+test "source_caps_json negotiates emotes across platforms" {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let full_out = capillary_caps.OUT_INLINE_IMAGES | capillary_caps.OUT_ANIMATED_IMAGES | capillary_caps.OUT_NATIVE_EMOJI
+    let text_out = capillary_caps.OUT_NATIVE_EMOJI
+
+    // Twitch with inline + animated images keeps seventv/bttv/ffz/animated.
+    let tw_n = source_caps_json(0u32, 1u32, full_out, mut buf.items.slice_mut(0, 4096))
+    assert tw_n > 0
+    let tw = buf_to_str(buf.view_of(), tw_n)
+    assert tw.contains("\"seventv\"")
+    assert tw.contains("\"bttv\"")
+    assert tw.contains("\"ffz\"")
+    assert tw.contains("\"animated\"")
+    assert tw.contains("\"send\"")
+
+    // Twitch without inline images strips raster emotes but keeps unicode.
+    let tw_no_n = source_caps_json(0u32, 0u32, text_out, mut buf.items.slice_mut(0, 4096))
+    assert tw_no_n > 0
+    let tw_no = buf_to_str(buf.view_of(), tw_no_n)
+    assert tw_no.contains("\"unicode\"")
+    assert !tw_no.contains("\"seventv\"")
+    assert !tw_no.contains("\"bttv\"")
+    assert !tw_no.contains("\"send\"")
+
+    // Kick keeps kick_native and seventv with inline images, drops them without.
+    let kc_n = source_caps_json(1u32, 1u32, full_out, mut buf.items.slice_mut(0, 4096))
+    assert kc_n > 0
+    let kc = buf_to_str(buf.view_of(), kc_n)
+    assert kc.contains("\"kick_native\"")
+    assert kc.contains("\"seventv\"")
+    let kc_no_n = source_caps_json(1u32, 1u32, text_out, mut buf.items.slice_mut(0, 4096))
+    assert kc_no_n > 0
+    assert !buf_to_str(buf.view_of(), kc_no_n).contains("\"kick_native\"")
+
+    // YouTube keeps youtube_custom & stickers with inline images, drops without.
+    let yt_n = source_caps_json(2u32, 1u32, full_out, mut buf.items.slice_mut(0, 4096))
+    assert yt_n > 0
+    let yt = buf_to_str(buf.view_of(), yt_n)
+    assert yt.contains("\"youtube_custom\"")
+    assert yt.contains("\"stickers\"")
+    assert yt.contains("\"max_chars\":200")
+    let yt_no_n = source_caps_json(2u32, 1u32, text_out, mut buf.items.slice_mut(0, 4096))
+    assert yt_no_n > 0
+    assert !buf_to_str(buf.view_of(), yt_no_n).contains("\"youtube_custom\"")
+
+    // X only has unicode emotes regardless of inline image flag.
+    let x_n = source_caps_json(3u32, 1u32, full_out, mut buf.items.slice_mut(0, 4096))
+    assert x_n > 0
+    let x = buf_to_str(buf.view_of(), x_n)
+    assert x.contains("\"unicode\"")
+    assert !x.contains("\"seventv\"")
+    assert x.contains("\"max_chars\":280")
+
+    // Invalid platform code returns ERR_INPUT.
+    assert source_caps_json(99u32, 1u32, full_out, mut buf.items.slice_mut(0, 4096)) == ERR_INPUT
+}
+
+test "parse_channel_json validate_send_json parse_command_json" {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+
+    let ch_in = std.bytes.of_str("kick:xqc")
+    let ch_n = parse_channel_json(ch_in.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert ch_n > 0
+    let ch = buf_to_str(buf.view_of(), ch_n)
+    assert ch.contains("\"ok\":true")
+    assert ch.contains("\"platform\":\"kick\"")
+    assert ch.contains("\"channel\":\"xqc\"")
+
+    let ok_msg = std.bytes.of_str("hello chat")
+    let v_ok_n = validate_send_json(0u32, 1u32, ok_msg.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert v_ok_n > 0
+    assert buf_to_str(buf.view_of(), v_ok_n).contains("\"allowed\":true")
+
+    let v_noauth_n = validate_send_json(0u32, 0u32, ok_msg.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert v_noauth_n > 0
+    assert buf_to_str(buf.view_of(), v_noauth_n).contains("\"not_authenticated\"")
+
+    let empty_msg = std.bytes.of_str("")
+    let v_emp_n = validate_send_json(2u32, 1u32, empty_msg.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert v_emp_n > 0
+    assert buf_to_str(buf.view_of(), v_emp_n).contains("\"empty_message\"")
+
+    let cmd_in = std.bytes.of_str("/merge all twitch:a kick:b")
+    let cmd_n = parse_command_json(cmd_in.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert cmd_n > 0
+    let cmd = buf_to_str(buf.view_of(), cmd_n)
+    assert cmd.contains("\"cmd\":\"merge\"")
+    assert cmd.contains("\"name\":\"all\"")
+    assert cmd.contains("\"twitch:a\"")
+    assert cmd.contains("\"kick:b\"")
+
+    let bad_cmd = std.bytes.of_str("hello")
+    let bad_cmd_n = parse_command_json(bad_cmd.view_of(), mut buf.items.slice_mut(0, 4096))
+    assert bad_cmd_n > 0
+    assert buf_to_str(buf.view_of(), bad_cmd_n).contains("\"cmd\":\"unknown\"")
+}
+
+test "buffer too small and invalid utf8 error codes" {
+    let tiny: Vec<u8> = Vec.filled(4, 0u8)
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let invalid_utf8: Vec<u8> = [0xFFu8, 0xFEu8]
+
+    let h = engine_open()
+    assert h != 0
+    assert engine_snapshot_json(h, mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+    assert engine_overlay_json(h, 0u32, 10u32, 0u64, mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+    assert engine_apply_cmd_json(h, invalid_utf8.view_of(), mut buf.items.slice_mut(0, 128)) == ERR_INPUT
+    let ping = std.bytes.of_str("{\"cmd\":\"ping\"}")
+    assert engine_apply_cmd_json(h, ping.view_of(), mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+    engine_close(h)
+
+    assert source_caps_json(0u32, 1u32, 0u64, mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+    assert parse_channel_json(invalid_utf8.view_of(), mut buf.items.slice_mut(0, 128)) == ERR_INPUT
+    assert parse_channel_json(std.bytes.of_str("twitch:capillary").view_of(), mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+    assert validate_send_json(99u32, 1u32, std.bytes.of_str("hi").view_of(), mut buf.items.slice_mut(0, 128)) == ERR_INPUT
+    assert validate_send_json(0u32, 1u32, invalid_utf8.view_of(), mut buf.items.slice_mut(0, 128)) == ERR_INPUT
+    assert parse_command_json(invalid_utf8.view_of(), mut buf.items.slice_mut(0, 128)) == ERR_INPUT
+    assert parse_command_json(std.bytes.of_str("/join twitch:capillary").view_of(), mut tiny.items.slice_mut(0, 4)) == ERR_BUFFER
+}
