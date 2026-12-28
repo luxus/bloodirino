@@ -1,71 +1,116 @@
-# Bloodirino
+# Capillary
 
-A fast, keyboard-driven Twitch chat TUI with Kitty Graphics Protocol emote
-support (7TV global/channel and Twitch emotes), modeled after Chatterino2 and
-written in pure **Blood (`v0.0.24`)** with a minimal hardened C shim for private
-credential storage.
+A modular, multi-platform live chat engine and client written in pure **Blood (`v0.0.24`)**
+with a minimal hardened C shim for private credential storage. Supports **Twitch**,
+**Kick**, **YouTube**, and **X** with merged feeds, negotiated capabilities,
+Kitty Graphics Protocol emotes, Rex native blocks, an OBS Browser Source HTTP/SSE
+overlay server, a headless AI/script NDJSON stdio bridge, and a zero-`Unsafe`
+WASM/C11 ABI.
 
 ## Features
 
-- **Pure-Blood core & TUI:** built on Blood's `pkg/tui`, `pkg/terminal`,
-  `pkg/http`, `pkg/image`, and `pkg/verify` — no Rust, no Cargo, no WebView or
-  Electron.
-- **Kitty Graphics Protocol emotes & badges:** `Auto`, `Direct`, `Unicode`, and
-  `Off` modes (`bloodirino_kitty`) render inline 7TV/BTTV/FFZ/Twitch emotes and
-  full global/channel Twitch chat badge icons (broadcaster, mod, VIP, subscriber,
-  founder, partner, Prime, Turbo, bits, sub-gifter, hype train, artist, predictions,
-  and more), degrading cleanly to colored shorthand tags (`[B]`, `[M]`, `[V]`,
-  `[S12]`, `[Pr]`, `[♦]`, etc.) when graphics are unavailable.
-- **7TV & Twitch support:** anonymous read-only IRC by default, optional
-  authenticated Twitch chat via OAuth Device Code flow or pasted token, with
-  credentials stored atomically as `0600` files inside a `0700` directory.
-- **Zero-layout-shift image loading & 3-tier item cache:** reserves exact
-  2-cell badge stubs (`B `, `M `, `V `, `S `, ...) and emote-width placeholders
-  (`··`, `····`) while images decode so chat text never jumps. Caches catalog
-  JSON responses (15-min TTL under `$XDG_CACHE_HOME/bloodirino/catalogs`),
-  pre-decoded raw RGBA8 bitmaps (`BRGBA1` under `$XDG_CACHE_HOME/bloodirino/rgba`),
-  and in-memory decoded assets in the worker (plus core badge pre-warming and a
-  1024-slot Kitty image cache).
-- **GUI-ready architecture:** UI-agnostic `BackendCmd` / `BackendEvent` bus and
-  strict package boundaries allow adding a native `bloodirino_gui` frontend via
-  Blood's `pkg/ui` later without modifying the core, platform, or network
-  libraries.
-- **Enforced guardrails:** `bloodirino_tool` verifies package boundaries,
-  pinned Blood revision parity, empty `blood-lint.json` allowlist, pure TUI view
-  modules, file/directory size caps, private-string hygiene, and dependency
-  budget.
+- **14-package pure-Blood architecture:** built on Blood's `pkg/tui`,
+  `pkg/terminal`, `pkg/http`, `pkg/tls`, `pkg/image`, `pkg/regex`, and
+  `pkg/verify` — no Rust, no Cargo, no WebView or Electron.
+- **4 live chat sources (lazily activated by `capillary_hub`):**
+  - **Twitch (`capillary_source_twitch`):** IRCv3 over TLS 1.2 / WebSocket, OAuth Device Code & web helper, Helix moderation & usercards, EventSub polls/predictions/hype trains, IVR stream status & pinned messages, `recent-messages.robotty.de` history.
+  - **Kick (`capillary_source_kick`):** Pusher WebSocket client, `[emote:id:name]` parsing, 7TV Kick user emotes, v1/v2 channel lookup & `slug@chatroom_id` override, send/ban REST helpers.
+  - **YouTube (`capillary_source_youtube`):** Live Chat API v3 + InnerTube fallback, SuperChat monetary pills, custom emotes & badges.
+  - **X (`capillary_source_x`):** X API v2 live reply polling/posting and `wss://` broadcast chat adapter.
+- **Modular capability model (`capillary_caps`):** `CapSet`, `EmoteCaps`,
+  `OutputCaps`, `SourceCaps`, `FeedCaps`, `ModCaps`, `MessageLimits`, and
+  `SendValidation` negotiate features cleanly between any source and any output
+  (TUI, Rex block, OBS overlay, headless stdio, WASM, future desktop GUI / iOS).
+- **Merged multi-platform feeds & send routing:** combine any set of sources
+  into a single feed (`--feed multichat=twitch:a,kick:b,yt:c,x:d` or `/merge`).
+  Platform pills (`[TW]`, `[KC]`, `[YT]`, `[X]`) identify each message; press
+  `Ctrl+G` or run `/target` to route outbound messages to a single source or fan
+  out to all writable sources.
+- **Kitty Graphics Protocol emotes & 3-tier cache (`capillary_kitty`, `capillary_media`):**
+  `Auto`, `Direct`, `Unicode`, and `Off` modes render static and animated
+  7TV/BTTV/FFZ/Twitch/Kick/YouTube emotes and badges with zero layout shift,
+  15-min catalog caching, `BRGBA1`/`BRGBA2` disk caches, and a 512-entry LRU
+  worker cache.
+- **Multiple outputs from one core:**
+  - **TUI (`capillary`):** keyboard-driven terminal UI with first-class Rex block integration.
+  - **OBS overlay (`capillary-headless --overlay-http [PORT]`):** loopback-only (`127.0.0.1`) transparent HTTP/SSE Browser Source overlay with strict `textContent`-only XSS safety.
+  - **Headless AI bridge (`capillary-headless --stdio`):** newline-delimited JSON command/event loop for scripts and agents.
+  - **WASM / C11 / iOS ABI (`capillary_wasm`):** `cdylib` (`libcapillary.so` + `capillary.h` and `capillary.wasm`) using `std.hot` opaque handles with zero `std.Unsafe`.
+- **Enforced guardrails (`capillary_tool`):** verifies 14-package DAG
+  boundaries, pinned Blood `v0.0.24` revision parity, empty `blood-lint.json`
+  allowlist, `<= 800`-line file limit, zero packed semicolons, pure TUI view
+  modules (interpolation-aware), zero legacy names, private-string hygiene, and
+  dependency budget.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    TUI["bloodirino_tui (pkg/tui, pkg/terminal)"]
-    GUI["bloodirino_gui (future, pkg/ui)"]
-    KITTY["bloodirino_kitty (Kitty APC encoder & detect)"]
-    NET["bloodirino_net (IRC, OAuth, 7TV/Twitch, image)"]
-    PLAT["bloodirino_platform (XDG paths, 0600 fs_private.c)"]
-    CORE["bloodirino_core (types, parser, state; zero internal deps)"]
-    TOOL["bloodirino_tool (guards & dep-budget)"]
+    TUI["capillary_tui (binary: capillary)"]
+    HEADLESS["capillary_headless (stdio + OBS SSE)"]
+    GUI["capillary_gui (future, pkg/ui)"]
+    WASM["capillary_wasm (WASM / C11 ABI)"]
+    HUB["capillary_hub (lazy multi-source orchestrator)"]
+    TW["capillary_source_twitch"]
+    KC["capillary_source_kick"]
+    YT["capillary_source_youtube"]
+    XS["capillary_source_x"]
+    MEDIA["capillary_media (emotes, badges, cache, decoders)"]
+    KITTY["capillary_kitty (Kitty APC & Rex OSC)"]
+    PLAT["capillary_platform (XDG, v2 auth, 0600 fs_private.c)"]
+    CORE["capillary_core (feeds, state, wire, overlay)"]
+    CAPS["capillary_caps (CapSet & capability negotiation)"]
+    TOOL["capillary_tool (guards & dep-budget)"]
 
-    TUI --> CORE
-    TUI --> PLAT
+    TUI --> HUB
+    TUI --> TW
     TUI --> KITTY
-    TUI --> NET
-    GUI -.-> CORE
+    TUI --> PLAT
+    TUI --> CORE
+    TUI --> CAPS
+    HEADLESS --> HUB
+    HEADLESS --> PLAT
+    HEADLESS --> CORE
+    HEADLESS --> CAPS
+    GUI -.-> HUB
     GUI -.-> PLAT
-    GUI -.-> NET
-    NET --> CORE
-    NET --> PLAT
-    PLAT --> CORE
+    GUI -.-> CORE
+    GUI -.-> CAPS
+    WASM --> CORE
+    WASM --> CAPS
+    HUB --> TW
+    HUB --> KC
+    HUB --> YT
+    HUB --> XS
+    HUB --> MEDIA
+    HUB --> PLAT
+    HUB --> CORE
+    HUB --> CAPS
+    TW --> MEDIA
+    TW --> PLAT
+    TW --> CORE
+    TW --> CAPS
+    KC --> CORE
+    KC --> CAPS
+    YT --> CORE
+    YT --> CAPS
+    XS --> CORE
+    XS --> CAPS
+    MEDIA --> PLAT
+    MEDIA --> CORE
+    MEDIA --> CAPS
     KITTY --> CORE
+    KITTY --> CAPS
+    PLAT --> CORE
+    PLAT --> CAPS
+    CORE --> CAPS
 ```
 
-- `bloodirino_core` has zero internal dependencies.
-- Library packages (`bloodirino_core`, `bloodirino_kitty`,
-  `bloodirino_platform`, `bloodirino_net`) never depend on `bloodirino_tui`,
-  `tui`, `terminal`, `ui`, or `bloodirino_tool`.
-- `blood/bloodirino_tui/view*.blood` modules stay pure (no filesystem, process,
-  network, HTTP, `bloodirino_platform_fs_*` FFI, or `sleep` calls).
+- `capillary_caps` has zero internal dependencies.
+- `capillary_core` depends only on `capillary_caps` internally.
+- `capillary_wasm` depends only on `capillary_caps` and `capillary_core` internally.
+- Source packages (`capillary_source_*`) never depend on each other or `capillary_hub`.
+- All 11 library packages never depend on `capillary_tui`, `capillary_headless`, `tui`, `terminal`, `ui`, or `capillary_tool`.
 
 ## Quick Start
 
@@ -73,164 +118,132 @@ flowchart TD
 
 ```sh
 nix develop path:.
-just ci        # check, lint (all 6 packages), test, and guards
-just demo      # launch in offline demo mode
-just run       # build and launch Bloodirino
+just ci              # check, lint (all 14 packages), test, and guards
+just demo            # launch TUI in 4-platform offline demo mode
+just overlay-demo    # start OBS overlay server on http://127.0.0.1:8787
+just headless-demo   # start AI/script NDJSON stdio bridge in demo mode
 ```
 
-Or build the package directly:
+Direct Nix builds:
 
 ```sh
-nix build path:.#default
-./result/bin/bloodirino
+nix build path:.#default             # capillary TUI
+nix build path:.#capillary-headless  # capillary-headless daemon
 ```
 
 ### Host build (Linux)
 
-Requirements: Blood **`v0.0.24`** (`41b020de0`), Clang 16+ (or compatible C
-compiler via `BLOOD_HOST_CC`), `just`, and `pkg-config`.
+Requirements: Blood **`v0.0.24`** (`41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`),
+Clang 16+ (or compatible C compiler via `BLOOD_HOST_CC`), `just`, and `pkg-config`.
 
 ```sh
 just blood-check
 just blood-test
 just blood-guards
 just build
-./blood/target/bloodirino
+just build-cdylib    # optional: target/libcapillary.so + target/capillary.h
+just build-wasm      # optional: target/capillary.wasm
 ```
 
-### Authentication options
+## Authentication & Environment Variables
 
-- **Anonymous (default):** connects read-only with no token required.
-- **GitHub Pages browser helper:** run `bloodirino auth --web [--client-id ID]`
-  (or open `https://luxus.github.io/bloodirino/` directly). 100% client-side
-  Implicit Grant flow — your token never leaves the browser and is sent over
-  loopback straight to `bloodirino` (or copied via `bloodirino auth --token TOKEN`).
-- **OAuth Device Code flow:** run `bloodirino auth --device` (or `/login`) with
-  your Twitch Client ID configured in `config.json` (`twitch_client_id`) or via
-  `--client-id ID`.
-- **Existing token:** pass `bloodirino auth --token TOKEN` or sign in with
-  `/auth <token>`. Credentials are written atomically with `0600` permissions
-  inside a `0700` directory via `bloodirino_platform`.
+Credentials are stored atomically in a `0600` multi-platform v2 `auth.json` inside
+a `0700` `$XDG_CONFIG_HOME/capillary/` directory (legacy single-Twitch `auth.json`
+is still read automatically).
 
-### First-class Rex support
+- **Twitch:** `capillary auth --platform twitch [--web | --token TOKEN | --device] [--client-id ID]` (or browser helper at `https://luxus.github.io/capillary/`)
+- **Kick:** `capillary auth --platform kick --token TOKEN`
+- **YouTube:** `capillary auth --platform youtube --token TOKEN` (or `--api-key KEY`)
+- **X:** `capillary auth --platform x --token TOKEN`
 
-Inside [Rex](https://www.superlogical.com/rex), Bloodirino automatically integrates:
+Supported environment overrides:
 
-- **Native tabs, splits, and atomic layouts:** hides the internal tab bar (`--pane`),
-  names each pane `#channel`, opens `/join #chan` in a Rex tab, `/split #chan [dir]`
-  in a Rex split, and launches multi-channel layouts atomically with
-  `bloodirino rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` (or
-  `--layout=grid|splits|vsplits`).
-- **Program Status (OSC 7501):** reports `working` (connecting), `idle` (watching),
-  `blocked` (`kind=question` on mentions, `kind=auth` on login), `error` (disconnect),
-  and `clear` on exit.
-- **Program Resume (OSC 7577):** reports signed resume records (`pid`, `time`,
-  `argv`, SHA-256 `mac` with `$OSC7577_TOKEN`) and clears on clean exit.
-- **Lua config snippet:** copy [contrib/rex/bloodirino.lua](contrib/rex/bloodirino.lua)
-  into `~/.config/rex/init.lua` for the `resume.trust.bloodirino` rule and custom
-  actions bound to:
-  - `Ctrl+Shift+T` (`bloodirino_open`) — open a channel in a new Rex tab
-  - `Ctrl+Shift+S` (`bloodirino_split`) — split a channel beside the focused pane
-  - `Ctrl+Shift+G` (`bloodirino_grid`) — open a balanced multi-channel split grid
-  - `Ctrl+Shift+J` (`bloodirino_jump`) — jump to an open Bloodirino block (mentions first)
-  - `Ctrl+Shift+M` (`bloodirino_send`) — send a sanitized message or slash command to a block
-  - `Ctrl+Shift+N` (`bloodirino_next_mention`) — jump straight to the next unread mention across sessions
-  - `Ctrl+Shift+O` (`bloodirino_hud`) — open the floating Bloodirino channel overview HUD
-  - *(No restart needed — run `rex config reload`. Note: on remote sessions,
-    Rex for Mac/Windows loads keybindings and custom actions from the local
-    client's `~/.config/rex/init.lua`, while the remote Linux server's
-    `~/.config/rex/init.lua` handles `resume.trust.bloodirino`.)*
+| Variable | Purpose |
+|---|---|
+| `CAPILLARY_CHANNELS` | Comma-separated initial channels (e.g. `twitch:a,kick:b,yt:c,x:d`) |
+| `CAPILLARY_FEEDS` | Merged feed specs (`name=src1+src2;other=src3+src4`) |
+| `CAPILLARY_TWITCH_TOKEN` | Twitch OAuth token override |
+| `CAPILLARY_TWITCH_USER` | Twitch username override |
+| `CAPILLARY_TWITCH_CLIENT_ID` | Twitch application Client ID |
+| `CAPILLARY_KICK_TOKEN` | Kick bearer token override |
+| `CAPILLARY_YOUTUBE_TOKEN` | YouTube OAuth token override |
+| `CAPILLARY_YOUTUBE_API_KEY` | YouTube Data API v3 key |
+| `CAPILLARY_X_TOKEN` | X API v2 bearer token override |
+| `CAPILLARY_X_CHAT_ENDPOINT` | X broadcast chat `wss://` endpoint |
 
-- **Mention & stream-live sounds:**
-  - Synthesizes a 140ms dual-tone WAV chime (`880 Hz -> 1320 Hz`) cached in
-    `$XDG_CACHE_HOME/bloodirino/mention.wav` for mentions, and a 240ms ascending
-    3-note triad chime (`523 -> 659 -> 784 Hz`) cached in `stream_live.wav` when
-    a watched channel goes live.
-  - Toggle with `/sound on|off|test`, `--no-sound`, or `"mention_sound"` /
-    `"live_sound"` in `config.json` (and interactively in `/settings`).
+## CLI Options
 
-### CLI options
+### `capillary` (TUI)
 
 - `--help` — print usage and exit
-- `--demo` — launch built-in offline showcase (`#bloodirino`, `#forsen`, `#lirik`)
-- `--dump-demo-frame` — print deterministic frame summary + Kitty escape sequences
-- `--probe-live CHANNEL` — connect over TLS 1.2 IRC, test 7TV/BTTV/FFZ/Twitch emotes, and exit
-- `--channels a,b` — override initial channel tabs
+- `--demo` — launch built-in 4-platform showcase (`multichat`, `twitch:forsen`, `kick:xqc`)
+- `--dump-demo-frame` — print deterministic frame summary with `TW`/`KC`/`YT`/`X` messages and Kitty `\x1b_G` sequences
+- `--probe-live CHANNEL` — connect live over TLS 1.2 IRC, test emote loading, and exit
+- `--channels a,b` — override initial sources (supports `twitch:`, `kick:`, `youtube:`/`yt:`, `x:`)
+- `--feed name=src1,src2` — repeatable merged multi-platform feed definition
 - `--pane` / `--internal-tabs` — force single-pane mode or keep internal tab bar in Rex
 - `--layout=tabs|splits|vsplits|grid` — choose Rex multi-channel layout
-- `--no-sound` — disable mention chime sound
-- `--overlay` / `--hide-input` — hide input bar for clean streamer overlay mode (toggle anytime with `Ctrl+B` or `/overlay`)
-- `--no-clock` — hide `HH:MM` message timestamps globally (override per channel with `/clock`)
+- `--no-sound` — disable mention and stream-live chimes
+- `--overlay` / `--hide-input` — hide input bar for streamer overlay mode (`Ctrl+B` / `/overlay`)
+- `--no-clock` — hide `HH:MM` message timestamps globally (`Ctrl+T` / `/clock`)
 - `--kitty=auto|direct|unicode|off` — set Kitty Graphics Protocol mode
 - `rex layout <tabs|splits|vsplits|grid> <chan1> [chan2...]` — launch Rex layout window
-- `auth [--web | --token TOKEN | --device] [--client-id ID]` — configure Twitch OAuth credentials
+- `auth [--platform twitch|kick|youtube|x] [--web | --token TOKEN | --device] [--client-id ID] [--api-key KEY]` — configure credentials
+
+### `capillary-headless` (AI bridge & OBS overlay)
+
+- `--stdio` — run newline-delimited JSON command/event loop on stdin/stdout
+- `--overlay-http [PORT]` — serve transparent OBS Browser Source overlay on `http://127.0.0.1:PORT` (default `8787`)
+- `--demo` — populate a merged 4-platform demo feed
+- `--channels a,b` / `--feed name=src1,src2` — configure initial sources and merged feeds
+- `--help` / `-h` — print usage and exit
+
+HTTP overlay endpoints (loopback-only): `/` or `/overlay` (OBS HTML), `/events` (live SSE), `/snapshot` (JSON), `/caps` (JSON), `/health`.
 
 ## Keybindings & Slash Commands
 
 | Action | Default |
 |---|---|
 | Send message / command | `Enter` |
-| Input cursor & line editing | `Left` / `Right` / `Home` / `End` / `Delete` / `Ctrl+A` / `Ctrl+E` / `Ctrl+W` / `Ctrl+U` |
-| Sent-message history | `Ctrl+P` / `Ctrl+N` (restores draft) |
-| Bracketed paste | `Cmd+V` / `Ctrl+Shift+V` (sanitized single-line paste) |
-| Cycle autocomplete candidates / tabs | `Tab` / `Shift+Tab` |
-| Switch tabs | Click tab / `Tab` / `Shift+Tab` / `/tab <n>` |
-| Reorder tabs left / right | `Ctrl+PageUp` / `Ctrl+PageDown` (or `/move left|right`) |
-| Toggle streamer overlay (hide input bar) | `Ctrl+B` (or `/overlay`) |
-| Toggle `HH:MM` clock prefix | `Ctrl+T` (or `/clock`) |
-| Reply to latest / cycle reply target | `Ctrl+R` / `Ctrl+Up` / `Ctrl+Down` (or left-click a message; click again to deselect) |
-| User context menu (profile, reply, filter, ignore, mod) | Right-click a chat message (`Up`/`Down`/`Enter`, `1`–`7`, or `Esc`) |
-| Search / filter chat scrollback | `Ctrl+F` (supports `is:mention`, `is:first`, `is:event`, `is:link`, `@user`) |
-| Open latest link in chat | `Ctrl+O` (or `/open`) |
-| Cancel active reply / clear search | `Esc` (or `/cancel`) |
-| Scroll chat history | Mouse wheel / `Up` / `Down` / `PgUp` / `PgDn` (`End` to resume auto-scroll) |
+| Cycle send target on merged feeds | `Ctrl+G` |
+| Input editing | `Left` / `Right` / `Home` / `End` / `Delete` / `Ctrl+A` / `Ctrl+E` / `Ctrl+W` / `Ctrl+U` |
+| Sent-message history | `Ctrl+P` / `Ctrl+N` |
+| Cycle autocomplete / tabs | `Tab` / `Shift+Tab` |
+| Reorder tabs left / right | `Ctrl+PageUp` / `Ctrl+PageDown` |
+| Toggle streamer overlay / clock | `Ctrl+B` / `Ctrl+T` |
+| Reply target / cycle | `Ctrl+R` / `Ctrl+Up` / `Ctrl+Down` |
+| Search / filter (`platform:`, `p:`, `is:mention`, `@user`) | `Ctrl+F` |
+| Open latest link | `Ctrl+O` |
+| Cancel reply / clear search | `Esc` |
+| Scroll history | Mouse wheel / `Up` / `Down` / `PgUp` / `PgDn` (`End` for live) |
 | Quit | `Ctrl+Q` / `/quit` |
 
-Slash commands:
+Key slash commands: `/join`, `/part`, `/split`, `/merge <name> <src...>`, `/add <src>`,
+`/remove <src>`, `/target <src|all>`, `/sources`, `/caps [platform]`, `/details`,
+`/settings`, `/user`, `/emotes`, `/mentions`, `/search`, `/highlight`, `/ignore`,
+`/timeout`, `/ban`, `/unban`, `/delete`, `/clock`, `/overlay`, `/chsound`, `/move`,
+`/sort`, `/watch`, `/open`, `/reply`, `/login`, `/auth`, `/logout`, `/clear`, `/demo`,
+`/kitty`, `/help`, `/quit`.
 
-- `/join #chan` — join a Twitch channel tab
-- `/part [#chan]` — leave the current or named channel tab
-- `/details` (or `/detail`) — open channel details (stream status, viewers, pinned message, account, Kitty mode, sound, emotes/badges, Rex info; press `w` to watch stream)
-- `/settings` (or `/config`) — open the interactive settings floating pane (global mention/live sound, clock, hide-input overlay mode, Kitty mode, default layout, startup tab reordering with `[`/`]`/`r`, and per-channel overrides saved to `config.json`)
-- `/clock [on|off|inherit | global on|off]` — toggle or save `HH:MM` timestamps globally or per channel
-- `/overlay [on|off|inherit | global on|off]` (or `/hideinput`, `Ctrl+B`) — hide/show the input bar for streamer overlays
-- `/chsound <mention|live> <on|off|inherit>` — override mention or stream-live sounds for the current channel
-- `/move <left|right>` (or `Ctrl+PageUp` / `Ctrl+PageDown`) — reorder the current tab (uses Rex `session.move_window` inside Rex)
-- `/sort` — resort open tabs (live channels first, then A–Z)
-- `/user <name>` (or `/u`) — open floating usercard popup (IVR profile, roles, followers, bio, recent channel messages)
-- `/emotes [filter]` — open floating emote picker (search and insert directly into the active Rex block)
-- `/mentions` — open floating unified mentions log across all channels (`c` to clear)
-- `/search [query]` — filter chat scrollback (`is:mention`, `is:first`, `is:event`, `is:link`, `@user`, substrings)
-- `/highlight <word>` / `/unhighlight <word>` / `/highlights` — manage custom highlight rules saved in `config.json`
-- `/ignore <user>` / `/unignore <user>` / `/ignores` — manage ignored users saved in `config.json`
-- `/timeout <user> [seconds=600] [reason]` / `/ban <user> [reason]` / `/unban <user>` / `/delete [msg-id]` — Twitch Helix moderation commands
-- `/watch [chan]` — open channel in configured `stream_player` (e.g. `mpv` / `streamlink`) or browser
-- `/open` — open the latest `http://` or `https://` link in chat
-- `/r [@user] [message]` (or `/reply`) — select a reply target or send a one-shot native Twitch reply
-- `/cancel` — cancel the active reply target (or press `Esc` / click `[Esc / ×]`)
-- `/tab <n>` — switch to tab number `<n>`
-- `/login` — start Twitch OAuth Device Code flow
-- `/auth <token>` — sign in with an existing OAuth token
-- `/logout` — clear stored OAuth credentials and return to anonymous mode
-- `/clear` — clear messages in the current tab
-- `/demo` — toggle/launch offline demo chat traffic
-- `/kitty <auto|direct|unicode|off>` — switch Kitty graphics rendering mode
-- `/help` — show available commands
-- `/quit` — disconnect and exit cleanly
+## Rex Integration
 
-Additional highlights:
-- **Animated emotes:** multi-frame 7TV/BTTV WebP and GIF87a/89a LZW decoders, `BRGBA2` multi-frame disk cache, and Kitty Graphics Protocol animation playback (`a=f`/`a=a`).
-- **Pre-join chat history:** automatically fetches recent messages from `recent-messages.robotty.de` when joining a channel (same API as Chatterino2), renders them dimmed with ID deduplication, re-tokenizes channel emotes once loaded, and suppresses mention chimes/unread alerts. Configure with `"recent_messages_limit"` in `config.json` (default `50`; set `0` to disable).
-- **Styled Twitch events & cosmetics:** `[SUB]`, `[RESUB]`, `[GIFT]`, `[RAID]`, `[ANNOUNCE]` banners, `[1st]` first-time chatter badges, 7TV username paint color support, and EventSub poll/prediction/hype-train banners (`[POLL]`, `[PREDICTION]`, `[HYPE]`).
+Copy [contrib/rex/capillary.lua](contrib/rex/capillary.lua) into
+`~/.config/rex/init.lua` and run `rex config reload` for `resume.trust.capillary`
+and custom actions (`capillary_open`, `capillary_split`, `capillary_grid`,
+`capillary_merge`, `capillary_jump`, `capillary_send`, `capillary_next_mention`,
+`capillary_hud`). Capillary emits OSC 7501 status updates and signed OSC 7577
+resume records inside Rex.
 
 ## Verification
 
 ```sh
-just blood-check    # blood check + blood lint (all 6 packages)
+just blood-check    # blood check + blood lint (all 14 packages)
 just blood-dead     # advisory dead-code report
 just blood-test     # blood test (incl. pkg/verify & MemFs guardrail tests)
-just blood-guards   # bloodirino-tool guards .
-just build          # blood build bloodirino_tui.main -o target/bloodirino
+just blood-guards   # capillary-tool guards .
+just build          # build capillary and capillary-headless
+just build-cdylib   # build libcapillary.so and capillary.h
+just build-wasm     # build capillary.wasm
 ```
 
 See [AGENTS.md](AGENTS.md), [docs/engineering-core.md](docs/engineering-core.md),

@@ -1,0 +1,400 @@
+/// Interpolation-aware purity scanners for Capillary:
+/// semicolon-packed lines, pure TUI view modules, and legacy name removal.
+namespace capillary_tool
+
+priv const VIEW_BLOCKING_NEEDLES: [str; 7] = [
+    "std.sys.Fs.",
+    "std.sys.Process.",
+    "std.sys.Net.",
+    "http.",
+    "std.sys.Clock.sleep",
+    "std.time.sleep",
+    "capillary_platform_fs_",
+]
+
+priv const LEGACY_SCAN_DIRS: [str; 3] = [
+    "contrib",
+    "docs",
+    ".github/workflows",
+]
+
+priv const LEGACY_TOP_FILES: [str; 7] = [
+    "justfile",
+    "flake.nix",
+    "devenv.nix",
+    "AGENTS.md",
+    "README.md",
+    "pages/index.html",
+    "LICENSE",
+]
+
+/// Constructs the retired project name without embedding the literal token in source.
+priv fn legacy_project_name() -> str {
+    let head = "blood"
+    let tail = "irino"
+    "$head$tail"
+}
+
+priv fn raw_str_end(txt: str, start: u64) -> u64 {
+    let n = txt.len()
+    let p = start + 1
+    while p < n && txt.byte(p) == '#' { p += 1 }
+    if p >= n || txt.byte(p) != '"' { return 0 }
+    let hashes = p - (start + 1)
+    let i = p + 1
+    while i < n {
+        if txt.byte(i) == '"' {
+            let h: u64 = 0
+            while h < hashes && i + 1 + h < n && txt.byte(i + 1 + h) == '#' { h += 1 }
+            if h == hashes { return i + 1 + hashes }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn is_view_event_loop_file(name: str) -> bool {
+    name.starts_with("view") && name.ends_with(".blood")
+}
+
+/// Returns 1-based line numbers containing a `;` outside strings, raw strings, char literals,
+/// `//` line comments, and `[T; N]` brackets when followed on the same line by code other than
+/// `\n`, `\r`, `}`, or `//`. Expressions inside `${...}` interpolations are scanned as code.
+pub fn find_packed_semicolon_lines(txt: str) -> Vec<u64> {
+    let n = txt.len()
+    let i: u64 = 0
+    let line_no: u64 = 1
+    let bracket: u64 = 0
+    let in_str = false
+    let in_char = false
+    let in_cmt = false
+    let line_flagged = false
+    let interp_braces: Vec<u64> = []
+    let hits: Vec<u64> = []
+    while i < n {
+        let b = txt.byte(i)
+        if in_cmt {
+            if b == '\n' {
+                in_cmt = false
+                line_no += 1
+                bracket = 0
+                line_flagged = false
+            }
+            i += 1
+        } else if in_str {
+            if b == '\\' {
+                if i + 1 < n && txt.byte(i + 1) == '\n' {
+                    line_no += 1
+                    bracket = 0
+                    line_flagged = false
+                }
+                i += 2
+            } else if b == '$' && i + 1 < n && txt.byte(i + 1) == '$' {
+                i += 2
+            } else if b == '$' && i + 1 < n && txt.byte(i + 1) == '{' {
+                interp_braces.push(0u64)
+                in_str = false
+                i += 2
+            } else {
+                if b == '\n' {
+                    line_no += 1
+                    bracket = 0
+                    line_flagged = false
+                } else if b == '"' {
+                    in_str = false
+                }
+                i += 1
+            }
+        } else if in_char {
+            if b == '\\' {
+                i += 2
+            } else {
+                if b == '\'' { in_char = false }
+                i += 1
+            }
+        } else if b == '\n' {
+            line_no += 1
+            bracket = 0
+            line_flagged = false
+            i += 1
+        } else if b == '/' && i + 1 < n && txt.byte(i + 1) == '/' {
+            in_cmt = true
+            i += 2
+        } else if b == '"' {
+            in_str = true
+            i += 1
+        } else if b == '\'' {
+            in_char = true
+            i += 1
+        } else if b == 'r' && (i == 0 || !is_ident_byte(txt.byte(i - 1))) {
+            let raw_end = raw_str_end(txt, i)
+            if raw_end > 0 {
+                let k = i
+                while k < raw_end {
+                    if txt.byte(k) == '\n' {
+                        line_no += 1
+                        bracket = 0
+                        line_flagged = false
+                    }
+                    k += 1
+                }
+                i = raw_end
+            } else {
+                i += 1
+            }
+        } else if b == '{' {
+            if interp_braces.len() > 0 {
+                let top = interp_braces.len() - 1
+                interp_braces[top] += 1
+            }
+            i += 1
+        } else if b == '}' {
+            if interp_braces.len() > 0 {
+                let top = interp_braces.len() - 1
+                if interp_braces[top] > 0 {
+                    interp_braces[top] -= 1
+                } else {
+                    interp_braces.truncate(top)
+                    in_str = true
+                }
+            }
+            i += 1
+        } else if b == '[' {
+            bracket += 1
+            i += 1
+        } else if b == ']' {
+            if bracket > 0 { bracket -= 1 }
+            i += 1
+        } else if b == ';' && bracket == 0 && !line_flagged {
+            let k = i + 1
+            while k < n && (txt.byte(k) == ' ' || txt.byte(k) == '\t') { k += 1 }
+            if k < n {
+                let nb = txt.byte(k)
+                let is_cmt = nb == '/' && k + 1 < n && txt.byte(k + 1) == '/'
+                if nb != '\n' && nb != '\r' && nb != '}' && !is_cmt {
+                    hits.push(line_no)
+                    line_flagged = true
+                }
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    hits
+}
+
+/// Scans every `.blood` file across all 14 workspace packages for semicolon-packed lines.
+pub fn check_packed_semicolons(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let blood_exts: [str; 1] = [".blood"]
+    let no_skip: [str; 0] = []
+    for i in 0..BLOOD_PACKAGES.len() {
+        let pkg_dir = join_path(root, "blood/${BLOOD_PACKAGES[i]}")
+        if !is_dir(pkg_dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(pkg_dir, blood_exts, no_skip, mut files)
+        for path in files {
+            let text = read_text_opt(path) ?? continue
+            let hits = find_packed_semicolon_lines(text)
+            if hits.len() > 0 {
+                let rel = std.path.relative(root, path)
+                for ln in hits {
+                    errors.push("$rel:$ln: semicolon-packed line is forbidden; put one statement per line")
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Scans non-comment Blood code (including `${...}` interpolations, ignoring plain string
+/// literals, raw strings, `$${...}` escapes, and char literals) for blocking view calls.
+pub fn find_view_blocking_hits(txt: str) -> Vec<(u64, str)> {
+    let n = txt.len()
+    let i: u64 = 0
+    let line_no: u64 = 1
+    let in_str = false
+    let in_char = false
+    let in_cmt = false
+    let interp_braces: Vec<u64> = []
+    let hits: Vec<(u64, str)> = []
+    while i < n {
+        let b = txt.byte(i)
+        if in_cmt {
+            if b == '\n' {
+                in_cmt = false
+                line_no += 1
+            }
+            i += 1
+        } else if in_str {
+            if b == '\\' {
+                if i + 1 < n && txt.byte(i + 1) == '\n' {
+                    line_no += 1
+                }
+                i += 2
+            } else if b == '$' && i + 1 < n && txt.byte(i + 1) == '$' {
+                i += 2
+            } else if b == '$' && i + 1 < n && txt.byte(i + 1) == '{' {
+                interp_braces.push(0u64)
+                in_str = false
+                i += 2
+            } else {
+                if b == '\n' {
+                    line_no += 1
+                } else if b == '"' {
+                    in_str = false
+                }
+                i += 1
+            }
+        } else if in_char {
+            if b == '\\' {
+                i += 2
+            } else {
+                if b == '\'' { in_char = false }
+                i += 1
+            }
+        } else if b == '\n' {
+            line_no += 1
+            i += 1
+        } else if b == '/' && i + 1 < n && txt.byte(i + 1) == '/' {
+            in_cmt = true
+            i += 2
+        } else if b == '"' {
+            in_str = true
+            i += 1
+        } else if b == '\'' {
+            in_char = true
+            i += 1
+        } else if b == 'r' && (i == 0 || !is_ident_byte(txt.byte(i - 1))) {
+            let raw_end = raw_str_end(txt, i)
+            if raw_end > 0 {
+                let k = i
+                while k < raw_end {
+                    if txt.byte(k) == '\n' { line_no += 1 }
+                    k += 1
+                }
+                i = raw_end
+            } else {
+                let matched = check_needle_at(txt, i)
+                if matched != "" {
+                    hits.push((line_no, matched.clone()))
+                    i += matched.len()
+                } else {
+                    i += 1
+                }
+            }
+        } else if b == '{' {
+            if interp_braces.len() > 0 {
+                let top = interp_braces.len() - 1
+                interp_braces[top] += 1
+            }
+            i += 1
+        } else if b == '}' {
+            if interp_braces.len() > 0 {
+                let top = interp_braces.len() - 1
+                if interp_braces[top] > 0 {
+                    interp_braces[top] -= 1
+                } else {
+                    interp_braces.truncate(top)
+                    in_str = true
+                }
+            }
+            i += 1
+        } else {
+            let matched = check_needle_at(txt, i)
+            if matched != "" {
+                hits.push((line_no, matched.clone()))
+                i += matched.len()
+            } else {
+                i += 1
+            }
+        }
+    }
+    hits
+}
+
+priv fn check_needle_at(txt: str, pos: u64) -> str {
+    let prev_ok = pos == 0 || (!is_ident_byte(txt.byte(pos - 1)) && txt.byte(pos - 1) != '.')
+    if !prev_ok { return "" }
+    for k in 0..VIEW_BLOCKING_NEEDLES.len() {
+        let needle = VIEW_BLOCKING_NEEDLES[k]
+        if std.text.matches_at(txt, pos, needle) {
+            return needle.clone()
+        }
+    }
+    ""
+}
+
+/// Forbids blocking filesystem, process, network, HTTP, platform-FFI, and sleep calls
+/// in `blood/capillary_tui/view*.blood` (both direct code and `${...}` interpolations).
+pub fn check_view_event_loop_guards(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let tui_dir = join_path(root, "blood/capillary_tui")
+    if !is_dir(tui_dir) { return [] }
+    let errors: Vec<str> = []
+    let entries = (try std.sys.Fs.list(tui_dir)).ok() ?? return []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !is_view_event_loop_file(entry.name) { continue }
+        let path = join_path(tui_dir, entry.name)
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        let hits = find_view_blocking_hits(text)
+        for h in hits {
+            let (lineno, needle) = h
+            errors.push("$rel:$lineno: `$needle` forbidden in TUI view module; move off the UI event loop")
+        }
+    }
+    errors
+}
+
+priv fn scan_file_legacy_name(root: str, path: str, needle: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let text = read_text_opt(path) ?? return
+    let rel = std.path.relative(root, path)
+    let lines = text.lines()
+    for idx in 0..lines.len() {
+        let low = ascii_lower(lines[idx])
+        if low.contains(needle) {
+            let lineno = idx + 1
+            errors.push("$rel:$lineno: legacy project name `$needle` found; rename to `capillary`")
+        }
+    }
+}
+
+/// Ensures the retired legacy project name does not appear (case-insensitively) under
+/// `blood/capillary_*`, `contrib/`, `docs/`, `.github/workflows/`, or top-level repo files.
+pub fn check_no_legacy_name(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let needle = legacy_project_name()
+    let empty_exts: [str; 0] = []
+    for i in 0..BLOOD_PACKAGES.len() {
+        let dir = join_path(root, "blood/${BLOOD_PACKAGES[i]}")
+        if !is_dir(dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(dir, empty_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            if is_scannable_text_file(basename_view(path)) {
+                scan_file_legacy_name(root, path, needle, mut errors)
+            }
+        }
+    }
+    for i in 0..LEGACY_SCAN_DIRS.len() {
+        let dir = join_path(root, LEGACY_SCAN_DIRS[i])
+        if !is_dir(dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(dir, empty_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            if is_scannable_text_file(basename_view(path)) {
+                scan_file_legacy_name(root, path, needle, mut errors)
+            }
+        }
+    }
+    for i in 0..LEGACY_TOP_FILES.len() {
+        let path = join_path(root, LEGACY_TOP_FILES[i])
+        if is_file(path) {
+            scan_file_legacy_name(root, path, needle, mut errors)
+        }
+    }
+    errors
+}

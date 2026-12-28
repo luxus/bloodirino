@@ -1,5 +1,5 @@
 {
-  description = "Bloodirino — Twitch chat TUI with Kitty Graphics Protocol emotes written in Blood";
+  description = "Capillary — modular multi-platform live chat client written in Blood";
 
   nixConfig = {
     extra-substituters = [
@@ -23,52 +23,79 @@
       forAllSystems = f:
         nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
-      mkBloodirino =
+      mkCapillary =
         system: pkgs:
         let
           bloodLib = blood-nix.lib.${system};
         in
         bloodLib.buildBloodPackage {
-          pname = "bloodirino";
+          pname = "capillary";
           inherit version;
           src = ./blood;
-          entry = "bloodirino_tui.main";
+          entry = "capillary_tui.main";
           release = true;
           doCheck = true;
 
-          # When adding a future `bloodirino_gui` frontend via `pkg/ui`, add
+          # When adding a future `capillary_gui` frontend via `pkg/ui`, add
           # `blood-nix.packages.${system}.blood-ui` to `buildInputs`.
           buildInputs = [ ];
 
           meta = {
-            description = "Twitch chat TUI with Kitty Graphics Protocol emotes written in Blood";
+            description = "Modular multi-platform live chat TUI (Twitch, Kick, YouTube, X) with Kitty Graphics Protocol emotes written in Blood";
             license = pkgs.lib.licenses.mit;
-            mainProgram = "bloodirino";
+            mainProgram = "capillary";
+          };
+        };
+
+      mkCapillaryHeadless =
+        system: pkgs:
+        let
+          bloodLib = blood-nix.lib.${system};
+        in
+        bloodLib.buildBloodPackage {
+          pname = "capillary-headless";
+          inherit version;
+          src = ./blood;
+          entry = "capillary_headless.main";
+          release = true;
+          doCheck = false;
+          buildInputs = [ ];
+
+          meta = {
+            description = "Headless NDJSON AI bridge and OBS Browser Source HTTP/SSE overlay server for Capillary";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "capillary-headless";
           };
         };
     in
     {
       packages = forAllSystems (system: pkgs: rec {
-        bloodirino = mkBloodirino system pkgs;
-        default = bloodirino;
+        capillary = mkCapillary system pkgs;
+        capillary-headless = mkCapillaryHeadless system pkgs;
+        default = capillary;
       });
 
       apps = forAllSystems (system: pkgs: rec {
-        bloodirino = {
+        capillary = {
           type = "app";
-          program = "${mkBloodirino system pkgs}/bin/bloodirino";
+          program = "${mkCapillary system pkgs}/bin/capillary";
         };
-        default = bloodirino;
+        capillary-headless = {
+          type = "app";
+          program = "${mkCapillaryHeadless system pkgs}/bin/capillary-headless";
+        };
+        default = capillary;
       });
 
       overlays.default = final: _prev: {
-        bloodirino = mkBloodirino final.stdenv.hostPlatform.system final;
+        capillary = mkCapillary final.stdenv.hostPlatform.system final;
+        capillary-headless = mkCapillaryHeadless final.stdenv.hostPlatform.system final;
       };
 
       devShells = forAllSystems (system: pkgs: {
         default = blood-nix.lib.${system}.mkDevShell {
           src = ./blood;
-          # When adding a future `bloodirino_gui` frontend via `pkg/ui`, pass
+          # When adding a future `capillary_gui` frontend via `pkg/ui`, pass
           # `buildInputs = [ blood-nix.packages.${system}.blood-ui ];` here.
           packages = [
             pkgs.just
@@ -76,10 +103,12 @@
             pkgs.clang
           ];
           shellHook = ''
-            echo "Bloodirino — Twitch chat client written in Blood"
-            echo "just ci    — check, lint, test, guards"
-            echo "just build — build blood/target/bloodirino"
-            echo "just demo  — launch in demo mode"
+            echo "Capillary — modular multi-platform live chat client written in Blood"
+            echo "just ci            — check, lint (14 pkgs), test, guards"
+            echo "just build         — build capillary and capillary-headless"
+            echo "just demo          — launch TUI in multi-platform demo mode"
+            echo "just overlay-demo  — launch OBS overlay server on 127.0.0.1:8787"
+            echo "just headless-demo — launch AI/script NDJSON stdio bridge"
           '';
         };
       });

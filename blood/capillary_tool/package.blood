@@ -1,0 +1,14 @@
+Package {
+    name: "capillary_tool"
+    entry: "capillary_tool.main"
+    deps: [
+        Dep {
+            name: "regex"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+                path: "pkg/regex"
+            }
+        }
+    ]
+}
