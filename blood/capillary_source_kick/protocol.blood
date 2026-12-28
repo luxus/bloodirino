@@ -1,0 +1,738 @@
+namespace capillary_source_kick
+
+/// Default Kick Pusher WebSocket endpoint.
+pub const KICK_PUSHER_WS_URL: str = "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0-rc2&flash=false"
+
+/// Parsed event emitted from a Kick Pusher WebSocket JSON frame.
+@derive(Eq)
+pub enum KickPusherEvent {
+    ConnectionEstablished { socket_id: str }
+    Ping
+    Subscribed { channel: str }
+    ChatMessage(capillary_core.ChatMessage)
+    MessageDeleted { msg_id: str }
+    UserBanned { user: str, duration_m: Option<u64> }
+    PinnedMessage(Option<capillary_core.PinnedMessage>)
+    Error(str)
+    Unknown(str)
+}
+
+/// Metadata resolved from Kick's v2 or public v1 channel APIs.
+@derive(Eq, Show)
+pub struct KickChannelInfo {
+    pub slug: str
+    pub chatroom_id: str
+    pub broadcaster_user_id: str
+    pub stream_status: capillary_core.StreamStatus
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_room_id(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_digit(b)
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_emote_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '[' || b == ']' || b == ':' || b == '\r' || b == '\n' || b == ' ' || b == '\t' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `"slug"` or `"slug@12345"` into a normalized Kick slug and optional explicit `chatroom_id`.
+pub fn parse_kick_channel_spec(raw: str) -> (str, Option<str>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("", .None)
+    }
+    match (try std.text.split_once(trimmed, "@")) {
+        .Ok(pair) => {
+            let slug = capillary_core.normalize_channel_for_platform(.Kick, pair.before)
+            let room = pair.after.trim()
+            if is_valid_room_id(room) {
+                (slug, .Some(room))
+            } else {
+                (slug, .None)
+            }
+        }
+        .Err(_) => {
+            let slug = capillary_core.normalize_channel_for_platform(.Kick, trimmed)
+            (slug, .None)
+        }
+    }
+}
+
+/// Encodes a Pusher `pusher:subscribe` frame for `chatrooms.<chatroom_id>.v2`.
+pub fn format_pusher_subscribe(chatroom_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", "pusher:subscribe")
+    w.key("data")
+    w.begin_object()
+    w.field_str("auth", "")
+    w.field_str("channel", "chatrooms.$chatroom_id.v2")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a Pusher `pusher:unsubscribe` frame for `chatrooms.<chatroom_id>.v2`.
+pub fn format_pusher_unsubscribe(chatroom_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", "pusher:unsubscribe")
+    w.key("data")
+    w.begin_object()
+    w.field_str("channel", "chatrooms.$chatroom_id.v2")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a Pusher `pusher:pong` keepalive reply frame.
+pub fn format_pusher_pong() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", "pusher:pong")
+    w.key("data")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Extracts the chatroom ID from a Pusher channel name like `"chatrooms.12345.v2"`.
+pub fn extract_chatroom_id(pusher_channel: str) -> Option<str> {
+    if !pusher_channel.starts_with("chatrooms.") {
+        return .None
+    }
+    let rest = pusher_channel[10..pusher_channel.len()]
+    let trimmed = if rest.ends_with(".v2") {
+        rest[0..rest.len() - 3]
+    } else {
+        rest
+    }
+    if is_valid_room_id(trimmed) {
+        .Some(trimmed.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn count_chars_between(s: str, start_byte: u64, end_byte: u64) -> u64 {
+    let count: u64 = 0
+    let pos = start_byte
+    while pos < end_byte {
+        let dec = std.text.decode_char(s, pos)
+        count += 1
+        pos += dec.len
+    }
+    count
+}
+
+priv fn try_match_emote_token(text: str, start_byte: u64) -> Option<(u64, str, str)> {
+    let n = text.len()
+    let prefix = "[emote:"
+    if start_byte + prefix.len() >= n {
+        return .None
+    }
+    if text[start_byte..start_byte + prefix.len()] != prefix {
+        return .None
+    }
+    let id_start = start_byte + prefix.len()
+    let pos = id_start
+    while pos < n && text.byte(pos) != ':' && text.byte(pos) != ']' && text.byte(pos) != '[' {
+        pos += 1
+    }
+    if pos >= n || text.byte(pos) != ':' {
+        return .None
+    }
+    let id = text[id_start..pos]
+    if !is_ascii_digits(id) {
+        return .None
+    }
+    let name_start = pos + 1
+    let end_pos = name_start
+    while end_pos < n && text.byte(end_pos) != ']' && text.byte(end_pos) != '[' {
+        let dec = std.text.decode_char(text, end_pos)
+        end_pos += dec.len
+    }
+    if end_pos >= n || text.byte(end_pos) != ']' {
+        return .None
+    }
+    let name = text[name_start..end_pos]
+    if !is_valid_emote_name(name) {
+        return .None
+    }
+    .Some((end_pos + 1, id.clone(), name.clone()))
+}
+
+/// Parses `[emote:<id>:<name>]` tokens in `text` into normalized segments and native emote ranges.
+/// Indices in `NativeEmoteRange` are inclusive Unicode scalar offsets into `text`.
+pub fn parse_kick_emotes(
+    text: str,
+) -> (Vec<capillary_core.MessageSegment>, Vec<capillary_core.NativeEmoteRange>) {
+    let segments: Vec<capillary_core.MessageSegment> = []
+    let ranges: Vec<capillary_core.NativeEmoteRange> = []
+    let n = text.len()
+    let pos: u64 = 0
+    let plain_start: u64 = 0
+    let char_idx: u64 = 0
+
+    while pos < n {
+        if text.byte(pos) == '[' {
+            if try_match_emote_token(text, pos) is .Some((after_byte, id, name)) {
+                if pos > plain_start {
+                    segments.push(.Text(text[plain_start..pos].clone()))
+                }
+                let tok_chars = count_chars_between(text, pos, after_byte)
+                let end_char = if tok_chars > 0 { char_idx + tok_chars - 1 } else { char_idx }
+                let url = "https://files.kick.com/emotes/$id/fullsize"
+                ranges.push(capillary_core.NativeEmoteRange {
+                    id: id.clone(),
+                    start: char_idx,
+                    end: end_char,
+                    provider: .Kick,
+                    url,
+                })
+                segments.push(.Emote {
+                    id,
+                    code: name,
+                    provider: .Kick,
+                    zero_width: false,
+                })
+                char_idx += tok_chars
+                pos = after_byte
+                plain_start = after_byte
+                continue
+            }
+        }
+        let dec = std.text.decode_char(text, pos)
+        pos += dec.len
+        char_idx += 1
+    }
+
+    if n > plain_start {
+        segments.push(.Text(text[plain_start..n].clone()))
+    }
+    (segments, ranges)
+}
+
+priv fn json_str_or_empty(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_bool_or_false(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn json_u64_opt(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64()
+        .None => .None
+    }
+}
+
+priv fn json_id_str(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.as_str() is .Some(s) {
+                return s
+            }
+            if x.as_u64() is .Some(n) {
+                return "$n"
+            }
+            ""
+        }
+        .None => ""
+    }
+}
+
+priv fn parse_timestamp_ms(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.as_u64() is .Some(n) {
+                return n
+            }
+            if x.as_str() is .Some(s) {
+                if (try std.time.parse_rfc3339(s)) is .Ok(ts) {
+                    if ts.ns > 0 {
+                        return (ts.ns / 1000000).to_u64()
+                    }
+                }
+            }
+            0
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_pusher_data_obj(root: view std.json.Value) -> Option<std.json.Value> {
+    let .Some(dv) = root.get_view("data") else { return .None }
+    if dv.as_str() is .Some(s) {
+        return match (try std.json.Value.parse(s)) {
+            .Ok(parsed) => if parsed.is_object() { .Some(parsed) } else { .None }
+            .Err(_) => .None
+        }
+    }
+    if dv.is_object() {
+        let encoded = dv.encode()
+        return match (try std.json.Value.parse(encoded)) {
+            .Ok(parsed) => .Some(parsed)
+            .Err(_) => .None
+        }
+    }
+    .None
+}
+
+priv fn parse_kick_badges(identity: view std.json.Value) -> Vec<capillary_core.Badge> {
+    let out: Vec<capillary_core.Badge> = []
+    let .Some(arr) = identity.get_view("badges") else { return out }
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(b) && b.is_object() {
+            let name = json_str_or_empty(b, "type")
+            if !name.is_empty() {
+                let ver = json_id_str(b, "count")
+                out.push(capillary_core.Badge {
+                    name,
+                    version: if ver.is_empty() { "1" } else { ver },
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_kick_reply(
+    source: capillary_core.ChannelId,
+    data: view std.json.Value,
+) -> Option<capillary_core.ReplyInfo> {
+    let .Some(meta) = data.get_view("metadata") else { return .None }
+    if !meta.is_object() {
+        return .None
+    }
+    let .Some(orig) = meta.get_view("original_message") else { return .None }
+    if !orig.is_object() {
+        return .None
+    }
+    let parent_msg_id = json_id_str(orig, "id")
+    let parent_body = json_str_or_empty(orig, "content")
+    if parent_msg_id.is_empty() && parent_body.is_empty() {
+        return .None
+    }
+    let parent_display = match meta.get_view("original_sender") {
+        .Some(os) => if os.is_object() { json_str_or_empty(os, "username") } else { "" }
+        .None => ""
+    }
+    let parent_login = capillary_core.ascii_lower_str(parent_display)
+    .Some(capillary_core.ReplyInfo {
+        source: source.clone(),
+        parent_msg_id,
+        parent_user_login: parent_login,
+        parent_display_name: parent_display,
+        parent_body,
+    })
+}
+
+priv fn parse_chat_message_event(
+    source: capillary_core.ChannelId,
+    data: view std.json.Value,
+) -> KickPusherEvent {
+    let id = json_id_str(data, "id")
+    let raw_text = json_str_or_empty(data, "content")
+    let timestamp_ms = parse_timestamp_ms(data, "created_at")
+    let display_name = ""
+    let color: Option<capillary_caps.Rgb> = .None
+    let badges: Vec<capillary_core.Badge> = []
+    if data.get_view("sender") is .Some(sender) && sender.is_object() {
+        display_name = json_str_or_empty(sender, "username")
+        if sender.get_view("identity") is .Some(ident) && ident.is_object() {
+            let color_str = json_str_or_empty(ident, "color")
+            if !color_str.is_empty() {
+                color = capillary_core.parse_hex_color(color_str)
+            }
+            badges = parse_kick_badges(ident)
+        }
+    }
+    let author = capillary_core.ascii_lower_str(display_name)
+    let (segments, native_emotes) = parse_kick_emotes(raw_text)
+    let reply = parse_kick_reply(source, data)
+    .ChatMessage(capillary_core.ChatMessage {
+        id,
+        source: source.clone(),
+        timestamp_ms,
+        author,
+        display_name,
+        color,
+        badges,
+        raw_text,
+        segments,
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+        native_emotes,
+        reply,
+    })
+}
+
+priv fn parse_subscription_event(
+    source: capillary_core.ChannelId,
+    data: view std.json.Value,
+) -> KickPusherEvent {
+    let user = json_str_or_empty(data, "username")
+    let months = json_u64_opt(data, "months") ?? 1
+    let label = "${months}m Sub"
+    let raw_text = if user.is_empty() {
+        "Subscribed ($months months)"
+    } else {
+        "$user subscribed ($months months)"
+    }
+    let (segments, native_emotes) = parse_kick_emotes(raw_text)
+    .ChatMessage(capillary_core.ChatMessage {
+        id: json_id_str(data, "id"),
+        source: source.clone(),
+        timestamp_ms: parse_timestamp_ms(data, "created_at"),
+        author: capillary_core.ascii_lower_str(user),
+        display_name: user,
+        color: .Some(capillary_caps.Rgb { r: 83, g: 252, b: 24 }),
+        badges: [],
+        raw_text,
+        segments,
+        kind: .UserNotice,
+        deleted: false,
+        is_mention: false,
+        native_emotes,
+        monetary: .Some(capillary_core.MonetaryInfo {
+            amount_label: label,
+            currency: "Kick",
+            tier: "Sub",
+            color_hex: "#53FC18",
+        }),
+        event_kind: "subscription",
+    })
+}
+
+priv fn parse_gifted_subs_event(
+    source: capillary_core.ChannelId,
+    data: view std.json.Value,
+) -> KickPusherEvent {
+    let gifter = json_str_or_empty(data, "gifter_username")
+    if gifter.is_empty() {
+        gifter = json_str_or_empty(data, "username")
+    }
+    let count: u64 = match data.get_view("gifted_usernames") {
+        .Some(arr) => if arr.is_array() { arr.len() } else { 0 }
+        .None => 0
+    }
+    if count == 0 {
+        count = json_u64_opt(data, "gift_count") ?? 1
+    }
+    let label = "$count Gifted Subs"
+    let raw_text = if gifter.is_empty() {
+        "Gifted $count subscriptions"
+    } else {
+        "$gifter gifted $count subscriptions"
+    }
+    let (segments, native_emotes) = parse_kick_emotes(raw_text)
+    .ChatMessage(capillary_core.ChatMessage {
+        id: json_id_str(data, "id"),
+        source: source.clone(),
+        timestamp_ms: parse_timestamp_ms(data, "created_at"),
+        author: capillary_core.ascii_lower_str(gifter),
+        display_name: gifter,
+        color: .Some(capillary_caps.Rgb { r: 83, g: 252, b: 24 }),
+        badges: [],
+        raw_text,
+        segments,
+        kind: .UserNotice,
+        deleted: false,
+        is_mention: false,
+        native_emotes,
+        monetary: .Some(capillary_core.MonetaryInfo {
+            amount_label: label,
+            currency: "Kick",
+            tier: "Gift",
+            color_hex: "#53FC18",
+        }),
+        event_kind: "gifted_subscriptions",
+    })
+}
+
+priv fn parse_pinned_message_event(data: view std.json.Value) -> KickPusherEvent {
+    let .Some(msg) = data.get_view("message") else { return .PinnedMessage(.None) }
+    if !msg.is_object() {
+        return .PinnedMessage(.None)
+    }
+    let id = json_id_str(msg, "id")
+    let text = json_str_or_empty(msg, "content")
+    let author = match msg.get_view("sender") {
+        .Some(s) => if s.is_object() { json_str_or_empty(s, "username") } else { "" }
+        .None => ""
+    }
+    let pinned_by = match data.get_view("pinned_by") {
+        .Some(p) => if p.is_object() { json_str_or_empty(p, "username") } else { "" }
+        .None => ""
+    }
+    .PinnedMessage(.Some(capillary_core.PinnedMessage {
+        id,
+        author,
+        pinned_by,
+        text,
+    }))
+}
+
+/// Parses one raw JSON frame received from Kick's Pusher WebSocket.
+pub fn parse_pusher_frame(channel_slug: str, raw_json: str) -> KickPusherEvent {
+    let .Ok(root) = try std.json.Value.parse(raw_json) else { return .Error("invalid JSON frame") }
+    if !root.is_object() {
+        return .Error("Pusher frame must be a JSON object")
+    }
+    let event_name = json_str_or_empty(root, "event")
+    if event_name.is_empty() {
+        return .Unknown("")
+    }
+    let norm_slug = capillary_core.normalize_channel_for_platform(.Kick, channel_slug)
+    let source = capillary_core.ChannelId { platform: .Kick, channel: norm_slug }
+
+    if event_name == "pusher:ping" {
+        return .Ping
+    }
+    if event_name == "pusher_internal:subscription_succeeded" {
+        let ch = json_str_or_empty(root, "channel")
+        if ch.is_empty() {
+            if parse_pusher_data_obj(root) is .Some(d) {
+                ch = json_str_or_empty(d, "channel")
+            }
+        }
+        return .Subscribed { channel: ch }
+    }
+    if event_name == "pusher:error" {
+        if parse_pusher_data_obj(root) is .Some(d) {
+            let msg = json_str_or_empty(d, "message")
+            if !msg.is_empty() {
+                return .Error(msg)
+            }
+        }
+        return .Error(json_str_or_empty(root, "data"))
+    }
+    if event_name == "App\\Events\\PinnedMessageDeletedEvent" {
+        return .PinnedMessage(.None)
+    }
+
+    let .Some(data) = parse_pusher_data_obj(root) else { return .Unknown(event_name) }
+
+    if event_name == "pusher:connection_established" {
+        return .ConnectionEstablished { socket_id: json_str_or_empty(data, "socket_id") }
+    }
+    if event_name == "App\\Events\\ChatMessageEvent" {
+        return parse_chat_message_event(source, data)
+    }
+    if event_name == "App\\Events\\MessageDeletedEvent" {
+        let msg_id = match data.get_view("message") {
+            .Some(m) => if m.is_object() { json_id_str(m, "id") } else { "" }
+            .None => ""
+        }
+        if msg_id.is_empty() {
+            msg_id = json_id_str(data, "id")
+        }
+        return .MessageDeleted { msg_id }
+    }
+    if event_name == "App\\Events\\UserBannedEvent" {
+        let user = match data.get_view("user") {
+            .Some(u) => if u.is_object() {
+                let un = json_str_or_empty(u, "username")
+                if un.is_empty() { json_str_or_empty(u, "slug") } else { un }
+            } else { "" }
+            .None => ""
+        }
+        return .UserBanned { user, duration_m: json_u64_opt(data, "duration") }
+    }
+    if event_name == "App\\Events\\PinnedMessageCreatedEvent" {
+        return parse_pinned_message_event(data)
+    }
+    if event_name == "App\\Events\\SubscriptionEvent" {
+        return parse_subscription_event(source, data)
+    }
+    if event_name == "App\\Events\\GiftedSubscriptionsEvent" {
+        return parse_gifted_subs_event(source, data)
+    }
+    .Unknown(event_name)
+}
+
+priv fn parse_category_name(obj: view std.json.Value) -> str {
+    if obj.get_view("categories") is .Some(arr) && arr.is_array() && arr.len() > 0 {
+        if arr.at_view(0) is .Some(c) && c.is_object() {
+            let name = json_str_or_empty(c, "name")
+            if !name.is_empty() {
+                return name
+            }
+        }
+    }
+    if obj.get_view("category") is .Some(cat) && cat.is_object() {
+        return json_str_or_empty(cat, "name")
+    }
+    ""
+}
+
+priv fn parse_v2_channel_info(slug_fb: str, obj: view std.json.Value) -> Option<KickChannelInfo> {
+    let chatroom_id = match obj.get_view("chatroom") {
+        .Some(cr) => if cr.is_object() { json_id_str(cr, "id") } else { "" }
+        .None => ""
+    }
+    let broadcaster_user_id = json_id_str(obj, "user_id")
+    let logo_url = ""
+    if obj.get_view("user") is .Some(u) && u.is_object() {
+        if broadcaster_user_id.is_empty() {
+            broadcaster_user_id = json_id_str(u, "id")
+        }
+        logo_url = json_str_or_empty(u, "profile_pic")
+    }
+    if chatroom_id.is_empty() && broadcaster_user_id.is_empty() {
+        return .None
+    }
+    let raw_slug = json_str_or_empty(obj, "slug")
+    let slug = capillary_core.normalize_channel_for_platform(
+        .Kick,
+        if raw_slug.is_empty() { slug_fb } else { raw_slug },
+    )
+    let status = capillary_core.StreamStatus { logo_url }
+    if obj.get_view("livestream") is .Some(ls) && ls.is_object() {
+        status.is_live = true
+        status.viewer_count = json_u64_opt(ls, "viewer_count") ?? 0
+        status.title = json_str_or_empty(ls, "session_title")
+        status.game = parse_category_name(ls)
+    }
+    .Some(KickChannelInfo {
+        slug,
+        chatroom_id,
+        broadcaster_user_id,
+        stream_status: status,
+    })
+}
+
+priv fn parse_v1_channel_info(slug_fb: str, obj: view std.json.Value) -> Option<KickChannelInfo> {
+    let broadcaster_user_id = json_id_str(obj, "broadcaster_user_id")
+    let chatroom_id = json_id_str(obj, "chatroom_id")
+    if chatroom_id.is_empty() && obj.get_view("chatroom") is .Some(cr) && cr.is_object() {
+        chatroom_id = json_id_str(cr, "id")
+    }
+    if chatroom_id.is_empty() && broadcaster_user_id.is_empty() {
+        return .None
+    }
+    let raw_slug = json_str_or_empty(obj, "slug")
+    let slug = capillary_core.normalize_channel_for_platform(
+        .Kick,
+        if raw_slug.is_empty() { slug_fb } else { raw_slug },
+    )
+    let title = json_str_or_empty(obj, "stream_title")
+    let game = parse_category_name(obj)
+    let status = capillary_core.StreamStatus {
+        title,
+        game,
+        logo_url: json_str_or_empty(obj, "banner_picture"),
+    }
+    if obj.get_view("stream") is .Some(st) && st.is_object() {
+        status.is_live = json_bool_or_false(st, "is_live")
+        status.viewer_count = json_u64_opt(st, "viewer_count") ?? 0
+        if status.logo_url.is_empty() {
+            status.logo_url = json_str_or_empty(st, "thumbnail")
+        }
+    }
+    .Some(KickChannelInfo {
+        slug,
+        chatroom_id,
+        broadcaster_user_id,
+        stream_status: status,
+    })
+}
+
+/// Parses channel metadata from either Kick v2 (`kick.com/api/v2/channels/<slug>`)
+/// or Kick public v1 (`api.kick.com/public/v1/channels`).
+pub fn parse_kick_channel_info(slug: str, json_str: str) -> Option<KickChannelInfo> {
+    let .Ok(root) = try std.json.Value.parse(json_str) else { return .None }
+    if !root.is_object() {
+        return .None
+    }
+    if root.get_view("data") is .Some(arr) && arr.is_array() && arr.len() > 0 {
+        if arr.at_view(0) is .Some(item) && item.is_object() {
+            return parse_v1_channel_info(slug, item)
+        }
+        return .None
+    }
+    if root.get_view("chatroom") is .Some(cr) && cr.is_object() {
+        return parse_v2_channel_info(slug, root)
+    }
+    if root.get_view("broadcaster_user_id") is .Some(_) {
+        return parse_v1_channel_info(slug, root)
+    }
+    parse_v2_channel_info(slug, root)
+}
+
+/// Builds the JSON payload for `POST https://api.kick.com/public/v1/chat`.
+pub fn build_kick_send_json(
+    broadcaster_user_id: str,
+    content: str,
+    reply_to_id: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "user")
+    if is_ascii_digits(broadcaster_user_id) {
+        let num_opt: Option<u64> = try std.num.parse_u64(broadcaster_user_id)
+        match num_opt {
+            .Some(num) => w.field_u64("broadcaster_user_id", num)
+            .None => w.field_str("broadcaster_user_id", broadcaster_user_id)
+        }
+    } else {
+        w.field_str("broadcaster_user_id", broadcaster_user_id)
+    }
+    w.field_str("content", content)
+    if reply_to_id is .Some(rid) && !rid.is_empty() {
+        w.field_str("reply_to_message_id", rid)
+    }
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,242 @@
+namespace capillary_source_kick
+
+priv const KICK_MAX_JSON_BYTES: u64 = 524288
+priv const KICK_V1_CHANNELS_URL: str = "https://api.kick.com/public/v1/channels"
+priv const KICK_V2_CHANNELS_URL: str = "https://kick.com/api/v2/channels"
+priv const KICK_V1_CHAT_URL: str = "https://api.kick.com/public/v1/chat"
+priv const KICK_V1_BANS_URL: str = "https://api.kick.com/public/v1/moderation/bans"
+
+/// Errors returned by Kick HTTP and WebSocket operations.
+@derive(Eq, Show)
+pub enum KickError {
+    Http(str)
+    Parse(str)
+    Unauthorized(str)
+    RateLimited(str)
+    WebSocket(str)
+    NotReady(str)
+}
+
+priv fn build_bearer_buffer(bearer: str) -> std.bytes.Bytes {
+    let raw = if bearer.starts_with("Bearer ") {
+        bearer[7..bearer.len()]
+    } else {
+        bearer
+    }
+    let buf = std.bytes.Bytes.with_capacity(7 + raw.len())
+    buf.push_str("Bearer ")
+    buf.push_str(raw)
+    buf
+}
+
+priv fn check_kick_status(status: u16, label: str) fails { KickError } {
+    if status == 401 || status == 403 {
+        fail .Unauthorized("$label rejected with HTTP $status")
+    }
+    if status == 429 {
+        fail .RateLimited("$label rate limited (HTTP 429)")
+    }
+    if status < 200 || status >= 300 {
+        fail .Http("$label failed with HTTP $status")
+    }
+}
+
+priv fn decode_utf8_body(resp: http.ClientResponse) -> str fails { KickError } {
+    try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .Parse("Kick response body is not valid UTF-8"),
+    }
+}
+
+priv fn bearer_opts(
+    auth_buf: std.bytes.Bytes,
+    has_json: bool,
+) -> http.RequestOptions fails { KickError } {
+    let auth_val = try { auth_buf.to_str()? } catch {
+        std.Malformed { .. } => fail .Parse("invalid UTF-8 in bearer header"),
+    }
+    let headers: Vec<(str, str)> = [
+        ("Authorization", auth_val),
+        ("Accept", "application/json"),
+    ]
+    if has_json {
+        headers.push(("Content-Type", "application/json"))
+    }
+    http.RequestOptions {
+        headers,
+        max_response_bytes: .Some(KICK_MAX_JSON_BYTES),
+    }
+}
+
+priv fn fetch_v1_channel_info(
+    safe_slug: str,
+    bearer: str,
+) -> KickChannelInfo needs { http.Client } fails { KickError } {
+    let auth_buf = build_bearer_buffer(bearer)
+    let opts = try { bearer_opts(auth_buf, false)? } catch {
+        err => {
+            auth_buf.zeroize()
+            fail err
+        }
+    }
+    let url = "$KICK_V1_CHANNELS_URL?slug=$safe_slug"
+    let resp_res = try { http.Client.get(url, opts)? }
+    auth_buf.zeroize()
+    let resp = match move resp_res {
+        .Ok(r) => r
+        .Err(err) => fail .Http("Kick v1 channel lookup failed: ${err.describe()}")
+    }
+    check_kick_status(resp.status, "Kick v1 channel lookup")?
+    let body = decode_utf8_body(resp)?
+    match parse_kick_channel_info(safe_slug, body) {
+        .Some(info) => info
+        .None => fail .Parse("Kick v1 channel response missing channel identifiers")
+    }
+}
+
+priv fn fetch_v2_channel_info(
+    safe_slug: str,
+) -> KickChannelInfo needs { http.Client } fails { KickError } {
+    let opts = http.RequestOptions {
+        headers: [("Accept", "application/json")],
+        max_response_bytes: .Some(KICK_MAX_JSON_BYTES),
+    }
+    let url = "$KICK_V2_CHANNELS_URL/$safe_slug"
+    let resp = try { http.Client.get(url, opts)? } catch {
+        err => fail .Http("Kick v2 channel lookup failed: ${err.describe()}")
+    }
+    check_kick_status(resp.status, "Kick v2 channel lookup")?
+    let body = decode_utf8_body(resp)?
+    match parse_kick_channel_info(safe_slug, body) {
+        .Some(info) => info
+        .None => fail .Parse("Kick v2 channel response missing channel identifiers")
+    }
+}
+
+/// Fetches channel metadata (`chatroom_id`, `broadcaster_user_id`, live status) for `slug`.
+/// When `bearer_opt` is provided, prefers Kick's public v1 API and falls back to v2 when needed.
+pub fn fetch_kick_channel_info(
+    slug: str,
+    bearer_opt: Option<str>,
+) -> KickChannelInfo needs { http.Client } fails { KickError } {
+    let safe_slug = capillary_core.normalize_channel_for_platform(.Kick, slug)
+    if safe_slug.is_empty() {
+        fail .Parse("Kick channel slug must not be empty")
+    }
+    if bearer_opt is .Some(bearer) && !bearer.is_empty() {
+        match (try fetch_v1_channel_info(safe_slug, bearer)) {
+            .Ok(info) => {
+                if !info.chatroom_id.is_empty() {
+                    return info
+                }
+                if (try fetch_v2_channel_info(safe_slug)) is .Ok(v2) {
+                    return KickChannelInfo {
+                        slug: info.slug,
+                        chatroom_id: v2.chatroom_id,
+                        broadcaster_user_id: if info.broadcaster_user_id.is_empty() {
+                            v2.broadcaster_user_id
+                        } else {
+                            info.broadcaster_user_id
+                        },
+                        stream_status: if info.stream_status.is_live {
+                            info.stream_status
+                        } else {
+                            v2.stream_status
+                        },
+                    }
+                }
+                return info
+            }
+            .Err(.Unauthorized(msg)) => fail .Unauthorized(msg)
+            .Err(.RateLimited(msg)) => fail .RateLimited(msg)
+            .Err(_) => {}
+        }
+    }
+    fetch_v2_channel_info(safe_slug)?
+}
+
+/// Sends a chat message via `POST https://api.kick.com/public/v1/chat`.
+pub fn send_kick_chat_message(
+    bearer: str,
+    broadcaster_user_id: str,
+    content: str,
+    reply_to_id: Option<str>,
+) needs { http.Client } fails { KickError } {
+    if bearer.is_empty() {
+        fail .Unauthorized("Kick OAuth bearer token required to send messages")
+    }
+    if broadcaster_user_id.is_empty() {
+        fail .NotReady("missing Kick broadcaster_user_id for channel")
+    }
+    if content.is_empty() {
+        fail .Parse("Kick message content must not be empty")
+    }
+    let payload = build_kick_send_json(broadcaster_user_id, content, reply_to_id)
+    let auth_buf = build_bearer_buffer(bearer)
+    let opts = try { bearer_opts(auth_buf, true)? } catch {
+        err => {
+            auth_buf.zeroize()
+            fail err
+        }
+    }
+    let resp_res = try {
+        http.Client.post(KICK_V1_CHAT_URL, .Text { data: payload }, opts)?
+    }
+    auth_buf.zeroize()
+    let resp = match move resp_res {
+        .Ok(r) => r
+        .Err(err) => fail .Http("Kick send message failed: ${err.describe()}")
+    }
+    check_kick_status(resp.status, "Kick send message")?
+}
+
+priv fn write_id_field(mut w: std.json.Writer, key: str, raw: str) {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(n) => w.field_u64(key, n)
+        .None => w.field_str(key, raw)
+    }
+}
+
+/// Bans or times out a user via `POST https://api.kick.com/public/v1/moderation/bans`.
+pub fn ban_kick_user(
+    bearer: str,
+    broadcaster_user_id: str,
+    target_user_id: str,
+    duration_m: Option<u64>,
+    reason: str,
+) needs { http.Client } fails { KickError } {
+    if bearer.is_empty() {
+        fail .Unauthorized("Kick OAuth bearer token required for moderation")
+    }
+    if broadcaster_user_id.is_empty() || target_user_id.is_empty() {
+        fail .NotReady("missing broadcaster_user_id or target_user_id")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_id_field(mut w, "broadcaster_user_id", broadcaster_user_id)
+    write_id_field(mut w, "user_id", target_user_id)
+    if duration_m is .Some(dur) && dur > 0 {
+        w.field_u64("duration", dur)
+    }
+    if !reason.is_empty() {
+        w.field_str("reason", reason)
+    }
+    w.end_object()
+    let payload = w.finish()
+    let auth_buf = build_bearer_buffer(bearer)
+    let opts = try { bearer_opts(auth_buf, true)? } catch {
+        err => {
+            auth_buf.zeroize()
+            fail err
+        }
+    }
+    let resp_res = try {
+        http.Client.post(KICK_V1_BANS_URL, .Text { data: payload }, opts)?
+    }
+    auth_buf.zeroize()
+    let resp = match move resp_res {
+        .Ok(r) => r
+        .Err(err) => fail .Http("Kick ban user failed: ${err.describe()}")
+    }
+    check_kick_status(resp.status, "Kick ban user")?
+}
