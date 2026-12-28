@@ -1,0 +1,166 @@
+namespace capillary_headless
+
+test "parse_cli_args handles stdio, overlay-http, feed, channels, and demo" {
+    let stdio_cli = parse_cli_args(["--stdio", "--demo"])
+    assert(stdio_cli.error.is_none())
+    assert(stdio_cli.stdio_mode)
+    assert(!stdio_cli.overlay_http)
+    assert(stdio_cli.demo)
+
+    let http_default = parse_cli_args(["--overlay-http", "--demo"])
+    assert(http_default.error.is_none())
+    assert(http_default.overlay_http)
+    assert(http_default.overlay_port == DEFAULT_OVERLAY_PORT)
+    assert(http_default.demo)
+
+    let http_port = parse_cli_args(["--overlay-http", "9090", "--channels", "twitch:a,kick:b"])
+    assert(http_port.error.is_none())
+    assert(http_port.overlay_http)
+    assert(http_port.overlay_port == 9090)
+    assert(http_port.channels.len() == 2)
+    assert(http_port.channels[0] == "twitch:a")
+    assert(http_port.channels[1] == "kick:b")
+
+    let feed_cli = parse_cli_args(["--stdio", "--feed", "all=tw:a,kc:b,yt:@c"])
+    assert(feed_cli.error.is_none())
+    assert(feed_cli.feeds.len() == 1)
+    assert(feed_cli.feeds[0].name == "all")
+    assert(feed_cli.feeds[0].sources.len() == 3)
+    assert(feed_cli.feeds[0].sources[0] == "twitch:a")
+    assert(feed_cli.feeds[0].sources[1] == "kick:b")
+    assert(feed_cli.feeds[0].sources[2] == "youtube:c")
+
+    let bad_port = parse_cli_args(["--overlay-http", "0"])
+    assert(bad_port.error.is_some())
+
+    let unknown = parse_cli_args(["--wat"])
+    assert(unknown.error.is_some())
+}
+
+test "build_headless_demo_state merges all 4 platforms with SuperChat" {
+    let app = build_headless_demo_state()
+    assert(app.feeds.len() == 1)
+    assert(app.feeds[0].name == "multichat")
+    assert(app.feeds[0].sources.len() == 4)
+    assert(app.feeds[0].messages.len() == 4)
+    assert(app.feeds[0].messages[0].source.platform == .Twitch)
+    assert(app.feeds[0].messages[1].source.platform == .Kick)
+    assert(app.feeds[0].messages[2].source.platform == .YouTube)
+    assert(app.feeds[0].messages[2].monetary.is_some())
+    assert(app.feeds[0].messages[3].source.platform == .X)
+}
+
+test "handle_wire_line dispatches ping, caps, snapshot, overlay, subscribe, send, shutdown, and errors" {
+    let app = build_headless_demo_state()
+    let caps = capillary_caps.OutputCaps.headless_stdio()
+
+    let (ping_resp, ping_cmds, ping_stop) = handle_wire_line(mut app, "{\"cmd\":\"ping\"}", caps)
+    assert(ping_resp.contains("\"type\":\"pong\""))
+    assert(ping_cmds.is_empty())
+    assert(!ping_stop)
+
+    let (caps_resp, _, _) = handle_wire_line(mut app, "{\"cmd\":\"caps\"}", caps)
+    assert(caps_resp.contains("\"type\":\"caps\""))
+    assert(caps_resp.contains("\"twitch\""))
+    assert(caps_resp.contains("\"kick\""))
+    assert(caps_resp.contains("\"youtube\""))
+    assert(caps_resp.contains("\"x\""))
+
+    let (snap_resp, _, _) = handle_wire_line(mut app, "{\"cmd\":\"snapshot\"}", caps)
+    assert(snap_resp.contains("\"type\":\"snapshot\""))
+    assert(snap_resp.contains("\"multichat\""))
+    assert(snap_resp.contains("\"message_count\":4"))
+
+    let (ov_resp, _, _) = handle_wire_line(mut app, "{\"cmd\":\"overlay\",\"feed_index\":0,\"max_items\":2}", caps)
+    assert(ov_resp.contains("\"feed\":\"multichat\""))
+    assert(ov_resp.contains("$5.00"))
+
+    let (sub_resp, sub_cmds, _) = handle_wire_line(
+        mut app,
+        "{\"cmd\":\"subscribe\",\"feed\":\"extra\",\"sources\":[\"twitch:demo\",\"kick:demo\"]}",
+        caps,
+    )
+    assert(sub_resp.contains("\"type\":\"subscribed\""))
+    assert(sub_cmds.len() == 2)
+    assert(app.feeds.len() == 2)
+
+    let (send_resp, send_cmds, _) = handle_wire_line(
+        mut app,
+        "{\"cmd\":\"send\",\"source\":\"twitch:demo\",\"text\":\"hello\"}",
+        caps,
+    )
+    assert(send_resp.contains("\"allowed\":false"))
+    assert(send_cmds.is_empty())
+
+    let (bad_resp, bad_cmds, bad_stop) = handle_wire_line(mut app, "not-json", caps)
+    assert(bad_resp.contains("\"type\":\"error\""))
+    assert(bad_cmds.is_empty())
+    assert(!bad_stop)
+
+    let (shut_resp, shut_cmds, shut_stop) = handle_wire_line(mut app, "{\"cmd\":\"shutdown\"}", caps)
+    assert(shut_resp.contains("\"type\":\"shutdown\""))
+    assert(shut_cmds.len() == 1)
+    assert(shut_stop)
+}
+
+test "overlay_html_page is XSS-safe and uses EventSource + textContent" {
+    let html = overlay_html_page()
+    assert(html.contains("EventSource"))
+    assert(html.contains("textContent"))
+    assert(html.contains("createElement"))
+    assert(!html.contains("innerHTML"))
+    assert(!html.contains("outerHTML"))
+    assert(!html.contains("document.write"))
+}
+
+test "parse_http_request_path, route_overlay_request, format_http_response, and format_sse_overlay_event" {
+    assert(parse_http_request_path("GET /overlay?foo=bar HTTP/1.1\r\nHost: localhost\r\n\r\n") == "/overlay")
+    assert(parse_http_request_path("GET /events#frag HTTP/1.1\r\n\r\n") == "/events")
+    assert(parse_http_request_path("") == "/")
+
+    let app = build_headless_demo_state()
+    let out_caps = capillary_caps.OutputCaps.overlay_http()
+
+    let (s_root, ct_root, b_root) = route_overlay_request("/", app, out_caps)
+    assert(s_root == "200 OK")
+    assert(ct_root.contains("text/html"))
+    assert(b_root.contains("EventSource"))
+
+    let (s_ov, ct_ov, _) = route_overlay_request("/overlay", app, out_caps)
+    assert(s_ov == "200 OK")
+    assert(ct_ov.contains("text/html"))
+
+    let (s_snap, ct_snap, b_snap) = route_overlay_request("/snapshot", app, out_caps)
+    assert(s_snap == "200 OK")
+    assert(ct_snap.contains("application/json"))
+    assert(b_snap.contains("\"multichat\""))
+
+    let (s_caps, ct_caps, b_caps) = route_overlay_request("/caps", app, out_caps)
+    assert(s_caps == "200 OK")
+    assert(ct_caps.contains("application/json"))
+    assert(b_caps.contains("\"twitch\""))
+
+    let (s_health, _, b_health) = route_overlay_request("/health", app, out_caps)
+    assert(s_health == "200 OK")
+    assert(b_health.contains("true"))
+
+    let (s_ev, ct_ev, b_ev) = route_overlay_request("/events", app, out_caps)
+    assert(s_ev == "200 OK")
+    assert(ct_ev.contains("text/event-stream"))
+    assert(b_ev.contains("event: overlay"))
+    assert(b_ev.contains("data: "))
+
+    let (s_404, _, _) = route_overlay_request("/missing", app, out_caps)
+    assert(s_404 == "404 Not Found")
+
+    let http_resp = format_http_response("200 OK", "application/json", "{\"ok\":true}")
+    assert(http_resp.contains("Content-Length: 11"))
+    assert(http_resp.contains("X-Content-Type-Options: nosniff"))
+    assert(http_resp.contains("Cache-Control: no-store"))
+
+    let frame = capillary_core.build_overlay_frame(app, 0, 10, out_caps)
+    let sse = format_sse_overlay_event(42, frame)
+    assert(sse.contains("event: overlay"))
+    assert(sse.contains("id: 42"))
+    assert(sse.contains("$5.00"))
+}

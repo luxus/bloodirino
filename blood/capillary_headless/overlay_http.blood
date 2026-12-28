@@ -1,0 +1,373 @@
+namespace capillary_headless
+
+priv const MAX_HTTP_REQUEST_BYTES: u64 = 8192
+priv const OVERLAY_MAX_ITEMS: u64 = 50
+priv const SSE_POLL_SLEEP_MS: i64 = 100
+priv const SSE_KEEPALIVE_TICKS: u64 = 150
+
+/// Extracts the normalized request path from a raw HTTP/1.x request head, stripping query strings.
+pub fn parse_http_request_path(raw: str) -> str {
+    let line = match (try raw.find("\n")) {
+        .Ok(idx) => raw[0..idx].trim()
+        .Err(_) => raw.trim()
+    }
+    if line.is_empty() {
+        return "/"
+    }
+    let parts = line.split(" ")
+    let target = ""
+    let found_method = false
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        if !found_method {
+            found_method = true
+            continue
+        }
+        target = p.clone()
+        break
+    }
+    if target.is_empty() {
+        return "/"
+    }
+    let path = match (try target.find("?")) {
+        .Ok(q) => target[0..q].clone()
+        .Err(_) => target
+    }
+    let clean = match (try path.find("#")) {
+        .Ok(h) => path[0..h].clone()
+        .Err(_) => path
+    }
+    if clean.is_empty() {
+        return "/"
+    }
+    clean
+}
+
+/// Formats a complete HTTP/1.1 response with strict security and cache headers.
+pub fn format_http_response(status: str, content_type: str, body: str) -> str {
+    let len = body.len()
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $len\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\r\n$body"
+}
+
+/// Encodes one `OverlayFrame` as a framed SSE event using `http.sse_event`.
+pub fn format_sse_overlay_event(id: u64, frame: capillary_core.OverlayFrame) -> str {
+    let buf = std.bytes.Bytes.new()
+    let data = capillary_core.encode_overlay_frame_json(frame)
+    http.sse_event(mut buf, "overlay", "$id", data)
+    buf.into_str_lossy()
+}
+
+/// Returns the self-contained, transparent-background OBS Browser Source overlay page.
+/// Untrusted chat fields are rendered exclusively with `createElement` and `textContent`.
+pub fn overlay_html_page() -> str {
+    let s = "<!doctype html>\n"
+    s.push("<html lang=\"en\">\n")
+    s.push("<head>\n")
+    s.push("<meta charset=\"utf-8\">\n")
+    s.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    s.push("<title>Capillary Overlay</title>\n")
+    s.push("<style>\n")
+    s.push("html,body{margin:0;padding:0;background:transparent;overflow:hidden;font-family:Inter,system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.35;color:#f5f7fa;}\n")
+    s.push("#chat{display:flex;flex-direction:column;justify-content:flex-end;gap:6px;padding:12px;min-height:100vh;box-sizing:border-box;}\n")
+    s.push(".msg{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px;padding:6px 10px;border-radius:8px;background:rgba(12,14,20,0.72);backdrop-filter:blur(4px);text-shadow:0 1px 2px rgba(0,0,0,0.85);animation:fadeIn 220ms ease-out;word-break:break-word;}\n")
+    s.push(".msg.highlight{background:rgba(66,42,102,0.82);border-left:3px solid #a970ff;}\n")
+    s.push(".msg.action .body{font-style:italic;opacity:0.92;}\n")
+    s.push(".pill{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:700;letter-spacing:0.04em;color:#0b0d12;flex-shrink:0;}\n")
+    s.push(".pill-twitch{background:#9146ff;color:#ffffff;}\n")
+    s.push(".pill-kick{background:#53fc18;color:#0b0d12;}\n")
+    s.push(".pill-youtube{background:#ff2d2d;color:#ffffff;}\n")
+    s.push(".pill-x{background:#e7e9ea;color:#0b0d12;}\n")
+    s.push(".author{font-weight:700;flex-shrink:0;}\n")
+    s.push(".money{display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:700;background:#1565c0;color:#ffffff;flex-shrink:0;}\n")
+    s.push(".body{color:#f5f7fa;}\n")
+    s.push("@keyframes fadeIn{from{opacity:0;transform:translateY(6px);}to{opacity:1;transform:translateY(0);}}\n")
+    s.push("</style>\n")
+    s.push("</head>\n")
+    s.push("<body>\n")
+    s.push("<div id=\"chat\" aria-live=\"polite\"></div>\n")
+    s.push("<script>\n")
+    s.push("(function(){\n")
+    s.push("const MAX_ITEMS=40;\n")
+    s.push("const HEX_COLOR=/^#[0-9a-fA-F]{6}$/;\n")
+    s.push("const root=document.getElementById('chat');\n")
+    s.push("function pillLabel(p){\n")
+    s.push("if(p==='twitch')return 'TW';\n")
+    s.push("if(p==='kick')return 'KC';\n")
+    s.push("if(p==='youtube')return 'YT';\n")
+    s.push("if(p==='x')return 'X';\n")
+    s.push("return String(p||'').slice(0,2).toUpperCase();\n")
+    s.push("}\n")
+    s.push("function pillClass(p){\n")
+    s.push("if(p==='twitch'||p==='kick'||p==='youtube'||p==='x')return 'pill pill-'+p;\n")
+    s.push("return 'pill pill-x';\n")
+    s.push("}\n")
+    s.push("function renderFrame(frame){\n")
+    s.push("const list=Array.isArray(frame&&frame.messages)?frame.messages:[];\n")
+    s.push("const slice=list.length>MAX_ITEMS?list.slice(list.length-MAX_ITEMS):list;\n")
+    s.push("const frag=document.createDocumentFragment();\n")
+    s.push("for(let i=0;i<slice.length;i++){\n")
+    s.push("const m=slice[i]||{};\n")
+    s.push("const row=document.createElement('div');\n")
+    s.push("row.className='msg'+(m.is_highlight?' highlight':'')+(m.is_action?' action':'');\n")
+    s.push("const pill=document.createElement('span');\n")
+    s.push("pill.className=pillClass(m.platform);\n")
+    s.push("pill.textContent=pillLabel(m.platform);\n")
+    s.push("row.appendChild(pill);\n")
+    s.push("const author=document.createElement('span');\n")
+    s.push("author.className='author';\n")
+    s.push("if(typeof m.color==='string'&&HEX_COLOR.test(m.color)){author.style.color=m.color;}\n")
+    s.push("author.textContent=String(m.author||'');\n")
+    s.push("row.appendChild(author);\n")
+    s.push("if(typeof m.monetary==='string'&&m.monetary.length>0){\n")
+    s.push("const badge=document.createElement('span');\n")
+    s.push("badge.className='money';\n")
+    s.push("badge.textContent=m.monetary;\n")
+    s.push("row.appendChild(badge);\n")
+    s.push("}\n")
+    s.push("const body=document.createElement('span');\n")
+    s.push("body.className='body';\n")
+    s.push("body.textContent=String(m.text||'');\n")
+    s.push("row.appendChild(body);\n")
+    s.push("frag.appendChild(row);\n")
+    s.push("}\n")
+    s.push("while(root.firstChild){root.removeChild(root.firstChild);}\n")
+    s.push("root.appendChild(frag);\n")
+    s.push("}\n")
+    s.push("const es=new EventSource('/events');\n")
+    s.push("es.addEventListener('overlay',function(ev){\n")
+    s.push("try{renderFrame(JSON.parse(ev.data));}catch(_e){}\n")
+    s.push("});\n")
+    s.push("})();\n")
+    s.push("</script>\n")
+    s.push("</body>\n")
+    s.push("</html>\n")
+    s
+}
+
+/// Routes an overlay HTTP path to `(status, content_type, body)`.
+pub fn route_overlay_request(
+    path: str,
+    app: capillary_core.AppState,
+    out_caps: capillary_caps.OutputCaps,
+) -> (str, str, str) {
+    if path == "/" || path == "/overlay" {
+        return ("200 OK", "text/html; charset=utf-8", overlay_html_page())
+    }
+    if path == "/snapshot" {
+        return ("200 OK", "application/json; charset=utf-8", capillary_core.encode_app_snapshot_json(app))
+    }
+    if path == "/caps" {
+        return ("200 OK", "application/json; charset=utf-8", capillary_core.encode_all_caps_json(app))
+    }
+    if path == "/health" {
+        return ("200 OK", "application/json; charset=utf-8", "{\"ok\":true}")
+    }
+    if path == "/events" {
+        let frame = capillary_core.build_overlay_frame(app, 0, OVERLAY_MAX_ITEMS, out_caps)
+        return ("200 OK", "text/event-stream; charset=utf-8", format_sse_overlay_event(1, frame))
+    }
+    ("404 Not Found", "application/json; charset=utf-8", "{\"error\":\"not found\"}")
+}
+
+priv fn send_all_str(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let payload = std.bytes.of_str(text)
+    (try std.sys.Net.send(fd, payload.view_of())).is_ok()
+}
+
+priv fn read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(MAX_HTTP_REQUEST_BYTES)
+    let total: u64 = 0
+    while total < MAX_HTTP_REQUEST_BYTES {
+        let n = match (try std.sys.Net.recv_upto(fd, mut buf, MAX_HTTP_REQUEST_BYTES - total)) {
+            .Ok(got) => got
+            .Err(_) => break
+        }
+        if n == 0 {
+            break
+        }
+        total += n
+        let view_str = buf.into_str_lossy()
+        if (try view_str.find("\r\n\r\n")) is .Ok(_) || (try view_str.find("\n\n")) is .Ok(_) {
+            return view_str
+        }
+        buf = std.bytes.Bytes.new()
+        buf.push_str(view_str)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn drain_hub_into_app(
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+    mut app: capillary_core.AppState,
+    mut evt_buf: Vec<capillary_core.EngineEvent>,
+) -> bool {
+    evt_buf.clear()
+    let count = evt_rx.drain(mut evt_buf)
+    let changed = false
+    for i in 0..count {
+        let ev = evt_buf[i].clone()
+        if ev is .MessageReceived(_) || ev is .MessageDeleted { .. } || ev is .ChatCleared { .. } {
+            changed = true
+        }
+        let follow = app.apply_event(move ev)
+        for fi in 0..follow.len() {
+            let _ = cmd_tx.try_send(follow[fi].clone())
+        }
+    }
+    changed
+}
+
+priv fn stream_sse_events(
+    fd: std.os.Fd,
+    mut app: capillary_core.AppState,
+    out_caps: capillary_caps.OutputCaps,
+    live: bool,
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+    mut evt_buf: Vec<capillary_core.EngineEvent>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+    if !send_all_str(fd, head) {
+        return
+    }
+    let seq: u64 = 1
+    let init_frame = capillary_core.build_overlay_frame(app, 0, OVERLAY_MAX_ITEMS, out_caps)
+    if !send_all_str(fd, format_sse_overlay_event(seq, init_frame)) {
+        return
+    }
+    let ticks: u64 = 0
+    while true {
+        if live && drain_hub_into_app(cmd_tx, evt_rx, mut app, mut evt_buf) {
+            seq += 1
+            let frame = capillary_core.build_overlay_frame(app, 0, OVERLAY_MAX_ITEMS, out_caps)
+            if !send_all_str(fd, format_sse_overlay_event(seq, frame)) {
+                return
+            }
+            ticks = 0
+        }
+        ticks += 1
+        if ticks >= SSE_KEEPALIVE_TICKS {
+            ticks = 0
+            if !send_all_str(fd, ": keepalive\n\n") {
+                return
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(SSE_POLL_SLEEP_MS))) is .Err(_) {
+            return
+        }
+    }
+}
+
+priv fn handle_overlay_connection(
+    move cfd: std.os.Fd,
+    mut app: capillary_core.AppState,
+    out_caps: capillary_caps.OutputCaps,
+    live: bool,
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+    mut evt_buf: Vec<capillary_core.EngineEvent>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move cfd)
+    let raw = read_http_head(cfd)
+    let path = parse_http_request_path(raw)
+    if live {
+        let _ = drain_hub_into_app(cmd_tx, evt_rx, mut app, mut evt_buf)
+    }
+    if path == "/events" {
+        stream_sse_events(cfd, mut app, out_caps, live, cmd_tx, evt_rx, mut evt_buf)
+        return
+    }
+    let (status, content_type, body) = route_overlay_request(path, app, out_caps)
+    let resp = format_http_response(status, content_type, body)
+    let _ = send_all_str(cfd, resp)
+}
+
+priv fn serve_overlay_loop(
+    lfd: std.os.Fd,
+    mut app: capillary_core.AppState,
+    out_caps: capillary_caps.OutputCaps,
+    live: bool,
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+) -> u8 needs { std.sys.Net, std.tasks.Tasks } {
+    let evt_buf: Vec<capillary_core.EngineEvent> = Vec.with_capacity(64)
+    while true {
+        if live {
+            let _ = drain_hub_into_app(cmd_tx, evt_rx, mut app, mut evt_buf)
+        }
+        let cfd = match (try std.sys.Net.accept(lfd)) {
+            .Ok(fd) => fd
+            .Err(_) => return 1
+        }
+        handle_overlay_connection(move cfd, mut app, out_caps, live, cmd_tx, evt_rx, mut evt_buf)
+    }
+    0
+}
+
+/// Runs the loopback-only (`127.0.0.1:<port>`) OBS Browser Source HTTP/SSE overlay server.
+pub fn run_overlay_http_server(
+    port: u16,
+    cfg: capillary_core.AppConfig,
+    demo: bool,
+) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, capillary_platform.PrivateFsSys } {
+    std.sys.Process.ignore_sigpipe()
+    let bind_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let lfd = match (try std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true })) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            std.sys.Stdio.eprintln("failed to listen on 127.0.0.1:$port")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    std.sys.Stdio.eprintln("capillary-headless overlay listening on http://127.0.0.1:$port/")
+
+    let out_caps = capillary_caps.OutputCaps.overlay_http()
+    let cmd_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+    let evt_rx = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let cmd_tx = cmd_rx.sink()
+    let evt_tx = evt_rx.sink()
+    let exit_code: u8 = 0
+
+    if demo {
+        let app = build_headless_demo_state()
+        exit_code = serve_overlay_loop(lfd, mut app, out_caps, false, cmd_tx, evt_rx)
+    } else {
+        let app = capillary_core.AppState.new(cfg)
+        let auth_store = match (try capillary_platform.load_auth_store()) {
+            .Ok(store) => store
+            .Err(_) => capillary_core.AuthStore.new()
+        }
+        let init_cfg = capillary_hub.HubInitConfig {
+            auth_store,
+            initial_sources: app.all_sources(),
+            platform_configs: cfg.platform_configs.clone(),
+            recent_messages_limit: cfg.recent_messages_limit,
+        }
+        provide { std.sys.Env.Snapshot } {
+            scope {
+                let worker = fork {
+                    capillary_hub.run_hub_worker(cmd_rx, evt_tx, init_cfg)
+                }
+                exit_code = serve_overlay_loop(lfd, mut app, out_caps, true, cmd_tx, evt_rx)
+                let _ = cmd_tx.try_send(.Shutdown)
+                cmd_rx.close()
+                worker.join_ok()
+            }
+        }
+    }
+
+    cmd_tx.close()
+    evt_tx.close()
+    cmd_rx.close()
+    evt_rx.close()
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Sink.release(move evt_tx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Channel.release(move evt_rx)
+    exit_code
+}

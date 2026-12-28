@@ -1,0 +1,348 @@
+namespace capillary_headless
+
+priv const STDIO_READ_CAP: u64 = 4096
+priv const MAX_PENDING_LINE_BYTES: u64 = 65536
+priv const DEFAULT_OVERLAY_MAX_ITEMS: u64 = 50
+
+priv fn encode_error_json(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "error")
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_status_json(kind: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_bool("ok", true)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_subscribed_json(feed_name: str, source_count: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "subscribed")
+    w.field_bool("ok", true)
+    w.field_str("feed", feed_name)
+    w.field_u64("count", source_count)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_unsubscribed_json(source_key: str, removed: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "unsubscribed")
+    w.field_bool("ok", removed)
+    w.field_str("source", source_key)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_cmd_ack_json(kind: str, cmd_count: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_bool("ok", true)
+    w.field_u64("cmd_count", cmd_count)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_overlay_wire_cmd(text: str) -> Option<(u64, u64)> {
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+    if !v.is_object() { return .None }
+    let kind = match v.get_view("cmd") {
+        .Some(kv) => kv.as_str() ?? ""
+        .None => match v.get_view("type") {
+            .Some(tv) => tv.as_str() ?? ""
+            .None => ""
+        }
+    }
+    if capillary_core.ascii_lower_str(kind.trim()) != "overlay" { return .None }
+    let feed_index: u64 = match v.get_view("feed_index") {
+        .Some(fv) => fv.as_u64() ?? 0
+        .None => 0
+    }
+    let max_items: u64 = match v.get_view("max_items") {
+        .Some(mv) => mv.as_u64() ?? DEFAULT_OVERLAY_MAX_ITEMS
+        .None => DEFAULT_OVERLAY_MAX_ITEMS
+    }
+    .Some((feed_index, max_items))
+}
+
+priv fn unsubscribe_source(
+    mut app: capillary_core.AppState,
+    source: capillary_core.ChannelId,
+) -> (bool, Vec<capillary_core.EngineCmd>) {
+    let removed = false
+    let fi: u64 = 0
+    while fi < app.feeds.len() {
+        if app.feeds[fi].contains_source(source) {
+            if app.feeds[fi].sources.len() == 1 {
+                let _ = app.close_feed(fi)
+                removed = true
+                continue
+            }
+            if app.remove_source_from_feed(fi, source) {
+                removed = true
+            }
+        }
+        fi += 1
+    }
+    let cmds: Vec<capillary_core.EngineCmd> = []
+    if removed && app.source_ref_count(source) == 0 {
+        let _ = app.source_states.remove(source.key())
+        cmds.push(.PartChannel { source: source.clone() })
+    }
+    (removed, cmds)
+}
+
+priv fn commands_include_shutdown(cmds: [capillary_core.EngineCmd]) -> bool {
+    for i in 0..cmds.len() {
+        if cmds[i] is .Shutdown {
+            return true
+        }
+    }
+    false
+}
+
+/// Handles one NDJSON client wire command line against `app`, returning
+/// `(json_response_line, hub_cmds, should_shutdown)`.
+pub fn handle_wire_line(
+    mut app: capillary_core.AppState,
+    line: str,
+    out_caps: capillary_caps.OutputCaps,
+) -> (str, Vec<capillary_core.EngineCmd>, bool) {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ("", [], false)
+    }
+    if parse_overlay_wire_cmd(trimmed) is .Some((feed_index, max_items)) {
+        let frame = capillary_core.build_overlay_frame(app, feed_index, max_items, out_caps)
+        return (capillary_core.encode_overlay_frame_json(frame), [], false)
+    }
+    let cmd = match capillary_core.decode_client_cmd_json(trimmed) {
+        .Ok(c) => c
+        .Err(err) => return (encode_error_json(err), [], false)
+    }
+    match move cmd {
+        .Ping => (encode_status_json("pong"), [], false)
+        .GetCaps => (capillary_core.encode_all_caps_json(app), [], false)
+        .GetSnapshot => (capillary_core.encode_app_snapshot_json(app), [], false)
+        .Subscribe { feed_name, sources } => {
+            let count = sources.len()
+            let clean_name = feed_name.trim()
+            if clean_name.is_empty() && count == 1 {
+                let _ = app.open_feed(sources[0].clone())
+            } else {
+                let _ = app.open_merged_feed(clean_name, sources)
+            }
+            let cmds: Vec<capillary_core.EngineCmd> = []
+            for i in 0..sources.len() {
+                cmds.push(.JoinChannel { source: sources[i].clone() })
+            }
+            let label = if !clean_name.is_empty() {
+                clean_name
+            } else if count > 0 {
+                sources[0].display_label()
+            } else {
+                ""
+            }
+            (encode_subscribed_json(label, count), cmds, false)
+        }
+        .Unsubscribe { source } => {
+            let src_key = source.key()
+            let (removed, cmds) = unsubscribe_source(mut app, source)
+            (encode_unsubscribed_json(src_key, removed), cmds, false)
+        }
+        .Send { source, text } => {
+            let src_caps = app.source_caps_for(source.platform)
+            let authed = app.is_platform_authenticated(source.platform)
+            let char_count = capillary_core.utf8_char_count(text)
+            let validation = capillary_caps.validate_send(src_caps, authed, char_count)
+            let cmds: Vec<capillary_core.EngineCmd> = []
+            if validation is .Allowed {
+                cmds.push(.SendMessage { source, text })
+            }
+            (capillary_core.encode_send_validation_json(validation), cmds, false)
+        }
+        .SendFeed { feed_index, text } => {
+            if feed_index >= app.feeds.len() {
+                return (encode_error_json("feed_index out of range"), [], false)
+            }
+            let prev_idx = app.active_idx
+            app.active_idx = feed_index
+            let cmds = app.submit_input_at(text, 0)
+            if prev_idx < app.feeds.len() {
+                app.active_idx = prev_idx
+            }
+            let shutdown = commands_include_shutdown(cmds.view_of())
+            (encode_cmd_ack_json("send_feed", cmds.len()), cmds, shutdown)
+        }
+        .Command { text } => {
+            let cmds = app.submit_input_at(text, 0)
+            let shutdown = commands_include_shutdown(cmds.view_of())
+            (encode_cmd_ack_json("command", cmds.len()), cmds, shutdown)
+        }
+        .Shutdown => (encode_status_json("shutdown"), [.Shutdown], true)
+    }
+}
+
+priv fn write_ndjson_line(line: str) -> bool needs { std.sys.Stdio } {
+    if line.is_empty() {
+        return true
+    }
+    let payload = std.bytes.of_str("$line\n")
+    match (try std.sys.Stdio.write_out_or_broken_pipe(payload.view_of())) {
+        .Ok(ok) => ok
+        .Err(_) => false
+    }
+}
+
+priv fn forward_cmds(cmd_tx: std.sync.Sink<capillary_core.EngineCmd>, cmds: Vec<capillary_core.EngineCmd>) {
+    for i in 0..cmds.len() {
+        let _ = cmd_tx.try_send(cmds[i].clone())
+    }
+}
+
+priv fn drain_hub_to_stdio(
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+    mut app: capillary_core.AppState,
+    mut evt_buf: Vec<capillary_core.EngineEvent>,
+) -> bool needs { std.sys.Stdio } {
+    evt_buf.clear()
+    let count = evt_rx.drain(mut evt_buf)
+    for i in 0..count {
+        let ev = evt_buf[i].clone()
+        let line = capillary_core.encode_engine_event_json(ev)
+        if !write_ndjson_line(line) { return false }
+        let follow = app.apply_event(move ev)
+        forward_cmds(cmd_tx, follow)
+    }
+    true
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == '\r' { return s[0..(n - 1)].clone() }
+    s.clone()
+}
+
+priv fn run_stdio_loop(
+    mut app: capillary_core.AppState,
+    out_caps: capillary_caps.OutputCaps,
+    live: bool,
+    cmd_tx: std.sync.Sink<capillary_core.EngineCmd>,
+    evt_rx: std.sync.Channel<capillary_core.EngineEvent>,
+) -> u8 needs { std.sys.Stdio } {
+    let read_buf = std.bytes.Bytes.with_capacity(STDIO_READ_CAP)
+    let pending = ""
+    let evt_buf: Vec<capillary_core.EngineEvent> = Vec.with_capacity(64)
+    let running = true
+
+    while running {
+        if live && !drain_hub_to_stdio(cmd_tx, evt_rx, mut app, mut evt_buf) {
+            return 0
+        }
+        read_buf.clear()
+        let n = match (try std.sys.Stdio.read_in(mut read_buf)) {
+            .Ok(got) => got
+            .Err(_) => return 1
+        }
+        if n == 0 {
+            if !pending.trim().is_empty() {
+                let (resp, cmds, _) = handle_wire_line(mut app, strip_trailing_cr(pending), out_caps)
+                if live {
+                    forward_cmds(cmd_tx, cmds)
+                }
+                if !write_ndjson_line(resp) {
+                    return 0
+                }
+            }
+            break
+        }
+        let chunk = read_buf.into_str_lossy()
+        read_buf = std.bytes.Bytes.with_capacity(STDIO_READ_CAP)
+        pending = "$pending$chunk"
+        if pending.len() > MAX_PENDING_LINE_BYTES {
+            let _ = write_ndjson_line(encode_error_json("input line too long"))
+            return 1
+        }
+        while (try pending.find("\n")) is .Ok(nl) {
+            let line = pending[0..nl].clone()
+            pending = pending[(nl + 1)..pending.len()].clone()
+            let (resp, cmds, should_shutdown) = handle_wire_line(mut app, strip_trailing_cr(line), out_caps)
+            if live {
+                forward_cmds(cmd_tx, cmds)
+            }
+            if !write_ndjson_line(resp) {
+                return 0
+            }
+            if should_shutdown {
+                running = false
+                break
+            }
+        }
+        if live && !drain_hub_to_stdio(cmd_tx, evt_rx, mut app, mut evt_buf) {
+            return 0
+        }
+    }
+    0
+}
+
+/// Runs the headless NDJSON stdio bridge loop against either demo state or a live hub worker.
+pub fn run_stdio_bridge(
+    cfg: capillary_core.AppConfig,
+    demo: bool,
+) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, capillary_platform.PrivateFsSys } {
+    let out_caps = capillary_caps.OutputCaps.headless_stdio()
+    let cmd_rx = std.sync.Channel.unbounded<capillary_core.EngineCmd>()
+    let evt_rx = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let cmd_tx = cmd_rx.sink()
+    let evt_tx = evt_rx.sink()
+    let exit_code: u8 = 0
+
+    if demo {
+        let app = build_headless_demo_state()
+        exit_code = run_stdio_loop(mut app, out_caps, false, cmd_tx, evt_rx)
+    } else {
+        let app = capillary_core.AppState.new(cfg)
+        let auth_store = match (try capillary_platform.load_auth_store()) {
+            .Ok(store) => store
+            .Err(_) => capillary_core.AuthStore.new()
+        }
+        let init_cfg = capillary_hub.HubInitConfig {
+            auth_store,
+            initial_sources: app.all_sources(),
+            platform_configs: cfg.platform_configs.clone(),
+            recent_messages_limit: cfg.recent_messages_limit,
+        }
+        provide { std.sys.Env.Snapshot } {
+            scope {
+                let worker = fork {
+                    capillary_hub.run_hub_worker(cmd_rx, evt_tx, init_cfg)
+                }
+                exit_code = run_stdio_loop(mut app, out_caps, true, cmd_tx, evt_rx)
+                let _ = cmd_tx.try_send(.Shutdown)
+                cmd_rx.close()
+                worker.join_ok()
+            }
+        }
+    }
+
+    cmd_tx.close()
+    evt_tx.close()
+    cmd_rx.close()
+    evt_rx.close()
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Sink.release(move evt_tx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Channel.release(move evt_rx)
+    exit_code
+}

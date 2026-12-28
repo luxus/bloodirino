@@ -1,0 +1,198 @@
+namespace capillary_headless
+
+/// Default loopback TCP port for `--overlay-http`.
+pub const DEFAULT_OVERLAY_PORT: u16 = 8787
+
+/// Parsed command-line options for `capillary-headless`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub show_help: bool = false
+    pub stdio_mode: bool = false
+    pub overlay_http: bool = false
+    pub overlay_port: u16 = DEFAULT_OVERLAY_PORT
+    pub demo: bool = false
+    pub channels: Vec<str> = []
+    pub feeds: Vec<capillary_core.FeedConfig> = []
+    pub error: Option<str> = .None
+}
+
+/// Returns human-readable usage documentation for `capillary-headless`.
+pub fn usage_text() -> str {
+    let s = "capillary-headless — NDJSON AI/script bridge and OBS Browser Source overlay\n"
+    s.push("\n")
+    s.push("Usage:\n")
+    s.push("  capillary-headless --stdio [--demo] [--channels a,b] [--feed name=src1,src2]\n")
+    s.push("  capillary-headless --overlay-http [PORT] [--demo] [--channels a,b] [--feed name=src1,src2]\n")
+    s.push("\n")
+    s.push("Options:\n")
+    s.push("  --stdio                 Run newline-delimited JSON command/event bridge on stdin/stdout\n")
+    s.push("  --overlay-http [PORT]   Serve loopback-only OBS overlay HTTP/SSE (default: 8787)\n")
+    s.push("  --demo                  Use built-in 4-platform demo feed (no network calls)\n")
+    s.push("  --channels a,b          Comma-separated source IDs (e.g. twitch:capillary,kick:capillary)\n")
+    s.push("  --feed name=src1,src2   Define a named merged feed (repeatable)\n")
+    s.push("  -h, --help              Show this help text\n")
+    s
+}
+
+priv fn parse_source_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if capillary_core.parse_channel_id(p) is .Some(cid) {
+            out.push(cid.key())
+        }
+    }
+    out
+}
+
+priv fn parse_feed_spec(raw: str) -> Option<capillary_core.FeedConfig> {
+    let .Ok(pair) = (try std.text.split_once(raw, "=")) else {
+        return .None
+    }
+    let name = pair.before.trim()
+    if name.is_empty() {
+        return .None
+    }
+    let sources = parse_source_list(pair.after)
+    if sources.is_empty() {
+        return .None
+    }
+    .Some(capillary_core.FeedConfig { name, sources })
+}
+
+/// Parses CLI arguments (excluding argv[0], matching Blood `std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let out = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            out.show_help = true
+            return out
+        } else if arg == "--stdio" {
+            out.stdio_mode = true
+        } else if arg == "--demo" {
+            out.demo = true
+        } else if arg == "--overlay-http" {
+            out.overlay_http = true
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                i += 1
+                let port_opt: Option<u16> = try std.num.parse_u16(args[i])
+                let port = match port_opt {
+                    .Some(p) => p
+                    .None => {
+                        out.error = .Some("invalid port for --overlay-http: ${args[i]}")
+                        return out
+                    }
+                }
+                if port == 0 {
+                    out.error = .Some("port for --overlay-http must be between 1 and 65535")
+                    return out
+                }
+                out.overlay_port = port
+            }
+        } else if arg == "--channels" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --channels")
+                return out
+            }
+            i += 1
+            let parsed = parse_source_list(args[i])
+            if parsed.is_empty() {
+                out.error = .Some("no valid channels in --channels: ${args[i]}")
+                return out
+            }
+            for j in 0..parsed.len() {
+                out.channels.push(parsed[j].clone())
+            }
+        } else if arg == "--feed" {
+            if i + 1 >= args.len() {
+                out.error = .Some("missing value for --feed")
+                return out
+            }
+            i += 1
+            match parse_feed_spec(args[i]) {
+                .Some(fc) => {
+                    out.feeds.push(fc)
+                }
+                .None => {
+                    out.error = .Some("invalid --feed spec (expected name=src1,src2): ${args[i]}")
+                    return out
+                }
+            }
+        } else {
+            out.error = .Some("unknown argument: $arg")
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn apply_cli_to_config(cfg: capillary_core.AppConfig, cli: CliArgs) -> capillary_core.AppConfig {
+    let channels = if cli.channels.is_empty() {
+        cfg.channels.clone()
+    } else {
+        cli.channels.clone()
+    }
+    let feeds = if cli.feeds.is_empty() {
+        cfg.feeds.clone()
+    } else {
+        cli.feeds.clone()
+    }
+    capillary_core.AppConfig {
+        channels,
+        kitty_mode: cfg.kitty_mode,
+        emote_scale: cfg.emote_scale,
+        twitch_client_id: cfg.twitch_client_id.clone(),
+        max_scrollback: cfg.max_scrollback,
+        mention_sound: cfg.mention_sound,
+        live_sound: cfg.live_sound,
+        startup_layout: cfg.startup_layout.clone(),
+        startup_windows: cfg.startup_windows.clone(),
+        highlight_words: cfg.highlight_words.clone(),
+        ignored_users: cfg.ignored_users.clone(),
+        stream_player: cfg.stream_player.clone(),
+        show_clock: cfg.show_clock,
+        hide_input: cfg.hide_input,
+        channel_settings: cfg.channel_settings.clone(),
+        recent_messages_limit: cfg.recent_messages_limit,
+        feeds,
+        platform_configs: cfg.platform_configs.clone(),
+    }
+}
+
+/// Entrypoint for `capillary-headless`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, capillary_platform.PrivateFsSys } {
+        let cli = parse_cli_args(std.os.args().view_of())
+        if cli.error is .Some(err) {
+            std.sys.Stdio.eprintln("error: $err")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2
+        }
+        if cli.show_help || (!cli.stdio_mode && !cli.overlay_http) {
+            if (try std.sys.Stdio.write_out(std.bytes.of_str(usage_text()).view_of())) is .Err(_) {
+                std.sys.Stdio.eprintln("failed writing usage text")
+            }
+            return if cli.show_help { 0 } else { 2 }
+        }
+        if cli.stdio_mode && cli.overlay_http {
+            std.sys.Stdio.eprintln("error: specify only one of --stdio or --overlay-http")
+            return 2
+        }
+
+        let base_cfg = match (try capillary_platform.load_config()) {
+            .Ok(c) => c
+            .Err(_) => capillary_platform.default_config()
+        }
+        let ov = capillary_platform.read_env_overrides()
+        let cfg = apply_cli_to_config(capillary_platform.apply_env_overrides(base_cfg, ov), cli)
+
+        if cli.stdio_mode {
+            return run_stdio_bridge(cfg, cli.demo)
+        }
+        run_overlay_http_server(cli.overlay_port, cfg, cli.demo)
+    }
+}

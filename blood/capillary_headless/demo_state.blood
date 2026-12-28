@@ -1,0 +1,98 @@
+namespace capillary_headless
+
+/// Builds a rich 4-platform merged demo state for headless bridge and overlay testing.
+pub fn build_headless_demo_state() -> capillary_core.AppState {
+    let cfg = capillary_core.AppConfig {
+        channels: [],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 1000,
+        feeds: [
+            capillary_core.FeedConfig {
+                name: "multichat",
+                sources: [
+                    "twitch:capillary",
+                    "kick:capillary",
+                    "youtube:@capillary",
+                    "x:capillary",
+                ],
+            },
+        ],
+    }
+    let app = capillary_core.AppState.new(cfg)
+
+    let tw = capillary_core.ChannelId { platform: .Twitch, channel: "capillary" }
+    let kc = capillary_core.ChannelId { platform: .Kick, channel: "capillary" }
+    let yt = capillary_core.ChannelId { platform: .YouTube, channel: "capillary" }
+    let x = capillary_core.ChannelId { platform: .X, channel: "capillary" }
+
+    let tw_msg = capillary_core.ChatMessage {
+        id: "demo-tw-1",
+        source: tw,
+        timestamp_ms: 1735362001000,
+        author: "alice",
+        display_name: "Alice",
+        color: .Some(capillary_caps.Rgb { r: 145, g: 70, b: 255 }),
+        badges: [capillary_core.Badge { name: "moderator", version: "1" }],
+        raw_text: "Welcome to Capillary on Twitch!",
+        segments: [.Text("Welcome to Capillary on Twitch!")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let kc_msg = capillary_core.ChatMessage {
+        id: "demo-kc-1",
+        source: kc,
+        timestamp_ms: 1735362002000,
+        author: "bob",
+        display_name: "Bob",
+        color: .Some(capillary_caps.Rgb { r: 83, g: 252, b: 24 }),
+        badges: [capillary_core.Badge { name: "subscriber", version: "1" }],
+        raw_text: "Checking in from Kick!",
+        segments: [.Text("Checking in from Kick!")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+    let yt_msg = capillary_core.ChatMessage {
+        id: "demo-yt-1",
+        source: yt,
+        timestamp_ms: 1735362003000,
+        author: "carol",
+        display_name: "Carol",
+        color: .Some(capillary_caps.Rgb { r: 255, g: 82, b: 82 }),
+        badges: [],
+        raw_text: "Loving the multi-platform overlay!",
+        segments: [.Text("Loving the multi-platform overlay!")],
+        kind: .UserNotice,
+        deleted: false,
+        is_mention: false,
+        monetary: .Some(capillary_core.MonetaryInfo {
+            amount_label: "$5.00",
+            currency: "USD",
+            tier: "blue",
+            color_hex: "#1565C0",
+        }),
+    }
+    let x_msg = capillary_core.ChatMessage {
+        id: "demo-x-1",
+        source: x,
+        timestamp_ms: 1735362004000,
+        author: "dave",
+        display_name: "Dave",
+        color: .Some(capillary_caps.Rgb { r: 231, g: 233, b: 234 }),
+        badges: [],
+        raw_text: "Broadcast live from X!",
+        segments: [.Text("Broadcast live from X!")],
+        kind: .Chat,
+        deleted: false,
+        is_mention: false,
+    }
+
+    let _ = app.apply_event(.MessageReceived(move tw_msg))
+    let _ = app.apply_event(.MessageReceived(move kc_msg))
+    let _ = app.apply_event(.MessageReceived(move yt_msg))
+    let _ = app.apply_event(.MessageReceived(move x_msg))
+    app
+}
