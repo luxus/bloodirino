@@ -1,0 +1,373 @@
+/// Pure-Blood WebAssembly & C11 ABI bridge for `capillary_core` and `capillary_caps`.
+///
+/// Build a native shared library with generated C header:
+///   blood build capillary_wasm.cdylib_root --emit cdylib --emit-header target/capillary.h -o target/libcapillary.so
+/// Build a WebAssembly module:
+///   blood build capillary_wasm.cdylib_root --target wasm32-unknown-unknown --emit cdylib -o target/capillary.wasm
+///
+/// Zero `std.Unsafe`, `caps: []`. Uses `std.hot` opaque handles for `AppState`.
+/// Serialize calls per handle (including close): each mutating call claims the
+/// handle exclusively, rejecting stale, wrong-type, or busy handles.
+namespace capillary_wasm
+
+/// Current C/WASM ABI version (`1`).
+pub const ABI_VERSION: u32 = 1u32
+/// Returned when an opaque engine handle is zero, stale, busy, or wrong-type.
+pub const ERR_HANDLE: i32 = -1i32
+/// Returned when the caller-provided output byte buffer is too small.
+pub const ERR_BUFFER: i32 = -2i32
+/// Returned when input bytes are invalid UTF-8 or a parameter code is out of range.
+pub const ERR_INPUT: i32 = -3i32
+
+priv const MAX_BUFFER_BYTES: u64 = 2_147_483_647
+
+priv fn default_app_config() -> capillary_core.AppConfig {
+    capillary_core.AppConfig {
+        channels: [],
+        kitty_mode: .Auto,
+        emote_scale: 2,
+        twitch_client_id: "",
+        max_scrollback: 500,
+    }
+}
+
+priv fn handle_valid(handle: u64) -> bool {
+    std.hot.try_with_box<capillary_core.AppState, bool>(handle, { _s => true }).unwrap_or(false)
+}
+
+priv fn write_bytes(src: str, mut out: [u8]) -> i32 {
+    let n = src.len()
+    if n > MAX_BUFFER_BYTES || n > out.len() {
+        return ERR_BUFFER
+    }
+    for i in 0..n {
+        out[i] = src.byte(i)
+    }
+    n.to_i32()
+}
+
+priv fn decode_utf8(bytes: [u8]) -> Option<str> {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn json_error(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns a fresh `AppState` configured with empty channels.
+pub fn make_engine_state() -> capillary_core.AppState {
+    capillary_core.AppState.new(default_app_config())
+}
+
+/// Returns a fresh `AppState` populated with a merged 4-platform demo feed.
+pub fn make_demo_engine_state() -> capillary_core.AppState {
+    let app = make_engine_state()
+    let _ = app.submit_input("/demo")
+    app
+}
+
+/// Returns a JSON response after decoding and executing `cmd_json` on `app`.
+pub fn apply_cmd_json_str(mut app: capillary_core.AppState, cmd_json: str) -> str {
+    let decoded = capillary_core.decode_client_cmd_json(cmd_json)
+    match decoded {
+        .Err(err) => json_error(err)
+        .Ok(.Ping) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "pong")
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.GetSnapshot) => capillary_core.encode_app_snapshot_json(app)
+        .Ok(.GetCaps) => capillary_core.encode_all_caps_json(app)
+        .Ok(.Shutdown) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "shutdown")
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.Subscribe { feed_name, sources }) => {
+            let feed_idx: u64 = if sources.len() == 1 && feed_name.is_empty() {
+                app.open_feed(sources[0].clone())
+            } else {
+                let name = if feed_name.is_empty() { "merged" } else { feed_name }
+                app.open_merged_feed(name, sources)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "subscribed")
+            w.field_u64("feed_index", feed_idx)
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.Unsubscribe { source }) => {
+            let removed: u64 = 0
+            let i: u64 = app.feeds.len()
+            while i > 0 {
+                i -= 1
+                let f = app.feeds[i]
+                if f.sources.len() == 1 && f.sources[0] == source {
+                    let _ = app.close_feed(i)
+                    removed += 1
+                } else if app.remove_source_from_feed(i, source) {
+                    removed += 1
+                }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "unsubscribed")
+            w.field_str("source", source.key())
+            w.field_u64("removed", removed)
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.Send { source, text }) => {
+            let caps = app.source_caps_for(source.platform)
+            let authed = app.is_platform_authenticated(source.platform)
+            let validation = capillary_caps.validate_send(
+                caps,
+                authed,
+                capillary_core.utf8_char_count(text),
+            )
+            let allowed = validation == .Allowed
+            let cmd_count: u64 = 0
+            if allowed {
+                let idx = app.open_feed(source)
+                let _ = app.switch_feed(idx)
+                cmd_count = app.submit_input(text).len()
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", allowed)
+            w.field_str("type", "send")
+            w.field_str("source", source.key())
+            w.field_u64("cmd_count", cmd_count)
+            w.field_bool("allowed", allowed)
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.SendFeed { feed_index, text }) => {
+            if feed_index >= app.feeds.len() {
+                return json_error("feed_index out of range")
+            }
+            let _ = app.switch_feed(feed_index)
+            let cmd_count = app.submit_input(text).len()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "send_feed")
+            w.field_u64("feed_index", feed_index)
+            w.field_u64("cmd_count", cmd_count)
+            w.end_object()
+            w.finish()
+        }
+        .Ok(.Command { text }) => {
+            let cmd_count = app.submit_input(text).len()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("type", "command")
+            w.field_u64("cmd_count", cmd_count)
+            w.end_object()
+            w.finish()
+        }
+    }
+}
+
+/// Encodes an `OverlayFrame` JSON string negotiated against `output_flags`.
+pub fn encode_overlay_for_state(
+    app: capillary_core.AppState,
+    feed_index: u32,
+    max_items: u32,
+    output_flags: u64,
+) -> str {
+    let out_caps = capillary_caps.OutputCaps {
+        kind: .Wasm,
+        flags: capillary_caps.CapSet.from_bits(output_flags),
+    }
+    let frame = capillary_core.build_overlay_frame(
+        app,
+        feed_index.to_u64(),
+        max_items.to_u64(),
+        out_caps,
+    )
+    capillary_core.encode_overlay_frame_json(frame)
+}
+
+/// Encodes `SourceCaps` for `platform` with `EmoteCaps.negotiate` applied against `output_flags`.
+pub fn encode_negotiated_source_caps_json(
+    platform: capillary_caps.Platform,
+    authenticated: bool,
+    output_flags: u64,
+) -> str {
+    let base = capillary_caps.default_source_caps(platform).effective_for_auth(authenticated)
+    let out_caps = capillary_caps.OutputCaps {
+        kind: .Wasm,
+        flags: capillary_caps.CapSet.from_bits(output_flags),
+    }
+    let neg_emotes = capillary_caps.EmoteCaps.negotiate(base.emotes, out_caps)
+    let negotiated = capillary_caps.SourceCaps {
+        platform: base.platform,
+        features: base.features,
+        emotes: neg_emotes,
+        moderation: base.moderation,
+        limits: base.limits,
+        auth_kind: base.auth_kind,
+    }
+    capillary_core.encode_source_caps_json(negotiated)
+}
+
+/// Parses a `[platform:]channel` identifier and returns JSON metadata.
+pub fn encode_parse_channel_json(input: str) -> str {
+    let .Some(cid) = capillary_core.parse_channel_id(input) else {
+        return json_error("invalid channel")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("platform", cid.platform.key())
+    w.field_u64("platform_code", cid.platform.to_u32().to_u64())
+    w.field_str("channel", cid.channel)
+    w.field_str("key", cid.key())
+    w.field_str("short_label", cid.short_label())
+    w.end_object()
+    w.finish()
+}
+
+/// Validates an outbound message for `platform` and returns JSON outcome.
+pub fn encode_validate_send_json(
+    platform: capillary_caps.Platform,
+    authenticated: bool,
+    text: str,
+) -> str {
+    let caps = capillary_caps.default_source_caps(platform)
+    let v = capillary_caps.validate_send(caps, authenticated, capillary_core.utf8_char_count(text))
+    capillary_core.encode_send_validation_json(v)
+}
+
+/// Returns the `capillary_wasm` ABI version (`1`).
+@export("capillary_abi_version")
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Opens an empty Capillary engine state handle.
+@export("capillary_engine_open")
+pub fn engine_open() -> u64 {
+    std.hot.box_new_shared<capillary_core.AppState>(make_engine_state())
+}
+
+/// Opens a Capillary engine state handle preloaded with a 4-platform demo feed.
+@export("capillary_engine_open_demo")
+pub fn engine_open_demo() -> u64 {
+    std.hot.box_new_shared<capillary_core.AppState>(make_demo_engine_state())
+}
+
+/// Releases an engine handle (`0` or stale handle is a no-op).
+@export("capillary_engine_close")
+pub fn engine_close(handle: u64) {
+    let _ = std.hot.try_box_drop<capillary_core.AppState>(handle)
+}
+
+/// Decodes a `ClientWireCmd` JSON payload, executes it on `handle`, and writes the JSON reply into `out`.
+/// Returns bytes written (`>= 0`), `-1` invalid handle, `-2` buffer too small, `-3` invalid UTF-8.
+@export("capillary_engine_apply_cmd_json")
+pub fn engine_apply_cmd_json(handle: u64, cmd_json: [u8], mut out: [u8]) -> i32 {
+    let .Some(text) = decode_utf8(cmd_json) else { return ERR_INPUT }
+    if !handle_valid(handle) { return ERR_HANDLE }
+    let app = std.hot.box_take<capillary_core.AppState>(handle)
+    let json = apply_cmd_json_str(mut app, text)
+    std.hot.box_put<capillary_core.AppState>(handle, move app)
+    write_bytes(json, mut out)
+}
+
+/// Writes the current engine snapshot JSON into `out`.
+/// Returns bytes written (`>= 0`), `-1` invalid handle, `-2` buffer too small.
+@export("capillary_engine_snapshot_json")
+pub fn engine_snapshot_json(handle: u64, mut out: [u8]) -> i32 {
+    let opt = std.hot.try_with_box<capillary_core.AppState, str>(handle, { app =>
+        capillary_core.encode_app_snapshot_json(app)
+    })
+    let .Some(json) = opt else { return ERR_HANDLE }
+    write_bytes(json, mut out)
+}
+
+/// Writes a bounded, capability-negotiated `OverlayFrame` JSON payload into `out`.
+/// Returns bytes written (`>= 0`), `-1` invalid handle, `-2` buffer too small.
+@export("capillary_engine_overlay_json")
+pub fn engine_overlay_json(
+    handle: u64,
+    feed_index: u32,
+    max_items: u32,
+    output_flags: u64,
+    mut out: [u8],
+) -> i32 {
+    let opt = std.hot.try_with_box<capillary_core.AppState, str>(handle, { app =>
+        encode_overlay_for_state(app, feed_index, max_items, output_flags)
+    })
+    let .Some(json) = opt else { return ERR_HANDLE }
+    write_bytes(json, mut out)
+}
+
+/// Writes negotiated `SourceCaps` JSON for `platform_code` (`0=tw,1=kc,2=yt,3=x`) into `out`.
+/// Returns bytes written (`>= 0`), `-2` buffer too small, `-3` invalid `platform_code`.
+@export("capillary_source_caps_json")
+pub fn source_caps_json(
+    platform_code: u32,
+    authenticated: u32,
+    output_flags: u64,
+    mut out: [u8],
+) -> i32 {
+    let .Some(platform) = capillary_caps.Platform.from_u32(platform_code) else {
+        return ERR_INPUT
+    }
+    let json = encode_negotiated_source_caps_json(platform, authenticated != 0u32, output_flags)
+    write_bytes(json, mut out)
+}
+
+/// Parses a `[platform:]channel` UTF-8 input into JSON written to `out`.
+/// Returns bytes written (`>= 0`), `-2` buffer too small, `-3` invalid UTF-8.
+@export("capillary_parse_channel_json")
+pub fn parse_channel_json(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(text) = decode_utf8(input) else { return ERR_INPUT }
+    write_bytes(encode_parse_channel_json(text), mut out)
+}
+
+/// Validates an outbound UTF-8 chat message for `platform_code` and writes JSON to `out`.
+/// Returns bytes written (`>= 0`), `-2` buffer too small, `-3` invalid `platform_code` or UTF-8.
+@export("capillary_validate_send_json")
+pub fn validate_send_json(
+    platform_code: u32,
+    authenticated: u32,
+    text: [u8],
+    mut out: [u8],
+) -> i32 {
+    let .Some(platform) = capillary_caps.Platform.from_u32(platform_code) else {
+        return ERR_INPUT
+    }
+    let .Some(msg) = decode_utf8(text) else { return ERR_INPUT }
+    write_bytes(encode_validate_send_json(platform, authenticated != 0u32, msg), mut out)
+}
+
+/// Parses a slash command UTF-8 string into JSON written to `out`.
+/// Returns bytes written (`>= 0`), `-2` buffer too small, `-3` invalid UTF-8.
+@export("capillary_parse_command_json")
+pub fn parse_command_json(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(text) = decode_utf8(input) else { return ERR_INPUT }
+    write_bytes(encode_parse_command_json(text), mut out)
+}
+
+/// Lightweight ABI readiness probe for C/WASM/FFI loaders.
+@export("capillary_cdylib_init")
+pub fn cdylib_root(_probe: u32) -> u32 { 1u32 }

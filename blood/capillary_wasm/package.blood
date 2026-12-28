@@ -1,0 +1,15 @@
+Package {
+    name: "capillary_wasm"
+    caps: []
+    ffi: Ffi { symbols: ["capillary_*"] }
+    deps: [
+        Dep {
+            name: "capillary_caps"
+            caps: []
+        }
+        Dep {
+            name: "capillary_core"
+            caps: []
+        }
+    ]
+}
