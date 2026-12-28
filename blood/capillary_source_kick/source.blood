@@ -1,0 +1,614 @@
+namespace capillary_source_kick
+
+priv const KICK_WS_TIMEOUT_MS: u64 = 10000
+priv const KICK_POLL_TIMEOUT_MS: u64 = 50
+priv const KICK_BACKOFF_MIN_MS: u64 = 1000
+priv const KICK_BACKOFF_MAX_MS: u64 = 30000
+priv const KICK_STATUS_POLL_MS: u64 = 45000
+
+priv fn kick_source_id(slug: str) -> capillary_core.ChannelId {
+    capillary_core.ChannelId { platform: .Kick, channel: slug.clone() }
+}
+
+priv fn emit_event(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    move ev: capillary_core.EngineEvent,
+) {
+    let _ = evt_tx.try_send(move ev)
+}
+
+priv fn emit_notice(
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    move source: Option<capillary_core.ChannelId>,
+    move text: str,
+) {
+    emit_event(evt_tx, .SystemNotice { source, text })
+}
+
+priv fn close_ws_opt(move ws_opt: Option<http.WsConn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ws_opt {
+        .Some(conn) => conn.close(http.WsClose.normal(), 2000)
+        .None => {}
+    }
+}
+
+priv fn next_backoff(current_ms: u64) -> u64 {
+    if current_ms < KICK_BACKOFF_MAX_MS {
+        let doubled = current_ms * 2
+        if doubled > KICK_BACKOFF_MAX_MS { KICK_BACKOFF_MAX_MS } else { doubled }
+    } else {
+        KICK_BACKOFF_MAX_MS
+    }
+}
+
+priv fn bearer_from_auth(auth: Option<capillary_core.AuthCredentials>) -> Option<str> {
+    match auth {
+        .Some(c) => if c.access_token.is_empty() { .None } else { .Some(c.access_token.clone()) }
+        .None => .None
+    }
+}
+
+priv fn register_channel(
+    mut channels: Vec<str>,
+    slug: str,
+) {
+    for i in 0..channels.len() {
+        if channels[i] == slug {
+            return
+        }
+    }
+    channels.push(slug.clone())
+}
+
+priv fn remove_channel(channels: Vec<str>, slug: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for i in 0..channels.len() {
+        if channels[i] != slug {
+            kept.push(channels[i].clone())
+        }
+    }
+    kept
+}
+
+priv fn resolve_and_store_info(
+    slug: str,
+    bearer_opt: Option<str>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    mut chatroom_ids: Map<str, str>,
+    mut broadcaster_ids: Map<str, str>,
+    mut slug_by_room: Map<str, str>,
+) needs { http.Client } {
+    match (try fetch_kick_channel_info(slug, bearer_opt)) {
+        .Ok(info) => {
+            if !info.chatroom_id.is_empty() {
+                chatroom_ids.insert(slug.clone(), info.chatroom_id.clone())
+                slug_by_room.insert(info.chatroom_id.clone(), slug.clone())
+                emit_event(evt_tx, .ChannelRoomId {
+                    source: kick_source_id(slug),
+                    room_id: info.chatroom_id,
+                })
+            }
+            if !info.broadcaster_user_id.is_empty() {
+                broadcaster_ids.insert(slug.clone(), info.broadcaster_user_id)
+            }
+            emit_event(evt_tx, .StreamStatusUpdated {
+                source: kick_source_id(slug),
+                status: info.stream_status,
+            })
+        }
+        .Err(err) => {
+            if chatroom_ids.get_view(slug) is .None {
+                emit_notice(
+                    evt_tx,
+                    .Some(kick_source_id(slug)),
+                    "Kick channel lookup failed for $slug: $err (tip: use slug@chatroom_id override)",
+                )
+            }
+        }
+    }
+}
+
+priv fn subscribe_all_rooms(
+    mut conn: http.WsConn,
+    channels: [str],
+    auth: Option<capillary_core.AuthCredentials>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    mut chatroom_ids: Map<str, str>,
+    mut broadcaster_ids: Map<str, str>,
+    mut slug_by_room: Map<str, str>,
+    mut subscribed_rooms: Set<str>,
+) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), KICK_WS_TIMEOUT_MS)
+    for i in 0..channels.len() {
+        let slug = channels[i]
+        if chatroom_ids.get_view(slug) is .None {
+            resolve_and_store_info(
+                slug,
+                bearer_from_auth(auth),
+                evt_tx,
+                mut chatroom_ids,
+                mut broadcaster_ids,
+                mut slug_by_room,
+            )
+        }
+        if chatroom_ids.get_cloned(slug) is .Some(room_id) {
+            if !subscribed_rooms.contains(room_id) {
+                let frame = format_pusher_subscribe(room_id)
+                if (try conn.send_text(frame, deadline)) is .Err(_) {
+                    return false
+                }
+                let _ = subscribed_rooms.insert(room_id)
+            }
+        }
+    }
+    true
+}
+
+priv fn route_pusher_slug(
+    raw_json: str,
+    slug_by_room: Map<str, str>,
+) -> str {
+    let .Ok(root) = try std.json.Value.parse(raw_json) else { return "" }
+    if !root.is_object() {
+        return ""
+    }
+    let ch = match root.get_view("channel") {
+        .Some(cv) => cv.as_str() ?? ""
+        .None => ""
+    }
+    if extract_chatroom_id(ch) is .Some(room_id) {
+        if slug_by_room.get_cloned(room_id) is .Some(slug) {
+            return slug
+        }
+    }
+    ""
+}
+
+priv fn handle_pusher_text(
+    raw_json: str,
+    mut conn: http.WsConn,
+    nick: str,
+    is_authed: bool,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    slug_by_room: Map<str, str>,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let slug = route_pusher_slug(raw_json, slug_by_room)
+    let ev = parse_pusher_frame(slug, raw_json)
+    match move ev {
+        .ConnectionEstablished { .. } => {
+            emit_event(evt_tx, .Connected {
+                platform: .Kick,
+                nick: nick.clone(),
+                authenticated: is_authed,
+            })
+            (true, true)
+        }
+        .Ping => {
+            let deadline = http.read_deadline(std.sys.Clock.now(), KICK_WS_TIMEOUT_MS)
+            let ok = (try conn.send_text(format_pusher_pong(), deadline)).is_ok()
+            (ok, false)
+        }
+        .Subscribed { channel } => {
+            if extract_chatroom_id(channel) is .Some(room_id) {
+                if slug_by_room.get_cloned(room_id) is .Some(joined_slug) {
+                    emit_event(evt_tx, .ChannelJoined { source: kick_source_id(joined_slug) })
+                }
+            }
+            (true, false)
+        }
+        .ChatMessage(msg) => {
+            emit_event(evt_tx, .MessageReceived(msg))
+            (true, false)
+        }
+        .MessageDeleted { msg_id } => {
+            if !slug.is_empty() && !msg_id.is_empty() {
+                emit_event(evt_tx, .MessageDeleted {
+                    source: kick_source_id(slug),
+                    msg_id,
+                })
+            }
+            (true, false)
+        }
+        .UserBanned { user, duration_m } => {
+            let src_opt: Option<capillary_core.ChannelId> = if slug.is_empty() {
+                .None
+            } else {
+                .Some(kick_source_id(slug))
+            }
+            let notice = match duration_m {
+                .Some(mins) => "$user timed out for ${mins}m"
+                .None => "$user banned"
+            }
+            emit_notice(evt_tx, move src_opt, notice)
+            (true, false)
+        }
+        .PinnedMessage(pin) => {
+            if !slug.is_empty() {
+                emit_event(evt_tx, .PinnedMessageUpdated {
+                    source: kick_source_id(slug),
+                    pinned: pin,
+                })
+            }
+            (true, false)
+        }
+        .Error(msg) => {
+            emit_notice(evt_tx, .None, "Kick Pusher error: $msg")
+            (true, false)
+        }
+        .Unknown(_) => (true, false)
+    }
+}
+
+priv fn handle_send_cmd(
+    slug: str,
+    text: str,
+    reply_to: Option<str>,
+    auth: Option<capillary_core.AuthCredentials>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    mut chatroom_ids: Map<str, str>,
+    mut broadcaster_ids: Map<str, str>,
+    mut slug_by_room: Map<str, str>,
+) needs { http.Client } {
+    let .Some(bearer) = bearer_from_auth(auth) else {
+        emit_notice(evt_tx, .Some(kick_source_id(slug)), "Kick login required to send messages.")
+        return
+    }
+    if broadcaster_ids.get_view(slug) is .None {
+        resolve_and_store_info(
+            slug,
+            .Some(bearer.clone()),
+            evt_tx,
+            mut chatroom_ids,
+            mut broadcaster_ids,
+            mut slug_by_room,
+        )
+    }
+    let .Some(broadcaster_id) = broadcaster_ids.get_cloned(slug) else {
+        emit_notice(evt_tx, .Some(kick_source_id(slug)), "Kick broadcaster_user_id unavailable for $slug.")
+        return
+    }
+    if (try send_kick_chat_message(bearer, broadcaster_id, text, reply_to)) is .Err(err) {
+        emit_notice(evt_tx, .Some(kick_source_id(slug)), "Kick send failed: $err")
+    }
+}
+
+/// Runs the Kick.com chat source worker over Pusher WebSocket and Kick's public API.
+pub fn run_kick_source(
+    cmd_rx: std.sync.Channel<capillary_core.EngineCmd>,
+    evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
+    initial_auth: Option<capillary_core.AuthCredentials>,
+    initial_channels: Vec<str>,
+) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let auth: Option<capillary_core.AuthCredentials> = initial_auth.clone()
+        let anon_nick = "justinfan"
+        let nick = match auth {
+            .Some(c) => if c.login.is_empty() { "kick-user" } else { c.login.clone() }
+            .None => anon_nick.clone()
+        }
+        emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(bearer_from_auth(auth).is_some()) })
+
+        let channels: Vec<str> = []
+        let chatroom_ids: Map<str, str> = Map.new()
+        let broadcaster_ids: Map<str, str> = Map.new()
+        let slug_by_room: Map<str, str> = Map.new()
+        let subscribed_rooms: Set<str> = Set.new()
+
+        for i in 0..initial_channels.len() {
+            let (slug, room_opt) = parse_kick_channel_spec(initial_channels[i])
+            if slug.is_empty() {
+                continue
+            }
+            register_channel(mut channels, slug)
+            if room_opt is .Some(room_id) {
+                chatroom_ids.insert(slug.clone(), room_id.clone())
+                slug_by_room.insert(room_id.clone(), slug.clone())
+                emit_event(evt_tx, .ChannelRoomId {
+                    source: kick_source_id(slug),
+                    room_id,
+                })
+            }
+        }
+
+        let ws_opt: Option<http.WsConn> = .None
+        let want_connect = true
+        let running = true
+        let backoff_ms = KICK_BACKOFF_MIN_MS
+        let last_status_poll_ms: u64 = 0
+
+        while running {
+            while running {
+                let cmd = match cmd_rx.try_recv() {
+                    .Ok(c) => c
+                    .Err(_) => break
+                }
+                match move cmd {
+                    .Connect { platform: .Kick } => {
+                        want_connect = true
+                    }
+                    .JoinChannel { source } => {
+                        if source.platform != .Kick {
+                            continue
+                        }
+                        let (slug, room_opt) = parse_kick_channel_spec(source.channel)
+                        if slug.is_empty() {
+                            continue
+                        }
+                        register_channel(mut channels, slug)
+                        if room_opt is .Some(room_id) {
+                            chatroom_ids.insert(slug.clone(), room_id.clone())
+                            slug_by_room.insert(room_id.clone(), slug.clone())
+                            emit_event(evt_tx, .ChannelRoomId {
+                                source: kick_source_id(slug),
+                                room_id,
+                            })
+                        } else {
+                            resolve_and_store_info(
+                                slug,
+                                bearer_from_auth(auth),
+                                evt_tx,
+                                mut chatroom_ids,
+                                mut broadcaster_ids,
+                                mut slug_by_room,
+                            )
+                        }
+                        match move ws_opt {
+                            .Some(conn) => {
+                                let ok = subscribe_all_rooms(
+                                    mut conn,
+                                    channels.view_of(),
+                                    auth,
+                                    evt_tx,
+                                    mut chatroom_ids,
+                                    mut broadcaster_ids,
+                                    mut slug_by_room,
+                                    mut subscribed_rooms,
+                                )
+                                if ok {
+                                    ws_opt = .Some(conn)
+                                } else {
+                                    close_ws_opt(.Some(conn))
+                                    ws_opt = .None
+                                    subscribed_rooms.clear()
+                                    want_connect = true
+                                }
+                            }
+                            .None => {
+                                ws_opt = .None
+                                want_connect = true
+                            }
+                        }
+                    }
+                    .PartChannel { source } => {
+                        if source.platform != .Kick {
+                            continue
+                        }
+                        let (slug, _) = parse_kick_channel_spec(source.channel)
+                        channels = remove_channel(channels, slug)
+                        if chatroom_ids.remove(slug) is .Some(room_id) {
+                            let _ = slug_by_room.remove(room_id)
+                            if subscribed_rooms.remove(room_id) {
+                                match move ws_opt {
+                                    .Some(conn) => {
+                                        let dl = http.read_deadline(std.sys.Clock.now(), KICK_WS_TIMEOUT_MS)
+                                        if (try conn.send_text(format_pusher_unsubscribe(room_id), dl)) is .Err(err) {
+                                            emit_notice(
+                                                evt_tx,
+                                                .Some(kick_source_id(slug)),
+                                                "Kick unsubscribe failed: $err",
+                                            )
+                                        }
+                                        ws_opt = .Some(conn)
+                                    }
+                                    .None => { ws_opt = .None }
+                                }
+                            }
+                        }
+                        let _ = broadcaster_ids.remove(slug)
+                    }
+                    .SendMessage { source, text } => {
+                        if source.platform != .Kick {
+                            continue
+                        }
+                        let (slug, _) = parse_kick_channel_spec(source.channel)
+                        handle_send_cmd(
+                            slug,
+                            text,
+                            .None,
+                            auth,
+                            evt_tx,
+                            mut chatroom_ids,
+                            mut broadcaster_ids,
+                            mut slug_by_room,
+                        )
+                    }
+                    .SendReply { source, parent_msg_id, text } => {
+                        if source.platform != .Kick {
+                            continue
+                        }
+                        let (slug, _) = parse_kick_channel_spec(source.channel)
+                        handle_send_cmd(
+                            slug,
+                            text,
+                            .Some(parent_msg_id),
+                            auth,
+                            evt_tx,
+                            mut chatroom_ids,
+                            mut broadcaster_ids,
+                            mut slug_by_room,
+                        )
+                    }
+                    .LoginWithToken { platform: .Kick, token } => {
+                        if token.is_empty() {
+                            emit_event(evt_tx, .AuthUpdated(.Error {
+                                platform: .Kick,
+                                message: "empty Kick bearer token",
+                            }))
+                        } else {
+                            let creds = capillary_core.AuthCredentials {
+                                platform: .Kick,
+                                login: "kick-user",
+                                user_id: "",
+                                access_token: token,
+                                scopes: [],
+                            }
+                            nick = creds.login.clone()
+                            auth = .Some(creds)
+                            emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                                platform: .Kick,
+                                login: nick.clone(),
+                                user_id: "",
+                            }))
+                            emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(true) })
+                        }
+                    }
+                    .Logout { platform: .Kick } => {
+                        auth = .None
+                        nick = anon_nick.clone()
+                        emit_event(evt_tx, .AuthUpdated(.Anonymous {
+                            platform: .Kick,
+                            nick: nick.clone(),
+                        }))
+                        emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(false) })
+                    }
+                    .RefreshStreamStatus { source } => {
+                        if source.platform != .Kick {
+                            continue
+                        }
+                        let (slug, _) = parse_kick_channel_spec(source.channel)
+                        if !slug.is_empty() {
+                            resolve_and_store_info(
+                                slug,
+                                bearer_from_auth(auth),
+                                evt_tx,
+                                mut chatroom_ids,
+                                mut broadcaster_ids,
+                                mut slug_by_room,
+                            )
+                        }
+                    }
+                    .Shutdown => {
+                        running = false
+                    }
+                    _ => {}
+                }
+            }
+            if !running {
+                break
+            }
+
+            let now_ms = std.sys.Clock.now() / 1000000
+            if now_ms >= last_status_poll_ms + KICK_STATUS_POLL_MS {
+                last_status_poll_ms = now_ms
+                for ci in 0..channels.len() {
+                    resolve_and_store_info(
+                        channels[ci],
+                        bearer_from_auth(auth),
+                        evt_tx,
+                        mut chatroom_ids,
+                        mut broadcaster_ids,
+                        mut slug_by_room,
+                    )
+                }
+            }
+
+            if want_connect && ws_opt is .None {
+                want_connect = false
+                let cfg = http.WsDialConfig { connect_timeout_ms: KICK_WS_TIMEOUT_MS }
+                match (try http.WsConn.connect(KICK_PUSHER_WS_URL, [], .None, cfg)) {
+                    .Ok(conn) => {
+                        backoff_ms = KICK_BACKOFF_MIN_MS
+                        subscribed_rooms.clear()
+                        close_ws_opt(move ws_opt)
+                        ws_opt = .Some(conn)
+                    }
+                    .Err(err) => {
+                        emit_event(evt_tx, .Disconnected {
+                            platform: .Kick,
+                            reason: "Kick Pusher connect failed: $err",
+                        })
+                        if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
+                            running = false
+                        } else {
+                            backoff_ms = next_backoff(backoff_ms)
+                            want_connect = true
+                        }
+                    }
+                }
+            }
+            if !running {
+                continue
+            }
+
+            let reconnect_now = false
+            match move ws_opt {
+                .Some(conn) => {
+                    let dl = http.read_deadline(std.sys.Clock.now(), KICK_POLL_TIMEOUT_MS)
+                    match (try conn.next_event(dl)) {
+                        .Ok(.Some(.Message(.Text(text)))) => {
+                            let (ok, need_sub) = handle_pusher_text(
+                                text,
+                                mut conn,
+                                nick,
+                                bearer_from_auth(auth).is_some(),
+                                evt_tx,
+                                slug_by_room,
+                            )
+                            if !ok {
+                                reconnect_now = true
+                            } else if need_sub {
+                                let sub_ok = subscribe_all_rooms(
+                                    mut conn,
+                                    channels.view_of(),
+                                    auth,
+                                    evt_tx,
+                                    mut chatroom_ids,
+                                    mut broadcaster_ids,
+                                    mut slug_by_room,
+                                    mut subscribed_rooms,
+                                )
+                                if !sub_ok {
+                                    reconnect_now = true
+                                }
+                            }
+                        }
+                        .Ok(.Some(.Closed(_))) | .Ok(.None) => {
+                            reconnect_now = true
+                        }
+                        .Ok(_) => {}
+                        .Err(.Transport(.Timeout {})) => {}
+                        .Err(_) => {
+                            reconnect_now = true
+                        }
+                    }
+                    ws_opt = .Some(conn)
+                }
+                .None => {
+                    ws_opt = .None
+                    if (try std.tasks.sleep(std.time.millis(KICK_POLL_TIMEOUT_MS.to_i64()))) is .Err(_) {
+                        running = false
+                    }
+                }
+            }
+
+            if reconnect_now {
+                close_ws_opt(move ws_opt)
+                ws_opt = .None
+                subscribed_rooms.clear()
+                emit_event(evt_tx, .Disconnected {
+                    platform: .Kick,
+                    reason: "Kick Pusher disconnected; reconnecting",
+                })
+                if (try std.tasks.sleep(std.time.millis(backoff_ms.to_i64()))) is .Err(_) {
+                    running = false
+                } else {
+                    backoff_ms = next_backoff(backoff_ms)
+                    want_connect = true
+                }
+            }
+        }
+
+        close_ws_opt(move ws_opt)
+    }
+}

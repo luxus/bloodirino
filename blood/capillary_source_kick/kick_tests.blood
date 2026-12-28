@@ -1,0 +1,375 @@
+namespace capillary_source_kick
+
+priv fn wrap_pusher(event_name: str, channel: str, data_obj_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", event_name)
+    if !channel.is_empty() {
+        w.field_str("channel", channel)
+    }
+    w.field_str("data", data_obj_json)
+    w.end_object()
+    w.finish()
+}
+
+priv fn field_str_or_empty(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn field_u64_or_zero(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+test "kick_caps profile exposes Kick native and 7TV only" {
+    let authed = kick_caps(true)
+    assert authed.platform == .Kick
+    assert authed.can_read_anon()
+    assert authed.can_send()
+    assert authed.can_reply()
+    assert authed.emotes.has(capillary_caps.EMOTE_KICK_NATIVE)
+    assert authed.emotes.has(capillary_caps.EMOTE_SEVENTV)
+    assert !authed.emotes.has(capillary_caps.EMOTE_BTTV)
+    assert !authed.emotes.has(capillary_caps.EMOTE_FFZ)
+    assert !authed.emotes.has(capillary_caps.EMOTE_TWITCH_NATIVE)
+
+    let anon = kick_caps(false)
+    assert anon.can_read_anon()
+    assert !anon.can_send()
+    assert !anon.can_reply()
+    assert !anon.can_moderate()
+}
+
+test "parse_kick_channel_spec supports slug and chatroom_id override" {
+    let (s1, r1) = parse_kick_channel_spec("xQc")
+    assert s1 == "xqc"
+    assert r1 == .None
+
+    let (s2, r2) = parse_kick_channel_spec("trainwreckstv@668")
+    assert s2 == "trainwreckstv"
+    assert r2 == .Some("668")
+
+    let (s3, r3) = parse_kick_channel_spec("  https://kick.com/SomeSlug@12345  ")
+    assert s3 == "someslug"
+    assert r3 == .Some("12345")
+
+    let (s4, r4) = parse_kick_channel_spec("slug@")
+    assert s4 == "slug"
+    assert r4 == .None
+}
+
+test "pusher frame encoders produce valid JSON" {
+    let sub_json = format_pusher_subscribe("668")
+    let .Ok(sub) = try std.json.Value.parse(sub_json) else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(sub, "event") == "pusher:subscribe"
+    let .Some(sub_data) = sub.get_view("data") else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(sub_data, "channel") == "chatrooms.668.v2"
+
+    let unsub_json = format_pusher_unsubscribe("668")
+    let .Ok(unsub) = try std.json.Value.parse(unsub_json) else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(unsub, "event") == "pusher:unsubscribe"
+
+    let pong_json = format_pusher_pong()
+    let .Ok(pong) = try std.json.Value.parse(pong_json) else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(pong, "event") == "pusher:pong"
+
+    assert extract_chatroom_id("chatrooms.668.v2") == .Some("668")
+    assert extract_chatroom_id("other.668.v2") == .None
+}
+
+test "parse_kick_emotes handles UTF-8 scalar indices accurately" {
+    let text = "héllo 🔥 [emote:37226:KEKW] 日本語 [emote:123:Pog]"
+    let (segs, ranges) = parse_kick_emotes(text)
+    assert segs.len() == 4
+    assert ranges.len() == 2
+
+    assert ranges[0].id == "37226"
+    assert ranges[0].provider == .Kick
+    assert ranges[0].url == "https://files.kick.com/emotes/37226/fullsize"
+    assert ranges[0].start == 8
+    assert ranges[0].end == 25
+
+    assert ranges[1].id == "123"
+    assert ranges[1].start == 31
+    assert ranges[1].end == 45
+
+    match segs[1] {
+        .Emote { id, code, provider, zero_width } => {
+            assert id == "37226"
+            assert code == "KEKW"
+            assert provider == .Kick
+            assert !zero_width
+        }
+        _ => assert false
+    }
+    match segs[3] {
+        .Emote { id, code, .. } => {
+            assert id == "123"
+            assert code == "Pog"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_kick_emotes leaves malformed tokens as plain text" {
+    let text = "bad [emote:abc:x] [emote::y] [emote:99:ok] tail [emote:77:"
+    let (segs, ranges) = parse_kick_emotes(text)
+    assert ranges.len() == 1
+    assert ranges[0].id == "99"
+    assert segs.len() == 3
+}
+
+test "parse_pusher_frame control events" {
+    let est_data = """
+        {"socket_id":"123.456","activity_timeout":120}
+        """
+    let est = wrap_pusher("pusher:connection_established", "", est_data)
+    match parse_pusher_frame("", est) {
+        .ConnectionEstablished { socket_id } => assert socket_id == "123.456"
+        _ => assert false
+    }
+
+    let ping = wrap_pusher("pusher:ping", "", "{}")
+    match parse_pusher_frame("", ping) {
+        .Ping => {}
+        _ => assert false
+    }
+
+    let sub = wrap_pusher("pusher_internal:subscription_succeeded", "chatrooms.668.v2", "{}")
+    match parse_pusher_frame("xqc", sub) {
+        .Subscribed { channel } => assert channel == "chatrooms.668.v2"
+        _ => assert false
+    }
+
+    let err_data = """
+        {"message":"rate limited"}
+        """
+    let err_frame = wrap_pusher("pusher:error", "", err_data)
+    match parse_pusher_frame("", err_frame) {
+        .Error(msg) => assert msg == "rate limited"
+        _ => assert false
+    }
+
+    let unk = wrap_pusher("App\\Events\\CustomFoo", "", "{}")
+    match parse_pusher_frame("", unk) {
+        .Unknown(name) => assert name == "App\\Events\\CustomFoo"
+        _ => assert false
+    }
+}
+
+test "parse_pusher_frame chat message with emotes badges and reply" {
+    let inner = """
+        {"id":"msg-42","content":"hi [emote:37226:KEKW]","created_at":"2026-01-02T03:04:05Z","sender":{"username":"Alice","identity":{"color":"#53FC18","badges":[{"type":"subscriber","count":6}]}},"metadata":{"original_message":{"id":"msg-1","content":"yo"},"original_sender":{"username":"Bob"}}}
+        """
+    let frame = wrap_pusher("App\\Events\\ChatMessageEvent", "chatrooms.668.v2", inner)
+    match parse_pusher_frame("Xqc", frame) {
+        .ChatMessage(msg) => {
+            assert msg.id == "msg-42"
+            assert msg.source.platform == .Kick
+            assert msg.source.channel == "xqc"
+            assert msg.display_name == "Alice"
+            assert msg.author == "alice"
+            assert msg.color == .Some(capillary_caps.Rgb { r: 83, g: 252, b: 24 })
+            assert msg.badges.len() == 1
+            assert msg.badges[0].name == "subscriber"
+            assert msg.badges[0].version == "6"
+            assert msg.timestamp_ms > 0
+            assert msg.native_emotes.len() == 1
+            assert msg.native_emotes[0].id == "37226"
+            match msg.reply {
+                .Some(rep) => {
+                    assert rep.parent_msg_id == "msg-1"
+                    assert rep.parent_user_login == "bob"
+                    assert rep.parent_display_name == "Bob"
+                    assert rep.parent_body == "yo"
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "parse_pusher_frame moderation and monetary events" {
+    let del_data = """
+        {"message":{"id":"m-9"}}
+        """
+    let del = wrap_pusher("App\\Events\\MessageDeletedEvent", "chatrooms.668.v2", del_data)
+    match parse_pusher_frame("xqc", del) {
+        .MessageDeleted { msg_id } => assert msg_id == "m-9"
+        _ => assert false
+    }
+
+    let ban_data = """
+        {"user":{"username":"spammer"},"duration":10}
+        """
+    let ban = wrap_pusher("App\\Events\\UserBannedEvent", "chatrooms.668.v2", ban_data)
+    match parse_pusher_frame("xqc", ban) {
+        .UserBanned { user, duration_m } => {
+            assert user == "spammer"
+            assert duration_m == .Some(10)
+        }
+        _ => assert false
+    }
+
+    let pin_data = """
+        {"message":{"id":"p1","content":"welcome","sender":{"username":"Mod"}},"pinned_by":{"username":"Host"}}
+        """
+    let pin = wrap_pusher("App\\Events\\PinnedMessageCreatedEvent", "chatrooms.668.v2", pin_data)
+    match parse_pusher_frame("xqc", pin) {
+        .PinnedMessage(.Some(pm)) => {
+            assert pm.id == "p1"
+            assert pm.author == "Mod"
+            assert pm.pinned_by == "Host"
+            assert pm.text == "welcome"
+        }
+        _ => assert false
+    }
+
+    let sub_data = """
+        {"id":"s1","username":"Fan","months":3}
+        """
+    let sub = wrap_pusher("App\\Events\\SubscriptionEvent", "chatrooms.668.v2", sub_data)
+    match parse_pusher_frame("xqc", sub) {
+        .ChatMessage(msg) => {
+            assert msg.kind == .UserNotice
+            assert msg.event_kind == "subscription"
+            match msg.monetary {
+                .Some(m) => {
+                    assert m.amount_label == "3m Sub"
+                    assert m.currency == "Kick"
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let gift_data = """
+        {"gifter_username":"Whale","gifted_usernames":["a","b","c"]}
+        """
+    let gift = wrap_pusher("App\\Events\\GiftedSubscriptionsEvent", "chatrooms.668.v2", gift_data)
+    match parse_pusher_frame("xqc", gift) {
+        .ChatMessage(msg) => {
+            assert msg.kind == .UserNotice
+            assert msg.event_kind == "gifted_subscriptions"
+            match msg.monetary {
+                .Some(m) => assert m.amount_label == "3 Gifted Subs"
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "parse_kick_channel_info handles v2 and public v1 JSON" {
+    let v2 = """
+        {"slug":"xqc","user_id":101,"chatroom":{"id":668},"user":{"id":101,"profile_pic":"https://files.kick.com/a.png"},"livestream":{"viewer_count":4200,"session_title":"Live now","categories":[{"name":"Just Chatting"}]}}
+        """
+    let .Some(i2) = parse_kick_channel_info("xqc", v2) else {
+        assert false
+        return
+    }
+    assert i2.slug == "xqc"
+    assert i2.chatroom_id == "668"
+    assert i2.broadcaster_user_id == "101"
+    assert i2.stream_status.is_live
+    assert i2.stream_status.viewer_count == 4200
+    assert i2.stream_status.title == "Live now"
+    assert i2.stream_status.game == "Just Chatting"
+
+    let v1 = """
+        {"data":[{"slug":"Train","broadcaster_user_id":77,"chatroom_id":"999","stream_title":"Slots","category":{"name":"IRL"},"stream":{"is_live":false,"viewer_count":0,"thumbnail":"https://files.kick.com/t.png"}}]}
+        """
+    let .Some(i1) = parse_kick_channel_info("train", v1) else {
+        assert false
+        return
+    }
+    assert i1.slug == "train"
+    assert i1.broadcaster_user_id == "77"
+    assert i1.chatroom_id == "999"
+    assert !i1.stream_status.is_live
+    assert i1.stream_status.title == "Slots"
+    assert i1.stream_status.game == "IRL"
+
+    assert parse_kick_channel_info("bad", "{}") == .None
+    assert parse_kick_channel_info("bad", "not json") == .None
+}
+
+test "build_kick_send_json escapes text and includes optional reply" {
+    let raw1 = build_kick_send_json("101", "hello \"world\"", .None)
+    let .Ok(j1) = try std.json.Value.parse(raw1) else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(j1, "type") == "user"
+    assert field_u64_or_zero(j1, "broadcaster_user_id") == 101
+    assert field_str_or_empty(j1, "content") == "hello \"world\""
+    assert j1.get_view("reply_to_message_id").is_none()
+
+    let raw2 = build_kick_send_json("101", "reply", .Some("msg-42"))
+    let .Ok(j2) = try std.json.Value.parse(raw2) else {
+        assert false
+        return
+    }
+    assert field_str_or_empty(j2, "reply_to_message_id") == "msg-42"
+}
+
+test "api fetch send and ban via http stub check status codes" {
+    let v2 = """
+        {"slug":"xqc","user_id":101,"chatroom":{"id":668},"livestream":{"viewer_count":500,"session_title":"Hi","categories":[{"name":"Gaming"}]}}
+        """
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v2/channels/xqc", 200, v2)
+        let .Ok(info) = try fetch_kick_channel_info("xqc", .None) else {
+            assert false
+            return
+        }
+        assert info.chatroom_id == "668"
+        assert info.broadcaster_user_id == "101"
+        assert info.stream_status.is_live
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/public/v1/chat", 401, "not json")
+        match (try send_kick_chat_message("tok", "101", "hi", .None)) {
+            .Err(.Unauthorized(_)) => {}
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/public/v1/chat", 429, "rate limited")
+        match (try send_kick_chat_message("tok", "101", "hi", .None)) {
+            .Err(.RateLimited(_)) => {}
+            _ => assert false
+        }
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/public/v1/chat", 200, "{}")
+        assert (try send_kick_chat_message("tok", "101", "hi", .Some("m1"))).is_ok()
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/public/v1/moderation/bans", 200, "{}")
+        assert (try ban_kick_user("tok", "101", "202", .Some(5), "spam")).is_ok()
+    }
+}

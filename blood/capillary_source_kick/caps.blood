@@ -1,0 +1,6 @@
+namespace capillary_source_kick
+
+/// Returns effective Kick source capabilities for the given authentication state.
+pub fn kick_caps(authenticated: bool) -> capillary_caps.SourceCaps {
+    capillary_caps.default_source_caps(.Kick).effective_for_auth(authenticated)
+}
