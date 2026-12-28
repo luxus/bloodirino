@@ -102,8 +102,8 @@ test "check_cmd_allowed gates auth, reply, mod, and length limits across platfor
     let yt = capillary_caps.default_source_caps(.YouTube)
     let x = capillary_caps.default_source_caps(.X)
 
-    // Unauthenticated writes blocked
-    assert(check_cmd_allowed(tw, false, .SendMessage { source: src_id(.Twitch, "a"), text: "hi" }).is_some())
+    // Unauthenticated writes blocked with login required message (not read-only)
+    assert(check_cmd_allowed(tw, false, .SendMessage { source: src_id(.Twitch, "a"), text: "hi" }) == .Some("Twitch login required to send messages"))
     assert(check_cmd_allowed(kc, false, .SendReply { source: src_id(.Kick, "a"), parent_msg_id: "1", text: "hi" }).is_some())
     assert(check_cmd_allowed(tw, false, .ModDeleteMsg { source: src_id(.Twitch, "a"), room_id: "1", msg_id: "m" }).is_some())
 
@@ -345,4 +345,51 @@ test "run_hub_worker emits caps, gates disallowed cmds, and shuts down cleanly" 
             shutdown_hub(move handle)
         }
     }
+}
+
+test "forward_child_events syncs auth_flags on Connected and AuthUpdated" {
+    assert(!has_access_token(.None))
+    assert(!has_access_token(.Some(capillary_core.AuthCredentials {
+        platform: .Twitch,
+        login: "u",
+        user_id: "1",
+        access_token: "   ",
+        scopes: [],
+    })))
+    assert(has_access_token(.Some(capillary_core.AuthCredentials {
+        platform: .Twitch,
+        login: "u",
+        user_id: "1",
+        access_token: "tok",
+        scopes: [],
+    })))
+
+    let child_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let child_tx = child_ch.sink()
+    let out_ch = std.sync.Channel.unbounded<capillary_core.EngineEvent>()
+    let out_tx = out_ch.sink()
+    let reg = SourceRegistry.new()
+    let flags = AuthFlags { twitch: true, kick: false, youtube: false, x: false }
+    let buf: Vec<capillary_core.EngineEvent> = []
+
+    assert(child_tx.try_send(.Connected { platform: .Twitch, nick: "justinfan1", authenticated: false }).is_ok())
+    let _ = forward_child_events(child_ch, out_tx, mut buf, mut reg, mut flags)
+    assert(!flags.twitch)
+
+    assert(child_tx.try_send(.AuthUpdated(.Authenticated { platform: .Twitch, login: "streamer", user_id: "7" })).is_ok())
+    let _ = forward_child_events(child_ch, out_tx, mut buf, mut reg, mut flags)
+    assert(flags.twitch)
+
+    assert(child_tx.try_send(.AuthUpdated(.Anonymous { platform: .Twitch, nick: "justinfan1" })).is_ok())
+    let _ = forward_child_events(child_ch, out_tx, mut buf, mut reg, mut flags)
+    assert(!flags.twitch)
+
+    child_tx.close()
+    child_ch.close()
+    out_tx.close()
+    out_ch.close()
+    std.sync.Sink.release(move child_tx)
+    std.sync.Channel.release(move child_ch)
+    std.sync.Sink.release(move out_tx)
+    std.sync.Channel.release(move out_ch)
 }

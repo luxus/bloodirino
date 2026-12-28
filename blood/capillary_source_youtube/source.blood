@@ -39,7 +39,7 @@ priv fn emit_caps_and_auth(
 ) {
     match auth_opt {
         .Some(c) if !c.access_token.is_empty() => {
-            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_caps(true) })
+            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_raw_caps() })
             let login = if c.login.is_empty() { "youtube" } else { c.login.clone() }
             emit_event(evt_tx, .AuthUpdated(.Authenticated {
                 platform: .YouTube,
@@ -53,7 +53,7 @@ priv fn emit_caps_and_auth(
             })
         }
         _ => {
-            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_caps(false) })
+            emit_event(evt_tx, .SourceCapsRegistered { caps: youtube_raw_caps() })
             emit_event(evt_tx, .AuthUpdated(.Anonymous {
                 platform: .YouTube,
                 nick: "youtube-anon",

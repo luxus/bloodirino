@@ -22,6 +22,9 @@ test "twitch_caps reflects auth gating and full feature set" {
     assert(authed.can_send())
     assert(authed.can_reply())
     assert(authed.can_moderate())
+
+    assert(capillary_caps.validate_send(raw, false, 5) == .NotAuthenticated { platform: .Twitch })
+    assert(capillary_caps.validate_send(raw, true, 5) == .Allowed)
 }
 
 test "irc parse handles privmsg tags, bits, replies, actions, and normalizes source" {

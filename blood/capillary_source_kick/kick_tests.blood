@@ -43,6 +43,11 @@ test "kick_caps profile exposes Kick native and 7TV only" {
     assert !anon.can_send()
     assert !anon.can_reply()
     assert !anon.can_moderate()
+
+    let raw = kick_raw_caps()
+    assert raw.can_send()
+    assert capillary_caps.validate_send(raw, false, 5) == .NotAuthenticated { platform: .Kick }
+    assert capillary_caps.validate_send(raw, true, 5) == .Allowed
 }
 
 test "parse_kick_channel_spec supports slug and chatroom_id override" {

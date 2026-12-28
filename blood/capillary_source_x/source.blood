@@ -22,11 +22,10 @@ priv fn emit_notice(
 
 priv fn emit_x_caps(
     evt_tx: std.sync.Sink<capillary_core.EngineEvent>,
-    authenticated: bool,
     has_endpoint: bool,
 ) {
     emit_event(evt_tx, .SourceCapsRegistered {
-        caps: x_caps(XCapsOptions { authenticated, has_broadcast_chat: has_endpoint }),
+        caps: x_raw_caps(has_endpoint),
     })
 }
 
@@ -215,7 +214,7 @@ pub fn run_x_source(
             user_id = creds.user_id.clone()
         }
 
-        emit_x_caps(evt_tx, !bearer.is_empty(), has_endpoint)
+        emit_x_caps(evt_tx, has_endpoint)
         emit_x_auth(evt_tx, bearer, login, user_id)
 
         let channels: Vec<str> = []
@@ -317,7 +316,6 @@ pub fn run_x_source(
                             rate_limit_backoff_ms = 15000
                             next_poll_ms = 0
                             next_ws_connect_ms = 0
-                            emit_x_caps(evt_tx, !bearer.is_empty(), has_endpoint)
                             emit_x_auth(evt_tx, bearer, login, user_id)
                         }
                     }
@@ -328,7 +326,6 @@ pub fn run_x_source(
                             user_id = ""
                             close_ws_opt(move ws_opt)
                             ws_opt = .None
-                            emit_x_caps(evt_tx, false, has_endpoint)
                             emit_x_auth(evt_tx, bearer, login, user_id)
                             if !has_endpoint {
                                 emit_notice(

@@ -1,5 +1,10 @@
 namespace capillary_source_youtube
 
+/// Returns the unmasked base capability contract for the YouTube Live Chat source adapter.
+pub fn youtube_raw_caps() -> capillary_caps.SourceCaps {
+    capillary_caps.default_source_caps(.YouTube)
+}
+
 /// Returns the effective YouTube Live Chat capability contract for the given auth state.
 pub fn youtube_caps(authenticated: bool) -> capillary_caps.SourceCaps {
     capillary_caps.default_source_caps(.YouTube).effective_for_auth(authenticated)

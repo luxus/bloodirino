@@ -287,7 +287,22 @@ pub fn run_kick_source(
             .Some(c) => if c.login.is_empty() { "kick-user" } else { c.login.clone() }
             .None => anon_nick.clone()
         }
-        emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(bearer_from_auth(auth).is_some()) })
+        emit_event(evt_tx, .SourceCapsRegistered { caps: kick_raw_caps() })
+        match auth {
+            .Some(c) if !c.access_token.is_empty() => {
+                emit_event(evt_tx, .AuthUpdated(.Authenticated {
+                    platform: .Kick,
+                    login: nick.clone(),
+                    user_id: c.user_id.clone(),
+                }))
+            }
+            _ => {
+                emit_event(evt_tx, .AuthUpdated(.Anonymous {
+                    platform: .Kick,
+                    nick: nick.clone(),
+                }))
+            }
+        }
 
         let channels: Vec<str> = []
         let chatroom_ids: Map<str, str> = Map.new()
@@ -460,7 +475,6 @@ pub fn run_kick_source(
                                 login: nick.clone(),
                                 user_id: "",
                             }))
-                            emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(true) })
                         }
                     }
                     .Logout { platform: .Kick } => {
@@ -470,7 +484,6 @@ pub fn run_kick_source(
                             platform: .Kick,
                             nick: nick.clone(),
                         }))
-                        emit_event(evt_tx, .SourceCapsRegistered { caps: kick_caps(false) })
                     }
                     .RefreshStreamStatus { source } => {
                         if source.platform != .Kick {

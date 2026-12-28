@@ -18,6 +18,11 @@ test "youtube_caps matches YouTube capability contract" {
     assert !anon.can_send()
     assert !anon.can_reply()
     assert !anon.can_moderate()
+
+    let raw = youtube_raw_caps()
+    assert raw.can_send()
+    assert capillary_caps.validate_send(raw, false, 5) == .NotAuthenticated { platform: .YouTube }
+    assert capillary_caps.validate_send(raw, true, 5) == .Allowed
 }
 
 test "parse_yt_video_live_info handles live and ended responses" {

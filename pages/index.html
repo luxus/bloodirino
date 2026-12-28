@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Capillary — Twitch OAuth Helper</title>
+  <title>Capillary — Multi-Platform Auth Helper</title>
   <style>
     :root {
       color-scheme: dark;
@@ -113,61 +113,139 @@
     .status-ok { color: var(--ok); }
     .status-err { color: var(--err); }
     .hidden { display: none; }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      margin: 0 0 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      background: #23232e;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab:hover { background: #2c2c3a; color: var(--text); }
+    .tab.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .note {
+      margin: 12px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
     footer { margin-top: 20px; font-size: 12px; color: var(--muted); }
     footer a { color: var(--accent-hover); text-decoration: none; }
   </style>
 </head>
 <body>
   <main>
-    <h1><span>Capillary</span> Twitch OAuth</h1>
-    <p class="sub">Browser-only token helper for the Capillary multi-platform live chat client.</p>
+    <h1><span>Capillary</span> Auth Helper</h1>
+    <p class="sub">Browser-only Twitch OAuth and CLI setup helper for Capillary (Twitch, Kick, YouTube, X).</p>
     <div class="pill">100% client-side — your token never leaves this browser</div>
 
-    <section id="login-view">
-      <label for="client-id">Twitch Application Client ID</label>
-      <input id="client-id" type="text" placeholder="e.g. abcd1234efgh5678ijkl9012mnop34" autocomplete="off" spellcheck="false">
+    <nav class="tabs" aria-label="Platforms">
+      <button type="button" class="tab active" data-platform="twitch">Twitch</button>
+      <button type="button" class="tab" data-platform="kick">Kick</button>
+      <button type="button" class="tab" data-platform="youtube">YouTube</button>
+      <button type="button" class="tab" data-platform="x">X</button>
+    </nav>
 
-      <label>Scopes</label>
-      <div class="scopes">
-        <label><input type="checkbox" id="scope-read" checked> chat:read</label>
-        <label><input type="checkbox" id="scope-edit" checked> chat:edit</label>
+    <div id="panel-twitch" class="platform-panel">
+      <section id="login-view">
+        <label for="client-id">Twitch Application Client ID</label>
+        <input id="client-id" type="text" placeholder="e.g. abcd1234efgh5678ijkl9012mnop34" autocomplete="off" spellcheck="false">
+
+        <label>Scopes</label>
+        <div class="scopes">
+          <label><input type="checkbox" id="scope-read" checked> chat:read</label>
+          <label><input type="checkbox" id="scope-edit" checked> chat:edit</label>
+        </div>
+
+        <button id="connect-btn" type="button">Connect with Twitch</button>
+        <p id="login-error" class="status-err hidden"></p>
+
+        <details>
+          <summary>How to get a free Twitch Client ID (30 seconds)</summary>
+          <ol>
+            <li>Open <a href="https://dev.twitch.tv/console/apps/create" target="_blank" rel="noreferrer">dev.twitch.tv/console/apps/create</a>.</li>
+            <li>Set <strong>Name</strong> to anything (e.g. <code>capillary-local</code>) and <strong>Category</strong> to <code>Chat Bot</code>.</li>
+            <li>Add this exact <strong>OAuth Redirect URL</strong>:
+              <pre id="redirect-preview"></pre>
+            </li>
+            <li>Copy the generated <strong>Client ID</strong> and paste it above.</li>
+          </ol>
+        </details>
+      </section>
+
+      <section id="result-view" class="hidden">
+        <p id="validate-status" class="sub">Validating token with Twitch…</p>
+
+        <div id="callback-box" class="hidden">
+          <button id="send-local-btn" type="button">Send Token to Capillary CLI</button>
+          <p id="local-status" class="sub"></p>
+        </div>
+
+        <label>Run in your terminal</label>
+        <pre id="cli-cmd"></pre>
+        <div class="row">
+          <button id="copy-cmd-btn" type="button" class="secondary">Copy command</button>
+          <button id="copy-token-btn" type="button" class="secondary">Copy raw token</button>
+          <button id="copy-json-btn" type="button" class="secondary">Copy auth.json</button>
+          <button id="reset-btn" type="button" class="secondary">Start over</button>
+        </div>
+
+        <label>~/.config/capillary/auth.json (save with chmod 0600)</label>
+        <pre id="json-preview"></pre>
+      </section>
+    </div>
+
+    <section id="panel-kick" class="platform-panel hidden">
+      <label>Save Kick OAuth bearer token</label>
+      <pre id="kick-cmd">capillary auth --platform kick --token &lt;OAUTH_BEARER_TOKEN&gt;</pre>
+      <div class="row">
+        <button type="button" class="secondary copy-snippet" data-target="kick-cmd">Copy command</button>
       </div>
-
-      <button id="connect-btn" type="button">Connect with Twitch</button>
-      <p id="login-error" class="status-err hidden"></p>
-
-      <details>
-        <summary>How to get a free Twitch Client ID (30 seconds)</summary>
-        <ol>
-          <li>Open <a href="https://dev.twitch.tv/console/apps/create" target="_blank" rel="noreferrer">dev.twitch.tv/console/apps/create</a>.</li>
-          <li>Set <strong>Name</strong> to anything (e.g. <code>capillary-local</code>) and <strong>Category</strong> to <code>Chat Bot</code>.</li>
-          <li>Add this exact <strong>OAuth Redirect URL</strong>:
-            <pre id="redirect-preview"></pre>
-          </li>
-          <li>Copy the generated <strong>Client ID</strong> and paste it above.</li>
-        </ol>
-      </details>
+      <label>Environment variable override</label>
+      <pre>CAPILLARY_KICK_TOKEN</pre>
+      <p class="note">Anonymous read-only chat works without a token. Authenticate to send messages and replies on Kick.</p>
     </section>
 
-    <section id="result-view" class="hidden">
-      <p id="validate-status" class="sub">Validating token with Twitch…</p>
-
-      <div id="callback-box" class="hidden">
-        <button id="send-local-btn" type="button">Send Token to Capillary CLI</button>
-        <p id="local-status" class="sub"></p>
-      </div>
-
-      <label>Run in your terminal</label>
-      <pre id="cli-cmd"></pre>
+    <section id="panel-youtube" class="platform-panel hidden">
+      <label>Save YouTube OAuth token (and optional Data API key)</label>
+      <pre id="yt-cmd-oauth">capillary auth --platform youtube --token &lt;OAUTH_TOKEN&gt; [--api-key &lt;DATA_API_KEY&gt;]</pre>
       <div class="row">
-        <button id="copy-cmd-btn" type="button" class="secondary">Copy command</button>
-        <button id="copy-token-btn" type="button" class="secondary">Copy raw token</button>
-        <button id="copy-json-btn" type="button" class="secondary">Copy auth.json</button>
-        <button id="reset-btn" type="button" class="secondary">Start over</button>
+        <button type="button" class="secondary copy-snippet" data-target="yt-cmd-oauth">Copy OAuth command</button>
       </div>
+      <label>Or save a Data API key only (read-only)</label>
+      <pre id="yt-cmd-key">capillary auth --platform youtube --api-key &lt;DATA_API_KEY&gt;</pre>
+      <div class="row">
+        <button type="button" class="secondary copy-snippet" data-target="yt-cmd-key">Copy API key command</button>
+      </div>
+      <label>Environment variable overrides</label>
+      <pre>CAPILLARY_YOUTUBE_TOKEN
+CAPILLARY_YOUTUBE_API_KEY</pre>
+      <p class="note">Public InnerTube read-only fallback works without credentials. An OAuth token is required to send messages.</p>
+    </section>
 
-      <label>auth.json (save with chmod 0600)</label>
-      <pre id="json-preview"></pre>
+    <section id="panel-x" class="platform-panel hidden">
+      <label>Save X bearer or session token</label>
+      <pre id="x-cmd">capillary auth --platform x --token &lt;BEARER_OR_SESSION_TOKEN&gt;</pre>
+      <div class="row">
+        <button type="button" class="secondary copy-snippet" data-target="x-cmd">Copy command</button>
+      </div>
+      <label>Environment variable overrides</label>
+      <pre>CAPILLARY_X_TOKEN
+CAPILLARY_X_CHAT_ENDPOINT=wss://...</pre>
+      <p class="note">Set <code>CAPILLARY_X_TOKEN</code> for X API v2 reply polling/posting, or <code>CAPILLARY_X_CHAT_ENDPOINT</code> (<code>wss://...</code>) for live broadcast chat.</p>
     </section>
 
     <footer>
@@ -203,6 +281,28 @@
       const savedId = qClientId || localStorage.getItem("capillary_client_id") || "";
       clientInput.value = savedId;
 
+      const tabButtons = document.querySelectorAll(".tab[data-platform]");
+      const panels = {
+        twitch: document.getElementById("panel-twitch"),
+        kick: document.getElementById("panel-kick"),
+        youtube: document.getElementById("panel-youtube"),
+        x: document.getElementById("panel-x"),
+      };
+
+      function selectPlatform(name) {
+        const active = Object.prototype.hasOwnProperty.call(panels, name) ? name : "twitch";
+        for (const btn of tabButtons) {
+          btn.classList.toggle("active", btn.dataset.platform === active);
+        }
+        for (const key of Object.keys(panels)) {
+          panels[key].classList.toggle("hidden", key !== active);
+        }
+      }
+
+      for (const btn of tabButtons) {
+        btn.addEventListener("click", () => selectPlatform(btn.dataset.platform));
+      }
+
       function parseHash() {
         const raw = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
         return new URLSearchParams(raw);
@@ -217,6 +317,13 @@
         } catch {
           window.prompt("Copy value:", text);
         }
+      }
+
+      for (const btn of document.querySelectorAll(".copy-snippet[data-target]")) {
+        btn.addEventListener("click", () => {
+          const el = document.getElementById(btn.dataset.target);
+          if (el) copyText(el.textContent.trim(), btn);
+        });
       }
 
       document.getElementById("connect-btn").addEventListener("click", () => {
@@ -247,6 +354,10 @@
       const accessToken = hash.get("access_token");
       const hashError = hash.get("error_description") || hash.get("error");
 
+      if (qClientId || qState || accessToken || hashError) {
+        selectPlatform("twitch");
+      }
+
       if (hashError) {
         loginErr.textContent = "Twitch OAuth error: " + hashError;
         loginErr.classList.remove("hidden");
@@ -263,10 +374,16 @@
         cliCmd.textContent = cmdText;
 
         let authObj = {
-          login: "",
-          user_id: "",
-          access_token: accessToken,
-          scopes: ["chat:read", "chat:edit"],
+          version: 2,
+          accounts: [
+            {
+              platform: "twitch",
+              login: "",
+              user_id: "",
+              access_token: accessToken,
+              scopes: ["chat:read", "chat:edit"],
+            },
+          ],
         };
         jsonPreview.textContent = JSON.stringify(authObj, null, 2);
 
@@ -317,15 +434,23 @@
               validateStatus.className = "sub status-err";
               return;
             }
+            const login = data.login || "";
+            const userId = String(data.user_id || "");
             authObj = {
-              login: data.login || "",
-              user_id: String(data.user_id || ""),
-              access_token: accessToken,
-              scopes: Array.isArray(data.scopes) ? data.scopes : [],
+              version: 2,
+              accounts: [
+                {
+                  platform: "twitch",
+                  login,
+                  user_id: userId,
+                  access_token: accessToken,
+                  scopes: Array.isArray(data.scopes) ? data.scopes : [],
+                },
+              ],
             };
             jsonPreview.textContent = JSON.stringify(authObj, null, 2);
             const hrs = data.expires_in ? Math.round(data.expires_in / 3600) : "?";
-            validateStatus.textContent = `Validated as @${authObj.login} (id=${authObj.user_id}, expires in ~${hrs}h)`;
+            validateStatus.textContent = `Validated as @${login} (id=${userId}, expires in ~${hrs}h)`;
             validateStatus.className = "sub status-ok";
           })
           .catch(() => {

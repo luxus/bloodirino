@@ -31,6 +31,8 @@ pub enum EngineCmd {
 /// Events emitted from background platform workers back to any frontend or daemon.
 @derive(Eq)
 pub enum EngineEvent {
+    /// Carries the unmasked base `SourceCaps`; auth gating is applied dynamically via
+    /// `effective_for_auth` and `validate_send`.
     SourceCapsRegistered { caps: capillary_caps.SourceCaps }
     Connected { platform: capillary_caps.Platform, nick: str, authenticated: bool }
     Disconnected { platform: capillary_caps.Platform, reason: str }

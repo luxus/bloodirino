@@ -78,8 +78,8 @@ priv fn emit_event(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, move ev: c
     let _ = evt_tx.try_send(move ev)
 }
 
-priv fn emit_caps(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, authenticated: bool) {
-    emit_event(evt_tx, .SourceCapsRegistered { caps: twitch_caps(authenticated) })
+priv fn emit_caps(evt_tx: std.sync.Sink<capillary_core.EngineEvent>) {
+    emit_event(evt_tx, .SourceCapsRegistered { caps: twitch_raw_caps() })
 }
 
 priv fn emit_notice(evt_tx: std.sync.Sink<capillary_core.EngineEvent>, channel: Option<str>, move text: str) {

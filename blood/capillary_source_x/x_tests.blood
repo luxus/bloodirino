@@ -25,6 +25,17 @@ test "x_caps enforces unicode-only emotes, 280 chars, no mod, and auth gating" {
     assert(authed.limits.max_chars == 280)
     assert(authed.emotes.has(capillary_caps.EMOTE_UNICODE))
     assert(!authed.emotes.supports_any_image())
+
+    let raw_no_ws = x_raw_caps(false)
+    assert(!raw_no_ws.can_read_anon())
+    assert(raw_no_ws.can_send())
+    assert(capillary_caps.validate_send(raw_no_ws, false, 5) == .NotAuthenticated { platform: .X })
+    assert(capillary_caps.validate_send(raw_no_ws, true, 5) == .Allowed)
+
+    let raw_ws = x_raw_caps(true)
+    assert(raw_ws.can_read_anon())
+    assert(raw_ws.can_send())
+    assert(capillary_caps.validate_send(raw_ws, false, 5) == .NotAuthenticated { platform: .X })
 }
 
 test "chatman auth, join, and chat framing encode nested JSON strings" {

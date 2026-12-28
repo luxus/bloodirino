@@ -139,7 +139,7 @@ priv fn handle_slash_command(mut s: AppState, trimmed: str, now_ms: u64, mut cmd
                     )
                 }
                 .None => {
-                    let fc = s.active_feed_caps()
+                    let fc = s.active_send_caps()
                     push_active_notice(
                         mut s,
                         "feed caps: writable=${fc.writable_count} max_send_chars=${fc.max_send_chars}",
@@ -292,6 +292,10 @@ priv fn handle_slash_command(mut s: AppState, trimmed: str, now_ms: u64, mut cmd
                 push_active_notice(mut s, "${src.platform.display_name()} does not support unban")
                 return
             }
+            if !s.is_platform_authenticated(src.platform) {
+                push_active_notice(mut s, not_authenticated_notice(src.platform))
+                return
+            }
             let room_id = room_id_for(s, src)
             if room_id.is_empty() {
                 push_active_notice(mut s, "room-id not ready yet for ${src.short_label()}")
@@ -304,6 +308,10 @@ priv fn handle_slash_command(mut s: AppState, trimmed: str, now_ms: u64, mut cmd
             let caps = s.source_caps_for(src.platform)
             if !caps.can_delete() {
                 push_active_notice(mut s, "${src.platform.display_name()} does not support message deletion")
+                return
+            }
+            if !s.is_platform_authenticated(src.platform) {
+                push_active_notice(mut s, not_authenticated_notice(src.platform))
                 return
             }
             let msg_id = match id_opt {
@@ -403,6 +411,15 @@ priv fn room_id_for(s: AppState, source: ChannelId) -> str {
     }
 }
 
+priv fn not_authenticated_notice(platform: capillary_caps.Platform) -> str {
+    let name = platform.display_name()
+    let key = platform.key()
+    if platform == .Twitch {
+        return "not authenticated on $name (read-only); run `capillary auth --web` or `/auth <token>`"
+    }
+    "not authenticated on $name (read-only); run `capillary auth --platform $key --token <token>` or `/auth $key <token>`"
+}
+
 priv fn handle_mod_ban(
     mut s: AppState,
     user: str,
@@ -415,6 +432,10 @@ priv fn handle_mod_ban(
     let need_bit = if duration_s.is_some() { capillary_caps.MOD_TIMEOUT } else { capillary_caps.MOD_BAN }
     if !caps.moderation.has(need_bit) {
         push_active_notice(mut s, "${src.platform.display_name()} does not support this moderation action")
+        return
+    }
+    if !s.is_platform_authenticated(src.platform) {
+        push_active_notice(mut s, not_authenticated_notice(src.platform))
         return
     }
     let room_id = room_id_for(s, src)
@@ -494,7 +515,7 @@ priv fn send_to_targets(
                 push_active_notice(mut s, "cannot send to ${platform.display_name()}: $reason")
             }
             .NotAuthenticated { platform } => {
-                push_active_notice(mut s, "not authenticated on ${platform.display_name()}; use /login ${platform.key()}")
+                push_active_notice(mut s, not_authenticated_notice(platform))
             }
             .MessageTooLong { platform, actual_chars, max_chars } => {
                 push_active_notice(mut s, "message too long for ${platform.display_name()}: $actual_chars/$max_chars chars")

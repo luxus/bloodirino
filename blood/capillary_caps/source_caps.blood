@@ -279,7 +279,8 @@ pub enum SendValidation {
     EmptyMessage
 }
 
-/// Validates a candidate outbound message against source capabilities and auth state.
+/// Validates a candidate outbound message against the base (unmasked) `SourceCaps` contract
+/// and auth state so `.ReadOnlySource` and `.NotAuthenticated` are distinguished accurately.
 pub fn validate_send(caps: SourceCaps, authenticated: bool, char_count: u64) -> SendValidation {
     if char_count == 0 {
         return .EmptyMessage

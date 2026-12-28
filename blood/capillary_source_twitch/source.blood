@@ -11,9 +11,9 @@ pub fn run_twitch_source(
         let now_seed: u64 = std.sys.Clock.now()
         let anon_nick = generate_anon_nick(now_seed)
         let auth: Option<capillary_core.AuthCredentials> = initial_auth.clone()
+        emit_caps(evt_tx)
         let nick = match auth {
             .Some(c) => {
-                emit_caps(evt_tx, true)
                 emit_event(evt_tx, .AuthUpdated(.Authenticated {
                     platform: .Twitch,
                     login: c.login.clone(),
@@ -22,7 +22,6 @@ pub fn run_twitch_source(
                 c.login.clone()
             }
             .None => {
-                emit_caps(evt_tx, false)
                 emit_event(evt_tx, .AuthUpdated(.Anonymous {
                     platform: .Twitch,
                     nick: anon_nick.clone(),
@@ -219,7 +218,6 @@ pub fn run_twitch_source(
                         match (try validate_token(token)) {
                             .Ok(creds) => {
                                 nick = creds.login.clone()
-                                emit_caps(evt_tx, true)
                                 emit_event(evt_tx, .AuthUpdated(.Authenticated {
                                     platform: .Twitch,
                                     login: creds.login.clone(),
@@ -246,7 +244,6 @@ pub fn run_twitch_source(
                         auth = .None
                         nick = anon_nick.clone()
                         has_pending_device = false
-                        emit_caps(evt_tx, false)
                         emit_event(evt_tx, .AuthUpdated(.Anonymous {
                             platform: .Twitch,
                             nick: nick.clone(),
@@ -352,7 +349,6 @@ pub fn run_twitch_source(
                             match (try validate_token(access_token)) {
                                 .Ok(creds) => {
                                     nick = creds.login.clone()
-                                    emit_caps(evt_tx, true)
                                     emit_event(evt_tx, .AuthUpdated(.Authenticated {
                                         platform: .Twitch,
                                         login: creds.login.clone(),
@@ -483,7 +479,10 @@ pub fn run_twitch_source(
                 nick = anon_nick.clone()
                 backoff_ms = 1000
                 want_connect = true
-                emit_caps(evt_tx, false)
+                emit_event(evt_tx, .AuthUpdated(.Anonymous {
+                    platform: .Twitch,
+                    nick: anon_nick.clone(),
+                }))
                 emit_event(evt_tx, .AuthUpdated(.Error {
                     platform: .Twitch,
                     message: "Twitch OAuth token expired or invalid — switched to anonymous read-only. Re-auth with `capillary auth --web` or `/auth <token>`.",

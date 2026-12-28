@@ -115,3 +115,31 @@ test "demo populator opens merged multi-platform feed" {
     assert s.feeds[0].sources.len() == 4
     assert s.feeds[0].messages.len() == 4
 }
+
+test "unauthenticated Twitch send and mod report login required instead of read-only" {
+    let tw = ChannelId { platform: .Twitch, channel: "main" }
+    let s = AppState.new(mk_cfg())
+    let _ = s.open_feed(tw)
+    let _ = s.apply_event(.SourceCapsRegistered { caps: capillary_caps.default_source_caps(.Twitch) })
+    let _ = s.apply_event(.AuthUpdated(.Anonymous { platform: .Twitch, nick: "justinfan12345" }))
+    let _ = s.apply_event(.ChannelRoomId { source: tw.clone(), room_id: "42" })
+
+    let send_cmds = s.submit_input("hello chat")
+    assert send_cmds.is_empty()
+    let last_send = s.feeds[0].messages[s.feeds[0].messages.len() - 1].raw_text.clone()
+    assert last_send.contains("not authenticated on Twitch")
+    assert !last_send.contains("source does not allow sending")
+
+    let ban_cmds = s.submit_input("/ban spammer")
+    assert ban_cmds.is_empty()
+    let last_ban = s.feeds[0].messages[s.feeds[0].messages.len() - 1].raw_text.clone()
+    assert last_ban.contains("not authenticated on Twitch")
+
+    let _ = s.apply_event(.AuthUpdated(.Authenticated {
+        platform: .Twitch,
+        login: "streamer",
+        user_id: "42",
+    }))
+    let authed_cmds = s.submit_input("hello chat")
+    assert authed_cmds == [.SendMessage { source: tw, text: "hello chat" }]
+}
